@@ -47,6 +47,13 @@ export function isProcessing(sessionKey: string): boolean {
   return processingFlags.get(sessionKey) === true;
 }
 
+/** How many private chats have a request running right now. */
+export function busyPrivateChats(): number {
+  let count = 0;
+  for (const busy of processingFlags.values()) if (busy) count++;
+  return count;
+}
+
 export function getQueuePosition(sessionKey: string): number {
   const queue = pendingQueues.get(sessionKey);
   return queue ? queue.length : 0;

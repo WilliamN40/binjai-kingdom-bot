@@ -1798,7 +1798,7 @@
           <div class="feature-card" data-category="session">
             <div class="feature-icon">🚀</div>
             <h3>Deploy From Chat</h3>
-            <p>The secretary can open pull requests on its own code; the owner reviews the commit list with /deploy and confirms, and the server rebuilds with automatic rollback.</p>
+            <p>The secretary can open pull requests on its own code; the owner reviews the commit list with /deploy and confirms, and the server waits until nothing is running, then rebuilds with automatic rollback.</p>
           </div>
         </div>
       </div>
@@ -2038,7 +2038,7 @@
             </div>
             <div class="command-row">
               <code class="command-code">/deploy [branch]</code>
-              <span class="command-desc">Owner: review and confirm a new version of the bot</span>
+              <span class="command-desc">Owner: review and confirm a new version of the bot; it waits for running answers and jobs to finish first (<code>/deploy confirm &lt;sha&gt; now</code> skips the wait)</span>
             </div>
             <div class="command-row">
               <code class="command-code">/version</code>

@@ -5,7 +5,9 @@
  * changed files, from GitHub) and asks for confirmation. /deploy confirm <sha>
  * writes DATA_DIR/deploy/request.json. A systemd unit on the host
  * (deploy/binjaibot-deploy.path) notices the file and runs deploy/deploy.sh,
- * which checks out exactly that commit, rebuilds and restarts the containers,
+ * which first waits until nothing is running (answers, scheduled tasks, background
+ * jobs, and programs in the group machines when those get rebuilt; the bot reports
+ * what it is doing in activity.json), then checks out exactly that commit, rebuilds and restarts the containers,
  * rolls back if the bot does not come up, and writes result.json. The bot posts
  * the result in the chat that asked, after its restart if there was one.
  *
@@ -25,6 +27,24 @@ export interface DeployRequest {
   chatId: number;
   threadId?: number;
   at: string;
+  /** Deploy right away instead of waiting for running work to finish. */
+  now?: boolean;
+}
+
+/** What the bot is busy with, for the host's deploy script to wait on. */
+export interface Activity {
+  answers: number;
+  jobs: number;
+  privateChats: number;
+}
+
+/** Written by the deploy script while it waits for running work to finish. */
+export interface DeployWaiting {
+  sha: string;
+  waitingFor: string;
+  maxWaitMinutes?: number;
+  chatId: number;
+  threadId?: number;
 }
 
 export interface DeployResult {
@@ -140,32 +160,52 @@ export function describePlan(plan: DeployPlan): string {
       `⚠️ Changes to the containers, sandbox or deploy setup (these run with more power on the server, so read them first): ${plan.sensitive.slice(0, 15).join(', ')}`,
     );
   }
-  lines.push('', `To go ahead, the owner sends: /deploy confirm ${short}`, 'The bot restarts for a minute or two; answers in progress are finished first.');
+  lines.push('', `To go ahead, the owner sends: /deploy confirm ${short}`, 'It first waits until no answers, scheduled tasks or background jobs are running (add "now" at the end to skip waiting), then the bot restarts for a minute or two.');
   return lines.join('\n');
 }
 
 /** Turn a confirmed plan into a request for the host. Returns an error message instead if it does not match. */
-export function confirmDeploy(chatId: number, shortSha: string, requestedBy: string, threadId?: number): string | undefined {
+export function confirmDeploy(chatId: number, shortSha: string, requestedBy: string, threadId?: number, now = false): string | undefined {
   const plan = pendingPlans.get(chatId);
   if (!plan || plan.expires < Date.now()) return 'There is no deploy waiting for confirmation here. Send /deploy first.';
   if (!shortSha || !plan.sha.startsWith(shortSha.toLowerCase()) || shortSha.length < 7) {
     return `That does not match the deploy I showed (${plan.sha.slice(0, 7)}). Send /deploy again if things changed.`;
   }
-  const request: DeployRequest = { sha: plan.sha, ref: plan.ref, requestedBy, chatId, threadId, at: new Date().toISOString() };
+  const request: DeployRequest = { sha: plan.sha, ref: plan.ref, requestedBy, chatId, threadId, at: new Date().toISOString(), ...(now ? { now: true } : {}) };
   fs.mkdirSync(deployDir(), { recursive: true });
   atomicWriteFileSync(path.join(deployDir(), 'request.json'), JSON.stringify(request, null, 2));
   pendingPlans.delete(chatId);
   return undefined;
 }
 
-/** A finished deploy the host reported, taken out of the folder so it is announced once. */
-export function takeDeployResult(): DeployResult | undefined {
-  const file = path.join(deployDir(), 'result.json');
+/** Reads a file the deploy script left for the bot and removes it, so it is announced once. */
+function take<T>(name: string): T | undefined {
+  const file = path.join(deployDir(), name);
   try {
-    const result = JSON.parse(fs.readFileSync(file, 'utf8')) as DeployResult;
+    const value = JSON.parse(fs.readFileSync(file, 'utf8')) as T;
     fs.rmSync(file, { force: true });
-    return result;
+    return value;
   } catch {
     return undefined;
+  }
+}
+
+/** A finished deploy the host reported. */
+export function takeDeployResult(): DeployResult | undefined {
+  return take<DeployResult>('result.json');
+}
+
+/** A deploy that is waiting for running work to finish before it starts. */
+export function takeDeployWaiting(): DeployWaiting | undefined {
+  return take<DeployWaiting>('waiting.json');
+}
+
+/** Tells the host's deploy script what is running, so it never restarts the bot in the middle of it. */
+export function writeActivity(activity: Activity): void {
+  try {
+    fs.mkdirSync(deployDir(), { recursive: true });
+    atomicWriteFileSync(path.join(deployDir(), 'activity.json'), JSON.stringify({ ...activity, updatedAt: new Date().toISOString() }));
+  } catch (error) {
+    console.warn('[Deploy] Could not write activity.json:', (error as Error).message);
   }
 }

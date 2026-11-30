@@ -30,7 +30,8 @@ import {
 import { forgetMcpServers } from './mcp.js';
 import { callTelegram, methodLevel, prepareCall, sentMessages } from './telegram-api.js';
 import { describeResult, describeVote, findPoll, rememberPoll } from './polls.js';
-import { confirmDeploy, currentVersion, deployEnabled, describePlan, planDeploy, takeDeployResult } from './deploy.js';
+import { confirmDeploy, currentVersion, deployEnabled, describePlan, planDeploy, takeDeployResult, takeDeployWaiting, writeActivity } from './deploy.js';
+import { busyPrivateChats } from '../claude/request-queue.js';
 import { clearSandbox, readSandboxFile, runInSandbox, sandboxEnabled, sandboxMachineAction, uploadToSandbox } from './sandbox.js';
 import { formatUsage, logUsage } from './usage.js';
 import { forgetSecrets, listSecrets, migrateSecrets, removeSecret, setSecret } from './secrets.js';
@@ -904,7 +905,29 @@ function answerInBackground(
  */
 export function startDeployWatcher(api: Api, me: BotFullInfo): void {
   if (!deployEnabled()) return;
+  // The host's deploy script waits until this shows nothing running before it restarts the bot.
+  const report = () => {
+    let jobs = 0;
+    for (const active of jobsByGroup.values()) jobs += active.size;
+    writeActivity({ answers: inFlight, jobs, privateChats: busyPrivateChats() });
+  };
+  report();
+  setInterval(report, 10_000).unref();
+
   const check = async () => {
+    const waiting = takeDeployWaiting();
+    if (waiting) {
+      const text =
+        `⏳ Deploy of ${waiting.sha.slice(0, 7)} is waiting for ${waiting.waitingFor} to finish, so nothing gets cut off. ` +
+        `It starts by itself once they are done` +
+        (waiting.maxWaitMinutes ? ` (it gives up after ${waiting.maxWaitMinutes} minutes).` : '.');
+      try {
+        const sent = await sendPlain(api, { chatId: waiting.chatId, threadId: waiting.threadId }, text);
+        if (getGroup(waiting.chatId)?.enabled) recordBotMessage(me, sent, text, 'deploy', waiting.threadId ? topicNameOf(waiting.chatId, waiting.threadId) : undefined);
+      } catch (error) {
+        console.warn('[Deploy] Could not post the waiting notice:', (error as Error).message);
+      }
+    }
     const result = takeDeployResult();
     if (!result) return;
     const text = result.ok
@@ -1647,10 +1670,16 @@ async function handleGroupCommand(
         await say("Only the bot's owner can deploy.");
         return;
       }
-      const [verb, sha] = args.split(/\s+/);
+      const [verb, sha, flag] = args.split(/\s+/);
       if (verb?.toLowerCase() === 'confirm') {
-        const problem = confirmDeploy(chatId, sha ?? '', senderLabel(senderOf(msg)), threadIdOf(msg));
-        await say(problem ?? `🚀 Deploying ${sha}. I'll be back in a minute or two and post the result here.`);
+        const now = flag?.toLowerCase() === 'now';
+        const problem = confirmDeploy(chatId, sha ?? '', senderLabel(senderOf(msg)), threadIdOf(msg), now);
+        await say(
+          problem ??
+            (now
+              ? `🚀 Deploying ${sha} now, without waiting for running work. I'll post the result here.`
+              : `🚀 Deploying ${sha}. If answers or jobs are still running, it waits for them first. I'll post the result here.`),
+        );
         return;
       }
       try {

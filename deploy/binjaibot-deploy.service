@@ -8,4 +8,5 @@ Type=oneshot
 Environment=APP_DIR=__APP_DIR__
 Environment=APP_USER=__APP_USER__
 ExecStart=/bin/bash __APP_DIR__/deploy/deploy.sh
-TimeoutStartSec=30min
+# Up to 2 hours waiting for running work to finish, then the build itself.
+TimeoutStartSec=3h
