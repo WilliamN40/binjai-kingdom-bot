@@ -58,6 +58,7 @@ import {
   saveMcpServer,
   sdkMcpServers,
   setMcpEnabled,
+  setMcpManagersOnly,
 } from './mcp.js';
 import { HOOK_EVENTS, describeHook, listHooks, removeHook, saveHook, setHookEnabled } from './hooks.js';
 import {
@@ -760,15 +761,19 @@ function secretaryTools(params: AskParams) {
           name: z.string().min(2).max(31).describe('Short id: lowercase letters, digits, "-" and "_", e.g. "agentmail".'),
           command: z.string().min(1).max(2000).describe('Shell command, run in the workspace, that starts the server on stdio, e.g. "npx -y agentmail-mcp" or "~/.local/bin/some-mcp".'),
           description: z.string().min(1).max(300).describe('One line on what it is for.'),
+          managers_only: z
+            .boolean()
+            .optional()
+            .describe("Only the owner and managers may use its tools. Use it for servers that spend money or act in someone's name."),
         },
-        async ({ name, command, description }) => {
+        async ({ name, command, description, managers_only }) => {
           const denied = mcpDenied();
           if (denied) return failed(denied);
           console.log(`[Secretary] ${chatId} (${params.asker}) mcp_add ${name}: ${command.slice(0, 200)}`);
           try {
             const probe = await probeMcpServer(chatId, uid(), { name, command });
             if ('error' in probe) return failed(`The server did not start properly, so it was not registered:\n${probe.error}`);
-            const server = saveMcpServer(chatId, { name, command, description, tools: probe.tools, createdBy: params.asker });
+            const server = saveMcpServer(chatId, { name, command, description, tools: probe.tools, createdBy: params.asker, managersOnly: managers_only });
             return ok(`Registered. ${describeMcpServer(server)}\nIts tools can be used from the next question.`);
           } catch (error) {
             return failed((error as Error).message);
@@ -777,12 +782,21 @@ function secretaryTools(params: AskParams) {
       ) as never,
       tool(
         'mcp_enable',
-        'Switch one of the group\'s MCP servers on or off (owner or manager only).',
-        { name: z.string().min(1).max(31), enabled: z.boolean() },
-        async ({ name, enabled }) => {
+        'Switch one of the group\'s MCP servers on or off, or make it owner-and-managers only (owner or manager only).',
+        {
+          name: z.string().min(1).max(31),
+          enabled: z.boolean().optional(),
+          managers_only: z.boolean().optional().describe('true: only the owner and managers may use its tools; false: everyone.'),
+        },
+        async ({ name, enabled, managers_only }) => {
           const denied = mcpDenied();
           if (denied) return failed(denied);
-          const server = setMcpEnabled(chatId, name, enabled);
+          if (enabled === undefined && managers_only === undefined) return failed('Give "enabled", "managers_only" or both.');
+          let server =
+            enabled === undefined
+              ? listMcpServers(chatId).find((s) => s.name === name.trim().toLowerCase())
+              : setMcpEnabled(chatId, name, enabled);
+          if (server && managers_only !== undefined) server = setMcpManagersOnly(chatId, name, managers_only);
           return server ? ok(describeMcpServer(server)) : failed(`There is no MCP server named "${name}".`);
         },
       ) as never,
@@ -863,7 +877,10 @@ export function buildSecretaryOptions(
   const ownToolNames = ownTools.map((t) => `${SECRETARY_TOOL_PREFIX}${t.name}`);
   const server = createSdkMcpServer({ name: 'secretary', version: '1.0.0', tools: ownTools });
   // The group's own MCP servers, each running in its sandbox behind the bridge.
-  const groupMcp = sandboxEnabled() ? sdkMcpServers(group.chatId, sandboxUidFor(group.chatId)) : {};
+  // Servers marked "owner and managers only" are only started for them (never for hooks or schedules).
+  const groupMcp = sandboxEnabled()
+    ? sdkMcpServers(group.chatId, sandboxUidFor(group.chatId), { manager: canManage(group, params.askerId) })
+    : {};
   const groupMcpNames = Object.keys(groupMcp);
 
   const builtinTools = ['Read', 'Grep', 'Glob', ...(config.SECRETARY_WEB_SEARCH ? ['WebSearch'] : [])];

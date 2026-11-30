@@ -56,3 +56,21 @@ test("a group's own server replaces the built-in of the same name, and its own s
   mcp.setMcpEnabled(chatId, 'ntubus', false);
   assert.deepEqual(mcp.activeMcpServers(chatId).map((s) => s.name), ['weather', 'sggov']);
 });
+
+test('a server marked owner-and-managers only is started only for them', () => {
+  const chatId = -1008880003;
+  mcp.saveMcpServer(chatId, { name: 'covesms', command: 'mcp-remote https://example.invalid/mcp', description: 'costs money', tools: [], createdBy: 'Alice', managersOnly: true });
+  mcp.saveMcpServer(chatId, { name: 'sggov', command: 'npx sggov', description: 'gov data', tools: [], createdBy: 'Alice' });
+  assert.match(mcp.describeMcpServer(mcp.listMcpServers(chatId)[0]), /\[covesms\] on, owner and managers only/);
+
+  assert.equal('covesms' in mcp.sdkMcpServers(chatId, 20001), false, 'by default (hooks, schedules, members) it is left out');
+  assert.equal('covesms' in mcp.sdkMcpServers(chatId, 20001, { manager: false }), false);
+  assert.equal('covesms' in mcp.sdkMcpServers(chatId, 20001, { manager: true }), true);
+  assert.equal('sggov' in mcp.sdkMcpServers(chatId, 20001, { manager: false }), true, 'other servers are for everyone');
+
+  // Updating it keeps the restriction unless told otherwise; it can be lifted.
+  mcp.saveMcpServer(chatId, { name: 'covesms', command: 'mcp-remote https://example.invalid/mcp', description: 'v2', tools: ['buy'], createdBy: 'Alice' });
+  assert.equal(mcp.listMcpServers(chatId)[0].managersOnly, true);
+  mcp.setMcpManagersOnly(chatId, 'covesms', false);
+  assert.equal('covesms' in mcp.sdkMcpServers(chatId, 20001, { manager: false }), true);
+});

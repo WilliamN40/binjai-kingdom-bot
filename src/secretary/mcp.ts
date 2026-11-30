@@ -30,6 +30,11 @@ export interface McpServer {
   tools: string[];
   createdBy: string;
   createdAt: string;
+  /**
+   * Only the owner and managers get its tools (for servers that spend money or act in
+   * someone's name). Everyone else, hooks and scheduled tasks run without it.
+   */
+  managersOnly?: boolean;
 }
 
 const NAME_PATTERN = /^[a-z][a-z0-9_-]{1,30}$/;
@@ -99,7 +104,7 @@ export function mcpNameProblem(name: string): string | undefined {
 
 export function saveMcpServer(
   chatId: number,
-  input: { name: string; command: string; description: string; tools: string[]; createdBy: string },
+  input: { name: string; command: string; description: string; tools: string[]; createdBy: string; managersOnly?: boolean },
 ): McpServer {
   const name = input.name.trim().toLowerCase();
   const problem = mcpNameProblem(name);
@@ -117,8 +122,12 @@ export function saveMcpServer(
     tools: input.tools.slice(0, 100),
     createdBy: input.createdBy,
     createdAt: existing?.createdAt ?? new Date().toISOString(),
+    ...((input.managersOnly ?? existing?.managersOnly) ? { managersOnly: true } : {}),
   };
-  if (existing) Object.assign(existing, server);
+  if (existing) {
+    delete existing.managersOnly;
+    Object.assign(existing, server);
+  }
   else servers.push(server);
   save(chatId);
   return server;
@@ -128,6 +137,15 @@ export function setMcpEnabled(chatId: number, name: string, enabled: boolean): M
   const server = load(chatId).find((s) => s.name === name.trim().toLowerCase());
   if (!server) return undefined;
   server.enabled = enabled;
+  save(chatId);
+  return server;
+}
+
+export function setMcpManagersOnly(chatId: number, name: string, managersOnly: boolean): McpServer | undefined {
+  const server = load(chatId).find((s) => s.name === name.trim().toLowerCase());
+  if (!server) return undefined;
+  if (managersOnly) server.managersOnly = true;
+  else delete server.managersOnly;
   save(chatId);
   return server;
 }
@@ -148,7 +166,8 @@ export function forgetMcpServers(chatId: number): void {
 export function describeMcpServer(server: McpServer): string {
   if (!server.createdAt) return `[${server.name}] on, built into this bot (its tools are mcp__${server.name}__*; it cannot be removed from the chat)`;
   const tools = server.tools.length ? server.tools.slice(0, 12).join(', ') + (server.tools.length > 12 ? ', …' : '') : 'no tools';
-  return `[${server.name}] ${server.enabled ? 'on' : 'off'}, by ${server.createdBy}: ${server.description} (tools: ${tools})`;
+  const who = server.managersOnly ? ', owner and managers only' : '';
+  return `[${server.name}] ${server.enabled ? 'on' : 'off'}${who}, by ${server.createdBy}: ${server.description} (tools: ${tools})`;
 }
 
 /** The server's command as it runs in the sandbox: its stderr goes to a log the secretary can read. */
@@ -164,11 +183,19 @@ function bridgeLaunch(): { command: string; args: string[] } {
   return { command: process.execPath, args: ['--import', 'tsx', path.join(here, 'mcp-bridge.ts')] };
 }
 
-/** The group's enabled servers, as Claude Agent SDK stdio server configs (all going through the bridge). */
-export function sdkMcpServers(chatId: number, uid: number): Record<string, { type: 'stdio'; command: string; args: string[]; env: Record<string, string> }> {
+/**
+ * The group's enabled servers, as Claude Agent SDK stdio server configs (all going through the
+ * bridge). Servers marked managersOnly are left out unless the asker is the owner or a manager.
+ */
+export function sdkMcpServers(
+  chatId: number,
+  uid: number,
+  asker: { manager: boolean } = { manager: false },
+): Record<string, { type: 'stdio'; command: string; args: string[]; env: Record<string, string> }> {
   const launch = bridgeLaunch();
   const result: Record<string, { type: 'stdio'; command: string; args: string[]; env: Record<string, string> }> = {};
   for (const server of activeMcpServers(chatId)) {
+    if (server.managersOnly && !asker.manager) continue;
     result[server.name] = {
       type: 'stdio',
       command: launch.command,
