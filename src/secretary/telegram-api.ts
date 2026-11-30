@@ -81,9 +81,16 @@ export async function prepareCall(
   if (method === 'forwardMessage' || method === 'forwardMessages' || method === 'copyMessage' || method === 'copyMessages') {
     payload.from_chat_id = where.chatId;
   }
-  // Sending defaults to the topic the conversation is in.
-  if (/^send/.test(method) && payload.message_thread_id === undefined && where.threadId !== undefined) {
-    payload.message_thread_id = where.threadId;
+  // Posting defaults to the topic the conversation is in. An empty value (null, 0, "") would land
+  // the message in General instead, which is never what was meant; "general" asks for General.
+  if (/^(send|copyMessages?$|forwardMessages?$)/.test(method)) {
+    const thread = payload.message_thread_id;
+    if (typeof thread === 'string' && thread.trim().toLowerCase() === 'general') {
+      delete payload.message_thread_id;
+    } else if (thread === undefined || thread === null || thread === 0 || (typeof thread === 'string' && !thread.trim())) {
+      if (where.threadId !== undefined) payload.message_thread_id = where.threadId;
+      else delete payload.message_thread_id;
+    }
   }
   // Methods that do not take a chat (getMe, answerCallbackQuery, sticker lookups, ...).
   if (CHATLESS.has(method)) delete payload.chat_id;

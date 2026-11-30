@@ -516,7 +516,10 @@ function telegramCaller(api: Api, me: BotFullInfo, chatId: number, threadId: num
         (poll
           ? `[poll${poll.is_anonymous ? ', anonymous' : ''}] ${poll.question} (options: ${poll.options.map((o) => o.text).join(' / ')})`
           : `[${method.replace(/^send/, '').toLowerCase() || method}]`);
-      if (sent.chat?.id === chatId && method !== 'forwardMessage') recordBotMessage(me, sent as unknown as Message, body, `${label} via ${method}`, topic);
+      // Recorded under the topic it actually landed in, which may differ from the conversation's.
+      if (sent.chat?.id === chatId && method !== 'forwardMessage') {
+        recordBotMessage(me, sent as unknown as Message, body, `${label} via ${method}`, topicOf(sent as unknown as Message) ?? topic);
+      }
     }
     console.log(`[Telegram] ${chatId} ${label}: ${method}`);
     return result;

@@ -632,8 +632,19 @@ test('any Bot API method can be called, always in this group, with rights by met
   const poll = await tg.prepareCall('sendPoll', { chat_id: -999, question: 'Dinner?', options: [{ text: 'A' }] }, where, read);
   assert.equal(poll.chat_id, -1001234500000, 'another chat id is overwritten');
   assert.equal(poll.message_thread_id, 4242, 'sends go to the current topic by default');
+  for (const empty of [null, 0, '', ' ']) {
+    const sent = await tg.prepareCall('sendPoll', { question: 'Q', options: [{ text: 'A' }], message_thread_id: empty }, where, read);
+    assert.equal(sent.message_thread_id, 4242, `an empty topic (${JSON.stringify(empty)}) never lands in General by accident`);
+  }
+  const general = await tg.prepareCall('sendMessage', { text: 'hi', message_thread_id: 'general' }, where, read);
+  assert.equal('message_thread_id' in general, false, '"general" posts in General on purpose');
+  const other = await tg.prepareCall('sendMessage', { text: 'hi', message_thread_id: 77 }, where, read);
+  assert.equal(other.message_thread_id, 77, 'another topic can be named');
+  const fromGeneral = await tg.prepareCall('sendMessage', { text: 'hi', message_thread_id: null }, { chatId: -1001234500000 }, read);
+  assert.equal('message_thread_id' in fromGeneral, false);
   const copy = await tg.prepareCall('copyMessage', { from_chat_id: -42, message_id: 5 }, where, read);
   assert.equal(copy.from_chat_id, -1001234500000, 'nothing is copied out of another chat');
+  assert.equal(copy.message_thread_id, 4242, 'copies land in the current topic too');
   const album = await tg.prepareCall('sendMediaGroup', { media: [{ type: 'photo', media: 'workspace:pics/a.jpg' }] }, where, read);
   const { InputFile } = await import('grammy');
   assert.ok((album.media as Array<{ media: unknown }>)[0].media instanceof InputFile, 'workspace files are uploaded');

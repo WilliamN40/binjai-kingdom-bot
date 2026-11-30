@@ -553,7 +553,8 @@ function secretaryTools(params: AskParams) {
           'Use it for anything beyond a plain text answer: polls, quizzes, dice, stickers, locations, venues, contacts, albums, ' +
           'inline buttons (reply_markup), editing or deleting your messages, reactions, pins, reading members or admins, ' +
           'and for the owner or a manager: moderation (ban, mute, permissions), topics, title, photo, invite links. ' +
-          'A string "workspace:<path>" as a file parameter uploads that file from the workspace.',
+          'A string "workspace:<path>" as a file parameter uploads that file from the workspace. ' +
+          'Messages go to the topic of this conversation unless message_thread_id names another topic; "general" posts in General.',
         {
           method: z.string().min(2).max(60).describe('Bot API method name, e.g. "sendPoll", "setMessageReaction", "createForumTopic".'),
           params: z.record(z.string(), z.unknown()).default({}).describe('Its parameters as in the Bot API docs, e.g. {"question": "...", "options": [{"text": "A"}, {"text": "B"}]}.'),
