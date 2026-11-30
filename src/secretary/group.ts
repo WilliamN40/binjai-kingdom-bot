@@ -471,10 +471,29 @@ function imageViewer(api: Api, chatId: number) {
  * Calls any Telegram Bot API method for one group (rights are checked by the caller), writes what it
  * sent to the record, and remembers polls so their votes reach the hooks.
  */
+/**
+ * Messages the bot reacted to on purpose (by the telegram tool or a hook). Clearing the 👀
+ * "working on it" mark after an answer must leave these alone, or it wipes the chosen reaction.
+ */
+const chosenReactions = new Set<string>();
+
+function noteChosenReaction(chatId: number, messageId: unknown, reaction: unknown): void {
+  const id = Number(messageId);
+  if (!Number.isInteger(id)) return;
+  if (Array.isArray(reaction) && reaction.length > 0) chosenReactions.add(`${chatId}:${id}`);
+  else chosenReactions.delete(`${chatId}:${id}`);
+}
+
+/** True (once) when the bot chose a reaction for this message since it started answering it. */
+export function takeChosenReaction(chatId: number, messageId: number): boolean {
+  return chosenReactions.delete(`${chatId}:${messageId}`);
+}
+
 function telegramCaller(api: Api, me: BotFullInfo, chatId: number, threadId: number | undefined, topic: string | undefined, label: string) {
   return async (method: string, params: Record<string, unknown>): Promise<unknown> => {
     const payload = await prepareCall(method, params, { chatId, threadId }, (file) => readSandboxFile(chatId, sandboxUidFor(chatId), file));
     const result = await callTelegram(api, method, payload);
+    if (method === 'setMessageReaction') noteChosenReaction(chatId, payload.message_id, payload.reaction);
     for (const sent of sentMessages(result)) {
       const poll = (sent as { poll?: { id: string; question: string; options: Array<{ text: string }>; is_anonymous: boolean } }).poll;
       if (poll) {
@@ -737,12 +756,16 @@ async function answer(
     inFlight--;
     // Answered, failed or stopped: either way it is settled and must not be retried.
     clearPending(msg);
-    api.setMessageReaction(chatId, msg.message_id, []).catch((error) => {
-      // "REACTION_EMPTY" only means there was nothing to remove.
-      if (!/REACTION_EMPTY/.test((error as Error).message)) {
-        console.warn(`[Secretary] Could not clear the reaction on msg ${msg.message_id} in ${chatId}:`, (error as Error).message);
-      }
-    });
+    // Remove the 👀 mark, unless the bot reacted to this message on purpose meanwhile (its
+    // reaction replaced the 👀, and clearing would wipe it).
+    if (!takeChosenReaction(chatId, msg.message_id)) {
+      api.setMessageReaction(chatId, msg.message_id, []).catch((error) => {
+        // "REACTION_EMPTY" only means there was nothing to remove.
+        if (!/REACTION_EMPTY/.test((error as Error).message)) {
+          console.warn(`[Secretary] Could not clear the reaction on msg ${msg.message_id} in ${chatId}:`, (error as Error).message);
+        }
+      });
+    }
   }
 }
 
@@ -1006,6 +1029,7 @@ async function applyHookActions(
           }
           case 'react':
             await api.setMessageReaction(chatId, msg.message_id, [{ type: 'emoji', emoji: action.emoji as never }]);
+            noteChosenReaction(chatId, msg.message_id, [action.emoji]);
             break;
           case 'delete': {
             // An earlier message can be deleted too (Telegram allows it for 48 hours), so a
