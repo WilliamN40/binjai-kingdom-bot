@@ -23,13 +23,18 @@
 # is acceptable because only the bot can reach the runner's socket and, in this
 # mode, the runner never runs group commands itself. In local mode the socket is
 # not mounted (/dev/null stands in for it).
-name: binjaibot
+#
+# A second, separate bot can run from another checkout of this repository: set
+# INSTANCE (e.g. INSTANCE=binjaibot-personal) in that checkout's .env, and every
+# container, image, volume and network gets that name instead. Its groups' machines
+# share the workbench network and firewall, which keep each machine apart anyway.
+name: ${INSTANCE:-binjaibot}
 
 services:
   bot:
     build: .
-    image: binjaibot:latest
-    container_name: binjaibot
+    image: ${INSTANCE:-binjaibot}:latest
+    container_name: ${INSTANCE:-binjaibot}
     restart: unless-stopped
     init: true
     # On stop or redeploy the bot finishes the answers it is working on first.
@@ -66,8 +71,8 @@ services:
 
   sandbox:
     build: ./sandbox
-    image: binjaibot-sandbox:latest
-    container_name: binjaibot-sandbox
+    image: ${INSTANCE:-binjaibot}-sandbox:latest
+    container_name: ${INSTANCE:-binjaibot}-sandbox
     restart: unless-stopped
     init: true
     # Its own network, shared with nothing. The runner installs an egress firewall
