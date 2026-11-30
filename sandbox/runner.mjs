@@ -1097,6 +1097,20 @@ if (BACKEND === 'workbench') {
   console.log(`[sandbox] workbench backend: docker ${version.stdout.trim()}, image ${WB_IMAGE}, runtime ${WB_RUNTIME}, network ${WB_NETWORK} (${WB_SUBNET})`);
 }
 
+// Docker creates a missing bind-mount folder as root, and this container starts before the bot,
+// so on a fresh install the record folder would be root's and the bot could not write it. An
+// empty, root-owned record folder is handed to the bot's user.
+try {
+  const record = fs.statSync(RECORD_ROOT);
+  if (record.uid === 0 && fs.readdirSync(RECORD_ROOT).length === 0) {
+    fs.chownSync(RECORD_ROOT, BOT_UID, BOT_GID);
+    fs.chmodSync(RECORD_ROOT, 0o775);
+    console.log(`[sandbox] gave the empty ${RECORD_ROOT} to the bot's user (${BOT_UID}:${BOT_GID})`);
+  }
+} catch (error) {
+  console.warn(`[sandbox] could not check ${RECORD_ROOT}: ${error.message}`);
+}
+
 // The socket folder is readable by the bot's group only, so sandboxed commands
 // (which run as other users) cannot connect back and impersonate the bot.
 const socketDir = path.dirname(SOCKET_PATH);
