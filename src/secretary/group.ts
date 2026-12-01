@@ -875,8 +875,8 @@ async function answer(
           telegramCall: telegramCaller(api, me, chatId, target.threadId, answerTopic, `asked by ${senderOf(msg).name}`, linkToRun),
           // A hook-originated run may not start jobs either.
           startJob: startJob
-            ? (instruction, title, effort) => {
-                const started = startJob(instruction, title, effort);
+            ? (instruction, title, effort, model) => {
+                const started = startJob(instruction, title, effort, model);
                 startedJobs.push(started.id);
                 return started;
               }
@@ -980,6 +980,8 @@ interface JobSpec {
   title: string;
   instruction: string;
   effort?: EffortLevel;
+  /** The model it runs on (a full id), when it differs from the group setting. */
+  model?: string;
   /** Who it runs for: the label, the short name for the usage log, and the id whose rights it has. */
   asker: string;
   askerName: string;
@@ -1118,6 +1120,7 @@ async function runJob(job: JobSpec): Promise<void> {
         threadId: job.threadId,
         background: true,
         effort: job.effort,
+        model: job.model,
         timeoutMs: JOB_TIMEOUT_MS,
         maxTurns: JOB_MAX_TURNS,
         sendFile: fileSender(api, me, replyTarget, topic, linkHere),
@@ -1232,7 +1235,7 @@ interface JobOrigin {
  */
 function jobStarter(api: Api, me: BotFullInfo, group: GroupState, origin: JobOrigin) {
   jobBot = { api, me };
-  return (instruction: string, title: string, effort?: EffortLevel): StartedJob => {
+  return (instruction: string, title: string, effort?: EffortLevel, model?: string): StartedJob => {
     const job: JobSpec = {
       id: Math.random().toString(16).slice(2, 6),
       chatId: group.chatId,
@@ -1242,6 +1245,7 @@ function jobStarter(api: Api, me: BotFullInfo, group: GroupState, origin: JobOri
       title,
       instruction,
       effort,
+      ...(model ? { model } : {}),
       asker: origin.asker,
       askerName: origin.askerName,
       askerId: origin.askerId,
@@ -1817,6 +1821,7 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
           threadId: schedule.threadId,
           scheduled: true,
           effort: schedule.effort,
+          model: schedule.model,
           startJob: jobStarter(api, me, group, {
             asker: schedule.createdBy,
             askerName: `Scheduled task ${schedule.id}`,

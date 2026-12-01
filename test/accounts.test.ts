@@ -101,7 +101,7 @@ test('a reached limit is an error to switch accounts on, never an answer to post
     (error: Error) => error.name === 'PlanLimitError' && (error as InstanceType<typeof accounts.PlanLimitError>).account === 2,
   );
   assert.deepEqual(posted, [], 'nothing posted');
-  assert.equal(limits.limitedUntil(2, Date.now() - 1), inHours(1) * 1000, 'account 2 is now marked');
+  assert.equal(limits.limitedUntil(2, NOW), inHours(1) * 1000, 'account 2 is now marked');
 });
 
 test('the limit text alone (no reading) also counts, and marks the account for a while', async () => {

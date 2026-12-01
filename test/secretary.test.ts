@@ -339,6 +339,11 @@ test('a script schedule takes a workspace path, may repeat often, and tasks can 
   assert.equal(task.effort, 'high');
   assert.match(schedule.describeSchedule(task), /task \(effort high\)/);
   assert.equal(schedule.createSchedule(chatId, { kind: 'message', text: 'hi', cron: '0 9 * * *', effort: 'high', createdBy: 'A' }).effort, undefined);
+
+  const onFable = schedule.createSchedule(chatId, { kind: 'task', text: 'Weekly report', cron: '0 9 * * 1', model: 'claude-fable-5-2', effort: 'high', createdBy: 'Alice' });
+  assert.equal(onFable.model, 'claude-fable-5-2');
+  assert.match(schedule.describeSchedule(onFable), /task \(model claude-fable-5-2, effort high\)/);
+  assert.equal(schedule.createSchedule(chatId, { kind: 'message', text: 'hi', cron: '0 9 * * *', model: 'claude-fable-5-2', createdBy: 'A' }).model, undefined, 'a plain reminder runs no model');
 });
 
 // ── Hooks ────────────────────────────────────────────────────────────

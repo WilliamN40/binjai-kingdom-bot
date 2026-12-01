@@ -27,6 +27,8 @@ export interface Schedule {
   text: string;
   /** For tasks: how hard the secretary should think on this run. Default is the group's setting. */
   effort?: EffortLevel;
+  /** For tasks: the model to run on (a full id). Default is the group's setting. */
+  model?: string;
   /** Five-field cron pattern for a recurring schedule, in the group's timezone. */
   cron?: string;
   /** Local date-time for a one-off schedule, e.g. "2026-12-01T09:00". */
@@ -51,6 +53,7 @@ export interface ScheduleInput {
   kind: 'message' | 'task' | 'script';
   text: string;
   effort?: EffortLevel;
+  model?: string;
   at?: string;
   cron?: string;
   everySeconds?: number;
@@ -197,6 +200,7 @@ export function createSchedule(chatId: number, input: ScheduleInput): Schedule {
     kind: input.kind,
     text,
     effort: input.kind === 'task' ? input.effort : undefined,
+    ...(input.kind === 'task' && input.model ? { model: input.model } : {}),
     cron: input.cron,
     at: input.at,
     ...(input.everySeconds !== undefined ? { everySeconds: input.everySeconds } : {}),
@@ -235,9 +239,10 @@ export function describeSchedule(schedule: Schedule): string {
       ? `repeats on cron "${schedule.cron}"${until}, next ${next}`
       : `once at ${next}`;
   const where = schedule.topic ? ` in #${schedule.topic}` : '';
+  const own = [schedule.model && `model ${schedule.model}`, schedule.effort && `effort ${schedule.effort}`].filter(Boolean).join(', ');
   const what =
     schedule.kind === 'task'
-      ? `task${schedule.effort ? ` (effort ${schedule.effort})` : ''}`
+      ? `task${own ? ` (${own})` : ''}`
       : schedule.kind === 'script'
         ? 'script'
         : 'reminder';

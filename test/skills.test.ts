@@ -105,3 +105,10 @@ test('a run loads the skills as its only plugin, with filesystem settings still 
   assert.equal(without.plugins, undefined);
   assert.ok(!(without.tools as string[]).includes('Skill'));
 });
+
+test('a background job or task can run on its own model; otherwise the group setting applies', () => {
+  const group = { chatId: -1004, title: 'T', enabled: true, enabledAt: '2026-12-01T00:00:00Z', enabledBy: 1, model: 'claude-sonnet-5-5' };
+  const base = { group, question: 'q', asker: 'Alice', askerId: 1, botName: 'Sekre' };
+  assert.equal(buildSecretaryOptions(base as never, new AbortController(), []).model, 'claude-sonnet-5-5');
+  assert.equal(buildSecretaryOptions({ ...base, model: 'claude-fable-5-2' } as never, new AbortController(), []).model, 'claude-fable-5-2');
+});

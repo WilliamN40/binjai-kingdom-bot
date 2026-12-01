@@ -123,7 +123,7 @@ export interface AskParams {
   /** Saves a file or picture posted earlier in the group into the workspace; returns its path there. */
   fetchFile?: (messageId: number) => Promise<string>;
   /** Starts a background job (a longer secretary run that posts when done); returns its id. */
-  startJob?: (instruction: string, title: string, effort?: EffortLevel) => StartedJob;
+  startJob?: (instruction: string, title: string, effort?: EffortLevel, model?: string) => StartedJob;
   /** True for a background job's own run. */
   background?: boolean;
   /** Overrides for longer runs (background jobs). */
@@ -135,6 +135,8 @@ export interface AskParams {
   scheduled?: boolean;
   /** Overrides the group's effort level for this run (a scheduled task can carry its own). */
   effort?: EffortLevel;
+  /** Overrides the group's model for this run (a full model id; a background job or task can carry its own). */
+  model?: string;
   /** This run's entry among the group's running work (set by askSecretary). */
   workId?: string;
   /**
@@ -659,10 +661,15 @@ function secretaryTools(params: AskParams) {
             .max(8000)
             .describe('Everything the job needs to know, standing on its own: the goal, details from the conversation, what to post at the end.'),
           effort: z.enum(EFFORT_LEVELS).optional(),
+          model: z.string().max(80).optional().describe('Only if it should differ from the group setting: fable, opus, sonnet, haiku or a full "claude-..." model id.'),
         },
-        async ({ title, instruction, effort }) => {
+        async ({ title, instruction, effort, model }) => {
           try {
-            const job = startJob(instruction, title, effort);
+            const modelId = model && model.trim().toLowerCase() !== 'default' ? resolveModel(model) : undefined;
+            if (model && model.trim().toLowerCase() !== 'default' && !modelId) {
+              return failed(`"${model}" is not a Claude model. Use fable, opus, sonnet, haiku or a full claude-... id.`);
+            }
+            const job = startJob(instruction, title, effort, modelId);
             return ok(
               job.started
                 ? `Background job ${job.id} ("${title}") started. It will post its result as a reply when it finishes.`
@@ -773,6 +780,7 @@ function secretaryTools(params: AskParams) {
               .max(2000)
               .describe('The reminder text, the instruction for a task (must stand on its own), or the script path for a script.'),
             effort: z.enum(EFFORT_LEVELS).optional().describe('Tasks only: effort level for this task, if it should differ from the group setting.'),
+            model: z.string().max(80).optional().describe('Tasks only: ' + 'Only if it should differ from the group setting: fable, opus, sonnet, haiku or a full "claude-..." model id.'),
             at: z.string().optional().describe(`One-time local date and time, e.g. 2026-12-01T09:00 (${config.SECRETARY_TIMEZONE}).`),
             cron: z
               .string()
@@ -781,12 +789,17 @@ function secretaryTools(params: AskParams) {
             every_seconds: z.number().int().positive().max(31 * 86400).optional().describe('Repeat every this many seconds, e.g. 30.'),
             until: z.string().optional().describe(`For repeating ones: stop after this local date and time, e.g. 2026-12-01T19:30 (${config.SECRETARY_TIMEZONE}).`),
           },
-          async ({ kind, text, at, cron, effort, every_seconds, until }) => {
+          async ({ kind, text, at, cron, effort, model, every_seconds, until }) => {
             try {
+              const modelId = model && model.trim().toLowerCase() !== 'default' ? resolveModel(model) : undefined;
+              if (model && model.trim().toLowerCase() !== 'default' && !modelId) {
+                return failed(`"${model}" is not a Claude model. Use fable, opus, sonnet, haiku or a full claude-... id.`);
+              }
               const schedule = createSchedule(chatId, {
                 kind,
                 text,
                 effort,
+                model: modelId,
                 at,
                 cron,
                 everySeconds: every_seconds,
@@ -1143,7 +1156,7 @@ export function buildSecretaryOptions(
 
   return {
     cwd: root,
-    model: group.model || config.SECRETARY_MODEL || config.CLAUDE_MODEL,
+    model: params.model || group.model || config.SECRETARY_MODEL || config.CLAUDE_MODEL,
     effort: params.effort ?? group.effort ?? config.SECRETARY_EFFORT,
     systemPrompt: buildSystemPrompt(group, params.botName),
     tools: builtinTools,
