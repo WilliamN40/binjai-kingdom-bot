@@ -22,6 +22,7 @@ import {
   hasHookCommands,
   hookMakerId,
   listHooks,
+  hookTakingOverCommand,
   madeHook,
   menuCommands,
   onHooksChanged,
@@ -2017,7 +2018,7 @@ function helpText(me: BotFullInfo): string {
     '• /catchup — what happened since you last wrote here',
     '• /reminders — list reminders, recurring tasks and scheduled scripts',
     '• /hooks — scripts that react to messages; /hooks off <name> switches one off',
-    '• /usage [days] — Claude plan limits (5-hour and weekly) and who used how much',
+    '• /usage [days] — Claude plan limits (5-hour and weekly) and who used how much (a hook may draw it as a picture; /usage text always gives the text)',
     '• /stop — stop the answer I am working on',
     '• /queue — background jobs in line; owner/managers move one with /queue top <id> or /queue <id> <place>',
     '• /status — what I am recording',
@@ -2210,7 +2211,13 @@ async function handleGroupCommand(
     }
 
     case 'usage': {
-      const days = Math.min(Math.max(parseInt(args, 10) || 7, 1), 365);
+      // "/usage text [days]" always gives the built-in text listing.
+      const asText = /^text\b/i.test(args);
+      const rest = asText ? args.replace(/^text\b\s*/i, '') : args;
+      // A hook that lists /usage among its commands (e.g. one drawing it as a PNG) answers it
+      // instead; it already saw this message. Only while hooks can actually run.
+      if (!asText && sandboxEnabled() && config.SECRETARY_HOOKS && hookTakingOverCommand(chatId, 'usage')) return;
+      const days = Math.min(Math.max(parseInt(rest, 10) || 7, 1), 365);
       await say(formatUsage(chatId, days));
       return;
     }

@@ -87,3 +87,22 @@ test('a failed call is tried again on the next sync', async () => {
   await syncGroupMenu(api, chatId);
   assert.equal(sets, 2);
 });
+
+test('a hook can take over /usage (a read-only report) but never commands that change things', () => {
+  const chatId = -1007770102;
+  assert.equal(hooks.hookTakingOverCommand(chatId, 'usage'), undefined);
+  hooks.saveHook(chatId, {
+    name: 'usage_png',
+    file: 'usage_png.py',
+    description: 'usage as a PNG',
+    createdBy: 'Parvez',
+    commands: [
+      { command: 'usage', description: 'Usage chart' },
+      { command: 'deploy', description: 'not allowed to take this over' },
+    ],
+  });
+  assert.equal(hooks.hookTakingOverCommand(chatId, 'usage')?.name, 'usage_png');
+  assert.equal(hooks.hookTakingOverCommand(chatId, 'deploy'), undefined);
+  hooks.setHookEnabled(chatId, 'usage_png', false);
+  assert.equal(hooks.hookTakingOverCommand(chatId, 'usage'), undefined);
+});
