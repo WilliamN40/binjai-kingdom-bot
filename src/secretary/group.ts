@@ -1905,7 +1905,7 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
     inFlight++;
     const trace = new RunTrace();
     const runStarted = Date.now();
-    const usageBase: UsageBase = { kind: 'task', name: schedule.text.slice(0, 40), thread: schedule.threadId, ref: schedule.id };
+    const usageBase: UsageBase = { kind: 'task', name: schedule.text.replace(/\s+/g, ' ').trim().slice(0, 200), thread: schedule.threadId, ref: schedule.id };
     try {
       const result = await answerSlots.run(() =>
         askSecretary({
