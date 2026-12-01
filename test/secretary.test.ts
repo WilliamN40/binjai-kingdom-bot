@@ -60,6 +60,8 @@ async function bridgeRequest(server: { env: Record<string, string> }): Promise<R
       });
       let stderr = '';
       child.stderr.on('data', (chunk) => (stderr += chunk));
+      // Like Claude: the bridge connects once it is asked to initialize (it starts servers lazily).
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } }) + '\n');
       child.on('exit', (code) => { if (code) reject(new Error(`bridge exited ${code}: ${stderr}`)); });
       setTimeout(() => { child.kill(); reject(new Error('bridge sent nothing')); }, 15_000).unref();
     });

@@ -210,6 +210,9 @@ export function sdkMcpServers(
         // can read with ps, so the values themselves must not.
         MCP_BRIDGE_SECRETS: secretsFilePath(),
         MCP_BRIDGE_CHAT: String(chatId),
+        // The bridge's copies of each server's handshake and tool list, so a server starts only
+        // when a run actually uses it. On the bot's side, outside anything the workspace can write.
+        MCP_BRIDGE_CACHE: path.join(config.DATA_DIR, 'mcp-cache', path.basename(groupDir(chatId))),
       },
     };
   }
