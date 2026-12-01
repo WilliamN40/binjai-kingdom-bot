@@ -54,7 +54,25 @@ const envSchema = z.object({
   SECRETARY_JOB_TIMEOUT_MS: z.string().default('7200000').transform(toInt),
   // How much recent transcript is placed directly in each prompt (older history is searched on demand)
   SECRETARY_CONTEXT_CHARS: z.string().default('40000').transform(toInt),
-  SECRETARY_MAX_CONCURRENT: z.string().default('4').transform(toInt),
+  // Direct answers (mentions, replies, /ask) running at once for sure; more, up to the HARD
+  // ceiling, while the bot's container has ANSWER_MIN_FREE_MB free for another Claude process
+  // (each is roughly 200-300 MB). Scheduled tasks and background jobs have their own pools below,
+  // so they never hold a question up.
+  SECRETARY_MAX_CONCURRENT: z.string().default('6').transform(toInt),
+  SECRETARY_MAX_CONCURRENT_HARD: z.string().default('10').transform(toInt),
+  SECRETARY_ANSWER_MIN_FREE_MB: z.string().default('600').transform(toInt),
+  // Scheduled tasks (kind "task") running at once; further ones wait their turn
+  SECRETARY_MAX_TASKS: z.string().default('2').transform(toInt),
+  // Background jobs per group: MIN always may run at once; more, up to MAX, only while the
+  // container has JOBS_MIN_FREE_MB free, its 5-minute CPU average is under JOBS_MAX_CPU percent,
+  // and, from JOBS_CLAUDE_GATE_FROM running jobs on, the Claude account in use is under
+  // JOBS_CLAUDE_MAX_USED (0..1) of its 5-hour window.
+  SECRETARY_JOBS_MIN: z.string().default('2').transform(toInt),
+  SECRETARY_JOBS_MAX: z.string().default('6').transform(toInt),
+  SECRETARY_JOBS_MIN_FREE_MB: z.string().default('1536').transform(toInt),
+  SECRETARY_JOBS_MAX_CPU: z.string().default('70').transform(toInt),
+  SECRETARY_JOBS_CLAUDE_GATE_FROM: z.string().default('3').transform(toInt),
+  SECRETARY_JOBS_CLAUDE_MAX_USED: z.string().default('0.5').transform((v) => parseFloat(v)),
   // Attach the photo when someone asks about an image (caption mention or reply to a photo)
   SECRETARY_VISION: z.string().default('true').transform(toBool),
   // Unix socket of the sandbox runner. When set, the secretary can run commands and

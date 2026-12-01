@@ -1,6 +1,9 @@
 /**
  * The waiting line for background jobs. A group runs a few jobs at once; further ones wait
  * their turn in arrival order instead of being refused, and start as running ones finish.
+ * How many is dynamic: `minRunning` always may run, and more, up to `maxRunning`, while
+ * `mayStartMore` agrees (the server has room, see capacity.ts). The caller pumps the line now
+ * and then, so a job waiting for room starts once there is some.
  * While `hold()` is true (a deploy is waiting for the bot to go quiet) nothing new starts; the
  * caller keeps waiting jobs on disk, so they survive the restart and start afterwards.
  */
@@ -11,8 +14,15 @@ export interface QueuedJob {
 }
 
 export interface JobQueueOptions<T extends QueuedJob> {
-  /** Jobs of one group that may run at the same time. */
+  /** Jobs of one group that may run at the same time, at most. */
   maxRunning: number;
+  /** Jobs of one group that may always run at the same time (default: maxRunning). */
+  minRunning?: number;
+  /**
+   * Asked before a job beyond `minRunning` starts: `running` jobs of this group and `total` in
+   * all groups run now. Without it, jobs run up to `maxRunning`.
+   */
+  mayStartMore?: (chatId: number, running: number, total: number) => boolean;
   /** Jobs of one group that may wait; a further one is refused. */
   maxWaiting: number;
   /** Runs the job; the queue moves on when the promise settles, however it ends. */
@@ -46,6 +56,24 @@ export function createJobQueue<T extends QueuedJob>(options: JobQueueOptions<T>)
   const runningSpecs = new Map<string, T>();
   const lines = new Map<number, T[]>();
   const held = () => options.hold?.() ?? false;
+  const minRunning = Math.min(options.minRunning ?? options.maxRunning, options.maxRunning);
+  const total = () => {
+    let n = 0;
+    for (const set of running.values()) n += set.size;
+    return n;
+  };
+  /** Whether one more job of this group may start now (holds aside). */
+  const room = (chatId: number): boolean => {
+    const here = running.get(chatId)?.size ?? 0;
+    if (here >= options.maxRunning) return false;
+    if (here < minRunning) return true;
+    if (!options.mayStartMore) return true;
+    try {
+      return options.mayStartMore(chatId, here, total());
+    } catch {
+      return false;
+    }
+  };
 
   function start(job: T): void {
     const active = running.get(job.chatId) ?? new Set<string>();
@@ -71,7 +99,7 @@ export function createJobQueue<T extends QueuedJob>(options: JobQueueOptions<T>)
     if (held()) return;
     for (const id of chatId === undefined ? [...lines.keys()] : [chatId]) {
       const line = lines.get(id);
-      while (line?.length && (running.get(id)?.size ?? 0) < options.maxRunning) {
+      while (line?.length && room(id)) {
         const job = line.shift()!;
         options.onStart?.(job);
         start(job);
@@ -83,14 +111,14 @@ export function createJobQueue<T extends QueuedJob>(options: JobQueueOptions<T>)
   return {
     submit(job) {
       const line = lines.get(job.chatId) ?? [];
-      const free = (running.get(job.chatId)?.size ?? 0) < options.maxRunning;
       // Never jump the line: a job starts at once only when nobody is waiting.
-      if (free && !line.length && !held()) {
+      if (!line.length && !held() && room(job.chatId)) {
         start(job);
         return { state: 'started', ahead: 0 };
       }
       if (line.length >= options.maxWaiting) {
-        throw new Error(`This group already has ${options.maxRunning} background jobs running and ${line.length} waiting. Wait for some to finish, or /stop.`);
+        const here = running.get(job.chatId)?.size ?? 0;
+        throw new Error(`This group already has ${here} background jobs running and ${line.length} waiting. Wait for some to finish, or /stop.`);
       }
       line.push(job);
       lines.set(job.chatId, line);
