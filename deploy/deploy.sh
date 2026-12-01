@@ -175,6 +175,7 @@ auto_count_today() {
 }
 
 PF=""
+R_DETAIL=""
 PF_TEST_IMAGE=""
 PF_BOOT_IMAGE=""
 cleanup_preflight() {
@@ -202,13 +203,17 @@ preflight() {
   log "pre-flight: typecheck, full test suite and build (no network, no secrets)"
   if ! timeout "${PREFLIGHT_TEST_TIMEOUT_SECONDS:-1500}" docker run --rm --network none --memory 2g --cpus 1 --cpu-shares 256 --pids-limit 1024 \
       --cap-drop ALL --security-opt no-new-privileges "$PF_TEST_IMAGE" >> "$LOG" 2>&1; then
-    R_STAGE="the pre-flight tests"; return 1
+    R_STAGE="the pre-flight tests"
+    R_DETAIL=$(grep -m1 -E '^[[:space:]]*not ok|error TS[0-9]+' "$LOG" | sed 's/^[[:space:]]*//' | cut -c1-180)
+    return 1
   fi
   log "pre-flight: building the production image"
   if ! docker build -q -t "$PF_BOOT_IMAGE" "$PF" >> "$LOG" 2>&1; then
     R_STAGE="in the pre-flight (production image build)"; return 1
   fi
   log "pre-flight: dry boot (--self-check, no network, scratch data)"
+  # HOME too: the image's /home/node is read-only here (--read-only), and the bot creates
+  # ~/.claudegram while its modules load, so without a writable HOME every dry boot crashed.
   # docker run --env-file keeps quotes that compose would strip, so hand it the values as compose reads them.
   python3 - "$APP_DIR/.env" "$PF.env" <<'EOF'
 import os, re, sys
@@ -236,12 +241,16 @@ os.close(fd)
 EOF
   local out
   out=$(timeout "${PREFLIGHT_BOOT_TIMEOUT_SECONDS:-120}" docker run --rm --network none --env-file "$PF.env" \
-      -e DATA_DIR=/tmp/data -e WORKSPACE_DIR=/tmp/workspace -e BOT_MODE=prod -e CLAUDE_CONFIG_DIR=/tmp/claude \
+      -e DATA_DIR=/tmp/data -e WORKSPACE_DIR=/tmp/workspace -e BOT_MODE=prod -e CLAUDE_CONFIG_DIR=/tmp/claude -e HOME=/tmp/home \
       --read-only --tmpfs /tmp --memory 1g --cap-drop ALL --security-opt no-new-privileges \
       "$PF_BOOT_IMAGE" node dist/index.js --self-check 2>&1)
   echo "$out" | tail -n 20 >> "$LOG"
   if ! grep -q 'SELF-CHECK OK' <<< "$out"; then
-    R_STAGE="the dry boot"; return 1
+    R_STAGE="the dry boot"
+    R_DETAIL=$(grep -m1 -E '(^|[^A-Za-z])[A-Za-z]*Error\b|ERR_|timeout' <<< "$out" | cut -c1-180)
+    [ -n "$R_DETAIL" ] || R_DETAIL=$(grep -v '^[[:space:]]*$' <<< "$out" | tail -n 1 | cut -c1-180)
+    [ -n "$R_DETAIL" ] || R_DETAIL="no output (timed out after ${PREFLIGHT_BOOT_TIMEOUT_SECONDS:-120}s, or docker run failed)"
+    return 1
   fi
   log "pre-flight passed"
   return 0
@@ -276,7 +285,8 @@ if [ "$AUTO" = "True" ]; then
   sensitive=$(git_as_app diff --name-only "$PREVIOUS" "$SHA" | grep -E "$SENSITIVE_RE" | head -n 6 | tr '\n' ' ')
   [ -z "$sensitive" ] || refuse "It changes files that need the owner's /deploy: ${sensitive% }."
   if ! preflight; then
-    log "pre-flight failed"
+    # The chat report shows only the last log line, so that line says what went wrong.
+    log "pre-flight failed${R_DETAIL:+: $R_DETAIL}"
     FAILURE=$(tail_log)
     cleanup_preflight
     R_ROLLED_BACK=false
