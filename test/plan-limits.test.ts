@@ -76,3 +76,19 @@ test('/usage starts with the plan limits', () => {
   limits.recordRateLimit({ unifiedWindows: { five_hour: { utilization: 0.5, resetsAt: inAnHour } } });
   assert.match(formatUsage(-1007770001, 7), /^Claude plan limits \(whole bot account[\s\S]*5-hour: 50% used[\s\S]*No Claude usage in this group/);
 });
+
+test('readings are mirrored into every group folder for workspace scripts (the /usage PNG)', () => {
+  const groupA = path.join(dataDir, 'groups', 'group_111');
+  const groupB = path.join(dataDir, 'groups', 'group_222');
+  fs.mkdirSync(groupA, { recursive: true });
+  fs.mkdirSync(groupB, { recursive: true });
+  limits.recordRateLimit(
+    { unifiedWindows: { five_hour: { utilization: 0.5, resetsAt: 1796101200, status: 'allowed' } } },
+    NOW,
+    2,
+  );
+  for (const dir of [groupA, groupB]) {
+    const copy = JSON.parse(fs.readFileSync(path.join(dir, 'plan-limits.json'), 'utf8'));
+    assert.equal(copy['2'].five_hour.utilization, 0.5);
+  }
+});
