@@ -210,7 +210,7 @@ This group is a forum split into topics, and every line carries its topic tag. P
     : '';
 
   const vision = config.SECRETARY_VISION
-    ? ' To see a photo or image from the record, call view_image with its msg number; do it whenever the answer may be in a picture (a screenshot, a list, a menu) rather than saying you cannot read it. To open any other file from the record (a PDF, a spreadsheet, a voice note), fetch_file saves it into your workspace.'
+    ? ' To see a photo, image or sticker from the record, call view_image with its msg number (animated and video stickers show as their still thumbnail); do it whenever the answer may be in a picture (a screenshot, a list, a menu) rather than saying you cannot read it. To open any other file from the record (a PDF, a spreadsheet, a voice note), fetch_file saves it into your workspace.'
     : ' You cannot see what is in it unless an image is attached to the question.';
 
   const links = linkBase
@@ -761,7 +761,7 @@ function secretaryTools(params: AskParams) {
     tools.push(
       tool(
         'view_image',
-        'Look at pictures: one that was posted in the group, by its msg number from the record' +
+        'Look at pictures: one that was posted in the group (a photo, an image file or a sticker), by its msg number from the record' +
           (fromWorkspace
             ? ', or image files in the workspace, by path (JPEG, PNG, GIF or WebP, up to 4.5 MB each, at most 4 per call; shrink bigger ones first, e.g. with ImageMagick).'
             : '.'),
