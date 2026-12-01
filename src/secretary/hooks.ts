@@ -31,8 +31,16 @@ export interface Hook {
   createdAt: string;
   /** Which events it runs on; unset means new and edited messages only. */
   events?: HookEventType[];
+  /** Slash commands this hook answers, shown in the group's "/" menu while the hook is on. */
+  commands?: HookCommand[];
   lastError?: string;
   lastErrorAt?: string;
+}
+
+export interface HookCommand {
+  /** Without the slash: lowercase letters, digits and "_", as Telegram requires. */
+  command: string;
+  description: string;
 }
 
 export type HookAction =
@@ -62,6 +70,58 @@ const NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const FILE_PATTERN = /^[A-Za-z0-9][\w.-]{0,79}\.(py|js|mjs|sh)$/;
 const MAX_HOOKS = 30;
 const MAX_ACTIONS_PER_HOOK = 5;
+const COMMAND_PATTERN = /^[a-z0-9_]{1,32}$/;
+const MAX_COMMANDS_PER_HOOK = 10;
+
+/** Told when a group's hooks change, so the group's command menu can follow. */
+let hooksChanged: ((chatId: number) => void) | undefined;
+
+export function onHooksChanged(listener: ((chatId: number) => void) | undefined): void {
+  hooksChanged = listener;
+}
+
+/** Checks and cleans the commands given for a hook; throws on a bad one. */
+export function normalizeCommands(input: Array<{ command: string; description: string }> | undefined): HookCommand[] | undefined {
+  if (!input?.length) return undefined;
+  if (input.length > MAX_COMMANDS_PER_HOOK) throw new Error(`A hook can add at most ${MAX_COMMANDS_PER_HOOK} commands.`);
+  const seen = new Set<string>();
+  const commands: HookCommand[] = [];
+  for (const item of input) {
+    const command = item.command.trim().replace(/^\//, '').toLowerCase();
+    const description = item.description.trim().slice(0, 256);
+    if (!COMMAND_PATTERN.test(command)) {
+      throw new Error(`"${item.command}" is not a valid command: 1-32 lowercase letters, digits and "_".`);
+    }
+    if (!description) throw new Error(`The command /${command} needs a short description.`);
+    if (seen.has(command)) continue;
+    seen.add(command);
+    commands.push({ command, description });
+  }
+  return commands;
+}
+
+/**
+ * The group's "/" menu: the built-in commands, then the commands of its enabled hooks
+ * (built-in names win, no duplicates, at most 100 as Telegram allows).
+ */
+export function menuCommands(chatId: number, builtIn: HookCommand[]): HookCommand[] {
+  const menu = [...builtIn];
+  const taken = new Set(builtIn.map((c) => c.command));
+  for (const hook of load(chatId)) {
+    if (!hook.enabled) continue;
+    for (const c of hook.commands ?? []) {
+      if (taken.has(c.command) || menu.length >= 100) continue;
+      taken.add(c.command);
+      menu.push(c);
+    }
+  }
+  return menu;
+}
+
+/** True when any enabled hook of the group adds a command to the menu. */
+export function hasHookCommands(chatId: number): boolean {
+  return load(chatId).some((hook) => hook.enabled && (hook.commands?.length ?? 0) > 0);
+}
 
 const cache = new Map<number, Hook[]>();
 
@@ -86,6 +146,11 @@ function load(chatId: number): Hook[] {
 function save(chatId: number): void {
   fs.mkdirSync(groupDir(chatId), { recursive: true });
   atomicWriteFileSync(filePath(chatId), JSON.stringify(load(chatId), null, 2));
+  try {
+    hooksChanged?.(chatId);
+  } catch (error) {
+    console.warn(`[Hooks] ${chatId}: updating the command menu failed: ${(error as Error).message}`);
+  }
 }
 
 export function listHooks(chatId: number): Hook[] {
@@ -99,8 +164,17 @@ export function hasActiveHooks(chatId: number, type?: HookEventType): boolean {
 /** Register a hook, or update the one with the same name. It starts enabled. */
 export function saveHook(
   chatId: number,
-  input: { name: string; file: string; description: string; createdBy: string; events?: HookEventType[] },
+  input: {
+    name: string;
+    file: string;
+    description: string;
+    createdBy: string;
+    events?: HookEventType[];
+    /** Unset keeps the hook's current commands; an empty list removes them. */
+    commands?: Array<{ command: string; description: string }>;
+  },
 ): Hook {
+  const commands = input.commands === undefined ? undefined : normalizeCommands(input.commands) ?? [];
   const events = input.events?.length ? [...new Set(input.events)].filter((e) => HOOK_EVENTS.includes(e)) : undefined;
   const sameAsDefault = !events || (events.length === 2 && events.includes('message') && events.includes('edit'));
   const name = input.name.trim().toLowerCase();
@@ -120,6 +194,10 @@ export function saveHook(
     existing.enabled = true;
     if (sameAsDefault) delete existing.events;
     else existing.events = events;
+    if (commands !== undefined) {
+      if (commands.length) existing.commands = commands;
+      else delete existing.commands;
+    }
     delete existing.lastError;
     delete existing.lastErrorAt;
     save(chatId);
@@ -135,6 +213,7 @@ export function saveHook(
     createdBy: input.createdBy,
     createdAt: new Date().toISOString(),
     ...(sameAsDefault ? {} : { events }),
+    ...(commands?.length ? { commands } : {}),
   };
   hooks.push(hook);
   save(chatId);
@@ -162,7 +241,8 @@ export function describeHook(hook: Hook): string {
   const state = hook.enabled ? 'on' : 'off';
   const error = hook.lastError ? ` (last error ${hook.lastErrorAt}: ${hook.lastError})` : '';
   const events = hook.events ? `, on ${hook.events.join('/')}` : '';
-  return `[${hook.name}] ${state}${events}, hooks/${hook.file}, by ${hook.createdBy}: ${hook.description}${error}`;
+  const commands = hook.commands?.length ? `, menu ${hook.commands.map((c) => `/${c.command}`).join(' ')}` : '';
+  return `[${hook.name}] ${state}${events}${commands}, hooks/${hook.file}, by ${hook.createdBy}: ${hook.description}${error}`;
 }
 
 export function forgetHooks(chatId: number): void {

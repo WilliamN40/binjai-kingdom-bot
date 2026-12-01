@@ -773,3 +773,23 @@ test('schedules can repeat every few seconds until a set time, within limits the
   assert.throws(() => schedule.createSchedule(chatId, { kind: 'message', text: 'x', everySeconds: 30, createdBy: 'A' }), /at most every 60 seconds/);
   assert.equal(schedule.createSchedule(chatId, { kind: 'task', text: 'x', everySeconds: 60, createdBy: 'A' }).everySeconds, 60);
 });
+
+test('hook commands join the group menu while the hook is on', () => {
+  const chatId = -1009990031;
+  const builtIn = [{ command: 'ask', description: 'Ask' }];
+  hooks.saveHook(chatId, {
+    name: 'mon', file: 'mon.sh', description: 'status', createdBy: 'Alice',
+    commands: [{ command: '/Mon', description: 'Machine status' }, { command: 'ask', description: 'clash' }],
+  });
+  assert.deepEqual(hooks.menuCommands(chatId, builtIn).map((c) => c.command), ['ask', 'mon'], 'built-ins win, slash and case cleaned');
+  assert.equal(hooks.hasHookCommands(chatId), true);
+  hooks.saveHook(chatId, { name: 'mon', file: 'mon.sh', description: 'status v2', createdBy: 'Alice' });
+  assert.equal(hooks.listHooks(chatId)[0].commands?.length, 2, 'omitting commands keeps them');
+  hooks.setHookEnabled(chatId, 'mon', false);
+  assert.equal(hooks.hasHookCommands(chatId), false);
+  assert.deepEqual(hooks.menuCommands(chatId, builtIn).map((c) => c.command), ['ask']);
+  assert.throws(() => hooks.saveHook(chatId, { name: 'bad', file: 'b.sh', description: 'd', createdBy: 'A', commands: [{ command: 'no-dash', description: 'x' }] }), /not a valid command/);
+  hooks.saveHook(chatId, { name: 'mon', file: 'mon.sh', description: 'status', createdBy: 'Alice', commands: [] });
+  assert.equal(hooks.listHooks(chatId)[0].commands, undefined, '[] removes them');
+  hooks.removeHook(chatId, 'mon');
+});

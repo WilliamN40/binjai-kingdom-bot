@@ -18,7 +18,10 @@ import {
   describeHook,
   forgetHooks,
   hasActiveHooks,
+  hasHookCommands,
   listHooks,
+  menuCommands,
+  onHooksChanged,
   parseActions,
   runHooks,
   runHooksForEvent,
@@ -2065,7 +2068,54 @@ async function handleGroupEvent(ctx: Context): Promise<boolean> {
   return true;
 }
 
+// ── Command menu per group ───────────────────────────────────────────
+
+/** The API the menus are set with; known from the first update the bot handles. */
+let menuApi: Api | undefined;
+/**
+ * What each group's menu was last set to: a list of commands, or "shared" for the menu all
+ * groups share. Telegram is only called when this changes, because hooks are saved often (every
+ * time a hook's error state flips) and the menu rarely changes.
+ */
+const appliedMenus = new Map<number, string>();
+
+/**
+ * Gives a group its own "/" menu when its hooks add commands (built-ins + hook commands),
+ * and drops it back to the menu all groups share when none are left.
+ */
+export async function syncGroupMenu(api: Api, chatId: number): Promise<void> {
+  const scope = { type: 'chat' as const, chat_id: chatId };
+  const own = hasHookCommands(chatId);
+  const menu = own ? menuCommands(chatId, GROUP_COMMANDS) : [];
+  const wanted = own ? JSON.stringify(menu) : 'shared';
+  if (appliedMenus.get(chatId) === wanted) return;
+  try {
+    if (own) await api.setMyCommands(menu, { scope });
+    else await api.deleteMyCommands({ scope });
+    appliedMenus.set(chatId, wanted);
+  } catch (error) {
+    appliedMenus.delete(chatId); // try again on the next change
+    console.warn(`[Secretary] ${chatId}: setting the command menu failed: ${(error as Error).message}`);
+  }
+}
+
+/**
+ * From the first update on, keep each group's menu in step with its hooks. At startup every
+ * enabled group is synced once, so a menu left over from before a restart is corrected too.
+ */
+function startGroupMenus(api: Api): void {
+  if (menuApi) return;
+  menuApi = api;
+  onHooksChanged((chatId) => {
+    if (menuApi) void syncGroupMenu(menuApi, chatId);
+  });
+  for (const group of listGroups()) {
+    if (group.enabled) void syncGroupMenu(api, group.chatId);
+  }
+}
+
 export async function secretaryMiddleware(ctx: Context, next: NextFunction): Promise<void> {
+  startGroupMenus(ctx.api);
   if (await handleGroupEvent(ctx)) return;
   if (ctx.myChatMember) {
     await handleMembershipChange(ctx);
