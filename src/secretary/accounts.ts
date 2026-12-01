@@ -1,11 +1,95 @@
 /**
  * The Claude accounts the secretary runs on: CLAUDE_CODE_OAUTH_TOKEN, plus CLAUDE_CODE_OAUTH_TOKEN_2
- * up to _9 when set (in .env, never in chat). Each run starts on the account with the most room
- * left in its plan windows; one at its 5-hour or weekly limit is skipped until that resets.
- * Readings come from the runs themselves (plan-limits.ts), so nothing is fetched.
+ * up to _9, from .env; the owner or a manager can replace any of them from chat with
+ * "/secret CLAUDE_TOKEN_<n> <token>" (kept in DATA_DIR/claude-accounts.json, apart from the
+ * group's own secrets, so it never reaches the workspace).
+ *
+ * Fill-first: runs use the lowest-numbered account until it is 90% full (5-hour or weekly), then
+ * the next, so one account drains while the others stay fresh and its token can be swapped in
+ * time. One at a limit is skipped until it resets. Readings come from the runs themselves
+ * (plan-limits.ts), so nothing is fetched.
  */
 
-import { accountLoad, limitedUntil, localWhen, recordLimitReached } from './plan-limits.js';
+import * as fs from 'fs';
+import * as path from 'path';
+import { config } from '../config.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { accountLoad, forgetAccountReadings, limitedUntil, localWhen, recordLimitReached } from './plan-limits.js';
+
+/** How full an account may get before runs move on to the next one. */
+export const FILL_UP_TO = 0.9;
+
+interface StoredToken {
+  token: string;
+  setBy: string;
+  setAt: string;
+}
+
+function storePath(): string {
+  return path.join(config.DATA_DIR, 'claude-accounts.json');
+}
+
+function readStore(): Record<string, StoredToken> {
+  try {
+    return JSON.parse(fs.readFileSync(storePath(), 'utf8')) as Record<string, StoredToken>;
+  } catch {
+    return {};
+  }
+}
+
+function writeStore(store: Record<string, StoredToken>): void {
+  fs.mkdirSync(config.DATA_DIR, { recursive: true });
+  atomicWriteFileSync(storePath(), JSON.stringify(store, null, 2), { mode: 0o600 });
+}
+
+/** What a Claude subscription token looks like (from `claude setup-token`). */
+const OAUTH_TOKEN = /^sk-ant-oat\d{2}-[A-Za-z0-9_-]{40,}$/;
+
+/** The secret names that set a Claude account from chat: CLAUDE_TOKEN_1 .. CLAUDE_TOKEN_9. */
+export function claudeTokenSlot(name: string): number | undefined {
+  const match = /^CLAUDE_TOKEN_([1-9])$/i.exec(name.trim());
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * Replaces (or adds) account `index`'s token. Its old readings are dropped: it is a new account.
+ * Returns what was stored there before, so a token that turns out not to work can be put back.
+ */
+export function setAccountToken(index: number, token: string, setBy: string, now = new Date()): StoredToken | undefined {
+  const value = token.trim();
+  if (!OAUTH_TOKEN.test(value)) {
+    throw new Error('That does not look like a Claude token. It starts with sk-ant-oat01- (make one with `claude setup-token` on a computer logged in to that Claude account).');
+  }
+  const store = readStore();
+  const before = store[index];
+  writeStore({ ...store, [index]: { token: value, setBy, setAt: now.toISOString() } });
+  forgetAccountReadings(index);
+  return before;
+}
+
+/** Puts back what setAccountToken replaced (or removes the slot when nothing was there). */
+export function restoreAccountToken(index: number, before: StoredToken | undefined): void {
+  const store = readStore();
+  if (before) store[index] = before;
+  else delete store[index];
+  writeStore(store);
+  forgetAccountReadings(index);
+}
+
+/** Removes a token set from chat; the account falls back to its .env token, if any. */
+export function unsetAccountToken(index: number): boolean {
+  const store = readStore();
+  if (!store[index]) return false;
+  delete store[index];
+  writeStore(store);
+  forgetAccountReadings(index);
+  return true;
+}
+
+/** Who last set each account's token from chat, for listings (never the token). */
+export function accountTokenInfo(): Record<number, { setBy: string; setAt: string }> {
+  return Object.fromEntries(Object.entries(readStore()).map(([index, t]) => [Number(index), { setBy: t.setBy, setAt: t.setAt }]));
+}
 
 export interface ClaudeAccount {
   /** 1 for CLAUDE_CODE_OAUTH_TOKEN, n for CLAUDE_CODE_OAUTH_TOKEN_n. */
@@ -17,21 +101,27 @@ export interface ClaudeAccount {
 const EXTRA_TOKEN = /^CLAUDE_CODE_OAUTH_TOKEN_([2-9])$/;
 
 export function claudeAccounts(env: NodeJS.ProcessEnv = process.env): ClaudeAccount[] {
-  const accounts: ClaudeAccount[] = [{ index: 1, token: env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || undefined }];
+  const tokens = new Map<number, string | undefined>([[1, env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || undefined]]);
   for (const [key, value] of Object.entries(env)) {
     const match = EXTRA_TOKEN.exec(key);
-    if (match && value?.trim()) accounts.push({ index: Number(match[1]), token: value.trim() });
+    if (match && value?.trim()) tokens.set(Number(match[1]), value.trim());
   }
-  return accounts.sort((a, b) => a.index - b.index);
+  // A token set from chat replaces the one from .env.
+  for (const [index, stored] of Object.entries(readStore())) {
+    if (stored?.token) tokens.set(Number(index), stored.token);
+  }
+  return [...tokens].map(([index, token]) => ({ index, token })).sort((a, b) => a.index - b.index);
 }
 
 /**
- * The account to start a run on: of those not at a limit (and not in `skip`), the emptiest, the
- * lower number on a tie. Undefined when every account is at a limit.
+ * The account to start a run on: the lowest-numbered one under FILL_UP_TO that is not at a limit
+ * (and not in `skip`); when all are fuller than that, the emptiest. Undefined when every account
+ * is at a limit.
  */
 export function pickAccount(skip: ReadonlySet<number> = new Set(), now = Date.now(), env: NodeJS.ProcessEnv = process.env): ClaudeAccount | undefined {
   const usable = claudeAccounts(env).filter((account) => !skip.has(account.index) && limitedUntil(account.index, now) === undefined);
-  return usable.sort((a, b) => accountLoad(a.index, now) - accountLoad(b.index, now) || a.index - b.index)[0];
+  const roomy = usable.find((account) => accountLoad(account.index, now) < FILL_UP_TO);
+  return roomy ?? usable.sort((a, b) => accountLoad(a.index, now) - accountLoad(b.index, now) || a.index - b.index)[0];
 }
 
 export function anyAccountAvailable(now = Date.now()): boolean {

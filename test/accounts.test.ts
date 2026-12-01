@@ -33,16 +33,52 @@ test('accounts come from CLAUDE_CODE_OAUTH_TOKEN and CLAUDE_CODE_OAUTH_TOKEN_2..
   ], 'an empty one is skipped; account 1 may be the machine login');
 });
 
-test('a run starts on the account with the most room, skipping one at its limit until it resets', () => {
-  limits.recordRateLimit({ unifiedWindows: { five_hour: { utilization: 0.87, resetsAt: inHours(1), status: 'allowed' } } }, new Date(NOW), 1);
-  assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 2, 'nothing known about 2 yet: it has the most room');
-  limits.recordRateLimit({ unifiedWindows: { five_hour: { utilization: 0.95, resetsAt: inHours(3), status: 'allowed' } } }, new Date(NOW), 2);
-  assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 1, 'now 1 is emptier');
+test('fill-first: account 1 until it is 90% full, then the next; back to 1 once it resets', () => {
+  const five = (account: number, utilization: number, status = 'allowed', hours = 1) =>
+    limits.recordRateLimit({ unifiedWindows: { five_hour: { utilization, resetsAt: inHours(hours), status } } }, new Date(NOW), account);
+  assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 1, 'nothing known: account 1 first');
+  five(1, 0.87);
+  assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 1, '87%: still account 1 (2 stays fresh)');
+  five(1, 0.91);
+  assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 2, 'past 90%: on to account 2');
+  limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization: 0.93, resetsAt: inHours(100), status: 'allowed' } } }, new Date(NOW), 2);
+  assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 1, 'both past 90% (2 by its week): the emptier one');
 
-  limits.recordRateLimit({ status: 'rejected', rateLimitType: 'five_hour', utilization: 1, resetsAt: inHours(1) }, new Date(NOW), 1);
+  five(1, 1, 'rejected');
   assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 2, 'at its limit: skipped');
   assert.equal(accounts.pickAccount(new Set([2]), NOW, ENV), undefined, 'none left once 2 was tried');
-  assert.equal(accounts.pickAccount(new Set(), NOW + 2 * 3600_000, ENV)?.index, 1, 'back after its reset');
+  assert.equal(accounts.pickAccount(new Set(), NOW + 2 * 3600_000, ENV)?.index, 1, 'back to 1 after its reset');
+});
+
+test('a Claude token can be set from chat: it replaces the .env one, starts fresh, and can be put back', () => {
+  fs.rmSync(path.join(dataDir, 'claude-accounts.json'), { force: true });
+  const good = `sk-ant-oat01-${'A'.repeat(90)}`;
+  assert.equal(accounts.claudeTokenSlot('CLAUDE_TOKEN_2'), 2);
+  assert.equal(accounts.claudeTokenSlot('claude_token_3'), 3);
+  assert.equal(accounts.claudeTokenSlot('CLAUDE_TOKEN_0'), undefined);
+  assert.equal(accounts.claudeTokenSlot('OPENAI_KEY'), undefined);
+  assert.throws(() => accounts.setAccountToken(2, 'sk-proj-abc', 'W'), /does not look like a Claude token/);
+
+  limits.recordRateLimit({ unifiedWindows: { five_hour: { utilization: 0.99, resetsAt: inHours(1) } } }, new Date(NOW), 2);
+  const before = accounts.setAccountToken(2, ` ${good} `, 'William N (@WilliamN40)', new Date(NOW));
+  assert.equal(before, undefined);
+  assert.equal(accounts.claudeAccounts(ENV).find((a) => a.index === 2)?.token, good, 'replaces the .env token');
+  assert.equal(limits.accountLoad(2, NOW), 0, 'a new account: the old readings are gone');
+  assert.equal(accounts.accountTokenInfo()[2]?.setBy, 'William N (@WilliamN40)');
+  assert.ok(!JSON.stringify(accounts.accountTokenInfo()).includes('sk-ant'), 'listings never carry the token');
+  assert.equal((fs.statSync(path.join(dataDir, 'claude-accounts.json')).mode & 0o777).toString(8), process.platform === 'win32' ? (fs.statSync(path.join(dataDir, 'claude-accounts.json')).mode & 0o777).toString(8) : '600');
+
+  const third = `sk-ant-oat01-${'B'.repeat(90)}`;
+  const previous = accounts.setAccountToken(2, third, 'sean', new Date(NOW));
+  accounts.restoreAccountToken(2, previous);
+  assert.equal(accounts.claudeAccounts(ENV).find((a) => a.index === 2)?.token, good, 'a token that failed its check is rolled back');
+
+  accounts.setAccountToken(3, third, 'sean', new Date(NOW));
+  assert.deepEqual(accounts.claudeAccounts(ENV).map((a) => a.index), [1, 2, 3], 'a new account can be added from chat');
+  assert.equal(accounts.unsetAccountToken(2), true);
+  assert.equal(accounts.claudeAccounts(ENV).find((a) => a.index === 2)?.token, 'tok-two', 'back on the .env token');
+  assert.equal(accounts.unsetAccountToken(2), false);
+  fs.rmSync(path.join(dataDir, 'claude-accounts.json'), { force: true });
 });
 
 test('when every account is at its limit, people are told when it is back', () => {

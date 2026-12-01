@@ -88,8 +88,18 @@ import {
 import { detectTrigger } from './trigger.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
 import { endWorkById, findWork, noteWaitingJob } from './running.js';
-import { anyAccountAvailable, firstAccountBack } from './accounts.js';
-import { localWhen } from './plan-limits.js';
+import {
+  accountTokenInfo,
+  anyAccountAvailable,
+  claudeAccounts,
+  claudeTokenSlot,
+  firstAccountBack,
+  restoreAccountToken,
+  setAccountToken,
+  unsetAccountToken,
+} from './accounts.js';
+import { checkAccount } from './account-check.js';
+import { describePlanLimits, localWhen } from './plan-limits.js';
 
 /** Messages older than this are still recorded (Telegram replays them after downtime) but not answered. */
 const ANSWER_MAX_AGE_SECONDS = 300;
@@ -2397,7 +2407,7 @@ function secretCommandOf(msg: Message, botUsername: string | undefined): { args:
 }
 
 /** Carry out /secret for one group and return the reply. Never echoes a value. */
-function applySecretCommand(group: GroupState, userId: number | undefined, who: string, args: string): string {
+function applySecretCommand(group: GroupState, userId: number | undefined, who: string, args: string): SecretReply {
   const names = () => {
     const list = listSecrets(group.chatId);
     return list.length
@@ -2405,26 +2415,93 @@ function applySecretCommand(group: GroupState, userId: number | undefined, who: 
       : `No secrets are set for "${group.title}".`;
   };
   if (!args) {
-    return `${names()}\n\nThe owner or a manager adds one with /secret NAME value (best in a private chat with me) and removes it with /secret unset NAME.`;
-  }
-  if (!canManage(group, userId)) {
-    return "Only the bot's owner or a manager of this group can set secrets. If that was a real key, revoke it: I deleted the message, but people may have seen it.";
+    return {
+      text:
+        `${names()}\n\n${describeClaudeAccounts()}\n\n` +
+        'The owner or a manager adds a secret with /secret NAME value and removes it with /secret unset NAME. ' +
+        'A Claude account token goes in the same way: /secret CLAUDE_TOKEN_2 sk-ant-oat01-... (it is kept apart from the secrets above and never reaches the workspace).',
+    };
   }
   const [first, second, ...rest] = args.split(/\s+/);
+  const slot = claudeTokenSlot(first.toLowerCase() === 'unset' ? (second ?? '') : first);
+  if (slot !== undefined) return applyClaudeToken(canManage(group, userId), who, slot, first.toLowerCase() === 'unset' ? undefined : [second, ...rest].join(' '));
+  if (!canManage(group, userId)) {
+    return { text: "Only the bot's owner or a manager of this group can set secrets. If that was a real key, revoke it: I deleted the message, but people may have seen it." };
+  }
   if (first.toLowerCase() === 'unset' && second) {
-    return removeSecret(group.chatId, second) ? `Removed ${second}.` : `There is no secret called ${second}.`;
+    return { text: removeSecret(group.chatId, second) ? `Removed ${second}.` : `There is no secret called ${second}.` };
   }
   const value = [second, ...rest].join(' ').trim();
-  if (!value) return 'Use /secret NAME value, e.g. /secret AGENTMAIL_API_KEY am_us_...';
+  if (!value) return { text: 'Use /secret NAME value, e.g. /secret AGENTMAIL_API_KEY am_us_...' };
   try {
     setSecret(group.chatId, first, value, who);
   } catch (error) {
-    return (error as Error).message;
+    return { text: (error as Error).message };
   }
-  return (
-    `🔑 Saved ${first} for "${group.title}". Commands, hooks and scripts in my workspace can use it as $${first}. ` +
-    'Anyone who can ask me to run commands can use it too, so only add keys the whole group may use.'
-  );
+  return {
+    text:
+      `🔑 Saved ${first} for "${group.title}". Commands, hooks and scripts in my workspace can use it as $${first}. ` +
+      'Anyone who can ask me to run commands can use it too, so only add keys the whole group may use.',
+  };
+}
+
+/** What a /secret command answers, and the Claude account to test when it set one. */
+interface SecretReply {
+  text: string;
+  check?: { slot: number; before: ReturnType<typeof setAccountToken> };
+}
+
+/** The bot's Claude accounts for /secret listings: where each token came from, never the token. */
+function describeClaudeAccounts(): string {
+  const info = accountTokenInfo();
+  const lines = claudeAccounts().map((account) => {
+    const set = info[account.index];
+    const source = set ? `set by ${set.setBy} on ${set.setAt.slice(0, 10)}` : account.token ? 'from the server config' : "the server's own Claude login";
+    return `• account ${account.index} (CLAUDE_TOKEN_${account.index}): ${source}`;
+  });
+  return `Claude accounts the bot runs on (account 1 until it is 90% full, then the next):\n${lines.join('\n')}`;
+}
+
+/** /secret CLAUDE_TOKEN_<n> <token> (or unset): replaces a Claude account for the whole bot. */
+function applyClaudeToken(allowed: boolean, who: string, slot: number, value: string | undefined): SecretReply {
+  if (!allowed) {
+    return { text: "Only the bot's owner or a manager can change its Claude accounts. If that was a real token, it should be revoked: I deleted the message, but people may have seen it." };
+  }
+  if (value === undefined) {
+    return {
+      text: unsetAccountToken(slot)
+        ? `Removed the token set from chat for account ${slot}. ${claudeAccounts().some((a) => a.index === slot) ? 'It is back on the token from the server config.' : 'That account is gone.'}`
+        : `Account ${slot} has no token set from chat.`,
+    };
+  }
+  if (!value.trim()) return { text: 'Use /secret CLAUDE_TOKEN_2 sk-ant-oat01-... (make the token with `claude setup-token` on a computer logged in to that Claude account).' };
+  try {
+    const before = setAccountToken(slot, value, who);
+    console.log(`[Accounts] Claude account ${slot} replaced from chat by ${who}`);
+    return { text: `🔑 Claude account ${slot} replaced; runs use it from now on. Checking that it works…`, check: { slot, before } };
+  } catch (error) {
+    return { text: (error as Error).message };
+  }
+}
+
+/** Tests a Claude token just set from chat: reports its usage, or puts the previous one back. */
+async function reportAccountCheck(api: Api, where: Target, check: NonNullable<SecretReply['check']>): Promise<void> {
+  const result = await checkAccount(check.slot);
+  let text: string;
+  if (result.ok) {
+    // Its own lines from the /usage listing: those after "Account <n>:" up to the next heading.
+    const lines = describePlanLimits(new Date(), Math.max(2, claudeAccounts().length)).split('\n');
+    const usage: string[] = [];
+    for (const line of lines.slice(lines.indexOf(`Account ${check.slot}:`) + 1)) {
+      if (!line.startsWith('•') || lines.indexOf(`Account ${check.slot}:`) < 0) break;
+      usage.push(line);
+    }
+    text = `✅ Claude account ${check.slot} works${result.limited ? ', but it is at a usage limit right now (it is used again once that resets)' : ''}.${usage.length ? `\n${usage.join('\n')}` : ''}`;
+  } else {
+    restoreAccountToken(check.slot, check.before);
+    text = `❌ That token for account ${check.slot} does not work (${(result.error ?? 'no reason given').slice(0, 200)}), so I put the previous one back.`;
+  }
+  await sendPlain(api, where, text).catch(() => {});
 }
 
 /** /secret sent in the group: remove the message, keep it out of the record, then act on it. */
@@ -2441,9 +2518,12 @@ async function handleSecretInGroup(ctx: Context, group: GroupState | undefined, 
   appendTranscript(msg.chat.id, new Date(msg.date * 1000), `* ${senderOf(msg).name} sent /secret (kept out of the record)`, topic);
   const warning =
     args && !deleted ? "\n\n⚠️ I couldn't delete your message (I need to be an admin who can delete messages), so delete it yourself and treat the key as seen." : '';
-  const text = applySecretCommand(group, msg.from?.id, senderLabel(senderOf(msg)), args) + warning;
-  const sent = await sendPlain(ctx.api, { chatId: msg.chat.id, threadId: threadIdOf(msg) }, text).catch(() => undefined);
+  const reply = applySecretCommand(group, msg.from?.id, senderLabel(senderOf(msg)), args);
+  const text = reply.text + warning;
+  const where = { chatId: msg.chat.id, threadId: threadIdOf(msg) };
+  const sent = await sendPlain(ctx.api, where, text).catch(() => undefined);
   if (sent) recordBotMessage(ctx.me, sent, text, `reply to /secret by ${senderOf(msg).name}`, topic);
+  if (reply.check) void reportAccountCheck(ctx.api, where, reply.check);
 }
 
 /** /secret in a private chat: "/secret NAME value", or "/secret <group id> NAME value" for one of several groups. */
@@ -2456,6 +2536,16 @@ async function handleSecretInPrivate(ctx: Context, args: string): Promise<void> 
     return;
   }
   const [first, ...rest] = args.split(/\s+/);
+  // A Claude account belongs to the whole bot, not to one group.
+  const slot = claudeTokenSlot(first?.toLowerCase() === 'unset' ? (rest[0] ?? '') : (first ?? ''));
+  if (slot !== undefined) {
+    const name = ctx.from ? [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') : 'someone';
+    const who = ctx.from?.username ? `${name} (@${ctx.from.username})` : name;
+    const reply = applyClaudeToken(isOwner(userId) || mine.length > 0, who, slot, first.toLowerCase() === 'unset' ? undefined : rest.join(' '));
+    await ctx.reply(reply.text);
+    if (reply.check && ctx.chat) void reportAccountCheck(ctx.api, { chatId: ctx.chat.id }, reply.check);
+    return;
+  }
   const byId = /^-?\d+$/.test(first ?? '');
   const chosen = byId ? mine.find((g) => String(g.chatId) === first) : mine.length === 1 ? mine[0] : undefined;
   if (!chosen) {
@@ -2466,7 +2556,7 @@ async function handleSecretInPrivate(ctx: Context, args: string): Promise<void> 
   }
   const name = ctx.from ? [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') : 'someone';
   const who = ctx.from?.username ? `${name} (@${ctx.from.username})` : name;
-  await ctx.reply(applySecretCommand(chosen, userId, who, (byId ? rest.join(' ') : args).trim()));
+  await ctx.reply(applySecretCommand(chosen, userId, who, (byId ? rest.join(' ') : args).trim()).text);
 }
 
 // ── Middleware ───────────────────────────────────────────────────────

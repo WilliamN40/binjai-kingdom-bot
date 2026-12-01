@@ -185,7 +185,19 @@ export function describePlanLimits(now = new Date(), accounts = 1): string {
     parts.push(`Account ${account}:`, ...(lines.length ? lines : ['• no reading yet (one arrives with its next answer)']));
   }
   const asOf = seenTimes.length ? ` as of ${when(Math.floor(Math.max(...seenTimes) / 1000), now)}` : '';
-  return [`Claude plan limits (${accounts} accounts, the bot uses the one with the most room${asOf}):`, ...parts].join('\n');
+  return [`Claude plan limits (${accounts} accounts; the bot uses account 1 until it is 90% full, then the next${asOf}):`, ...parts].join('\n');
+}
+
+/** Drops what is known about `account` (its token was replaced: it is a different account now). */
+export function forgetAccountReadings(account: number): void {
+  try {
+    const all = { ...load() };
+    if (!(account in all)) return;
+    delete all[account];
+    save(all);
+  } catch (error) {
+    console.warn('[PlanLimits] Could not forget an account:', (error as Error).message);
+  }
 }
 
 /** For tests: forget the in-memory copy. */
