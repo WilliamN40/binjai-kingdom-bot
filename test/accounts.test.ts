@@ -175,3 +175,26 @@ test('a run can be read again from the start for a retry, with what was pushed m
   await reading;
   assert.deepEqual(second, ['question, attempt 2', 'added before the first attempt']);
 });
+
+test('the account whose week resets soonest is used first, so no weekly allowance is wasted', () => {
+  const week = (account: number, utilization: number, resetsInHours: number) =>
+    limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization, resetsAt: inHours(resetsInHours), status: 'allowed' } } }, new Date(NOW), account);
+  // Account 1: 60% used, resets tomorrow; account 2: 20% used, resets in 6 days.
+  week(1, 0.6, 24);
+  week(2, 0.2, 144);
+  assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 1, 'use up what would be lost tomorrow first');
+  week(2, 0.2, 10);
+  assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 2, 'now 2 resets sooner');
+  week(2, 0.92, 10);
+  assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 1, 'but not past 90%: it never runs dry mid-week');
+  limits.recordRateLimit({ unifiedWindows: { five_hour: { utilization: 0.95, resetsAt: inHours(2), status: 'allowed' } } }, new Date(NOW), 1);
+  assert.equal(accounts.pickAccount(new Set(), NOW, ENV)?.index, 2, 'both past 90% somewhere: the emptiest (2 at 92% beats 1 at 95%)');
+});
+
+test('a fresh token with no readings waits as the reserve', () => {
+  const env = { ...ENV, CLAUDE_CODE_OAUTH_TOKEN_3: 'tok-three' };
+  limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization: 0.5, resetsAt: inHours(50), status: 'allowed' } } }, new Date(NOW), 2);
+  assert.equal(accounts.pickAccount(new Set(), NOW, env)?.index, 2, 'a known weekly reset comes before unknown ones');
+  limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization: 0.95, resetsAt: inHours(50), status: 'allowed' } } }, new Date(NOW), 2);
+  assert.equal(accounts.pickAccount(new Set(), NOW, env)?.index, 1, 'of the unknown ones, the lower number; 3 stays fresh');
+});

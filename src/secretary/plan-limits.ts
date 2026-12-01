@@ -133,6 +133,13 @@ export function accountLoad(account: number, now = Date.now()): number {
   return load_;
 }
 
+/** One window of `account` while it is open: how full (0..1) and when it resets (ms); 0 / undefined when unknown or past. */
+export function openWindow(account: number, name: WindowName, now = Date.now()): { used: number; resetsAt?: number } {
+  const w = load()[account]?.[name];
+  if (!w || (w.resetsAt !== undefined && w.resetsAt * 1000 <= now)) return { used: 0 };
+  return { used: w.utilization ?? 0, resetsAt: w.resetsAt !== undefined ? w.resetsAt * 1000 : undefined };
+}
+
 function when(unixSeconds: number, now: Date): string {
   const zone = config.SECRETARY_TIMEZONE;
   const at = new Date(unixSeconds * 1000);
@@ -185,7 +192,7 @@ export function describePlanLimits(now = new Date(), accounts = 1): string {
     parts.push(`Account ${account}:`, ...(lines.length ? lines : ['• no reading yet (one arrives with its next answer)']));
   }
   const asOf = seenTimes.length ? ` as of ${when(Math.floor(Math.max(...seenTimes) / 1000), now)}` : '';
-  return [`Claude plan limits (${accounts} accounts; the bot uses account 1 until it is 90% full, then the next${asOf}):`, ...parts].join('\n');
+  return [`Claude plan limits (${accounts} accounts; the bot uses the account whose week resets soonest, while it is under 90%${asOf}):`, ...parts].join('\n');
 }
 
 /** Drops what is known about `account` (its token was replaced: it is a different account now). */

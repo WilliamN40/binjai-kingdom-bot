@@ -4,17 +4,19 @@
  * "/secret CLAUDE_TOKEN_<n> <token>" (kept in DATA_DIR/claude-accounts.json, apart from the
  * group's own secrets, so it never reaches the workspace).
  *
- * Fill-first: runs use the lowest-numbered account until it is 90% full (5-hour or weekly), then
- * the next, so one account drains while the others stay fresh and its token can be swapped in
- * time. One at a limit is skipped until it resets. Readings come from the runs themselves
- * (plan-limits.ts), so nothing is fetched.
+ * Which one a run starts on, to get the most hours out of them all (see pickAccount): weekly
+ * allowance left over at an account's weekly reset is lost, so the account whose week resets
+ * soonest is used first, like food that expires first; each is used until it is 90% full in its
+ * 5-hour or weekly window, so one drains while the others stay fresh (and its token can be
+ * swapped in time). One at a limit is skipped until it resets. Readings come from the runs
+ * themselves (plan-limits.ts), so nothing is fetched.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { accountLoad, forgetAccountReadings, limitedUntil, localWhen, recordLimitReached } from './plan-limits.js';
+import { accountLoad, forgetAccountReadings, limitedUntil, localWhen, openWindow, recordLimitReached } from './plan-limits.js';
 
 /** How full an account may get before runs move on to the next one. */
 export const FILL_UP_TO = 0.9;
@@ -120,14 +122,24 @@ export function claudeAccounts(env: NodeJS.ProcessEnv = process.env): ClaudeAcco
 }
 
 /**
- * The account to start a run on: the lowest-numbered one under FILL_UP_TO that is not at a limit
- * (and not in `skip`); when all are fuller than that, the emptiest. Undefined when every account
- * is at a limit.
+ * The account to start a run on (not at a limit, not in `skip`):
+ * 1. of those under FILL_UP_TO in both their 5-hour and weekly windows, the one whose week resets
+ *    soonest: what is left of its week is lost at that reset, while the others keep theirs. An
+ *    account with no weekly reading yet comes after those with one, and the lower number wins a
+ *    tie, so a fresh token waits as the reserve;
+ * 2. when every account is fuller than that, the emptiest.
+ * Undefined when every account is at a limit.
  */
 export function pickAccount(skip: ReadonlySet<number> = new Set(), now = Date.now(), env: NodeJS.ProcessEnv = process.env): ClaudeAccount | undefined {
   const usable = claudeAccounts(env).filter((account) => !skip.has(account.index) && limitedUntil(account.index, now) === undefined);
-  const roomy = usable.find((account) => accountLoad(account.index, now) < FILL_UP_TO);
-  return roomy ?? usable.sort((a, b) => accountLoad(a.index, now) - accountLoad(b.index, now) || a.index - b.index)[0];
+  const roomy = usable.filter(
+    (account) => openWindow(account.index, 'five_hour', now).used < FILL_UP_TO && openWindow(account.index, 'seven_day', now).used < FILL_UP_TO,
+  );
+  if (roomy.length) {
+    const weekEnds = (account: ClaudeAccount) => openWindow(account.index, 'seven_day', now).resetsAt ?? Number.POSITIVE_INFINITY;
+    return roomy.sort((a, b) => weekEnds(a) - weekEnds(b) || a.index - b.index)[0];
+  }
+  return usable.sort((a, b) => accountLoad(a.index, now) - accountLoad(b.index, now) || a.index - b.index)[0];
 }
 
 export function anyAccountAvailable(now = Date.now()): boolean {

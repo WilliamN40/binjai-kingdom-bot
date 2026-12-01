@@ -2459,7 +2459,7 @@ function describeClaudeAccounts(): string {
     const source = set ? `set by ${set.setBy} on ${set.setAt.slice(0, 10)}` : account.token ? 'from the server config' : "the server's own Claude login";
     return `• account ${account.index} (CLAUDE_TOKEN_${account.index}): ${source}`;
   });
-  return `Claude accounts the bot runs on (account 1 until it is 90% full, then the next):\n${lines.join('\n')}`;
+  return `Claude accounts the bot runs on (the account whose week resets soonest, while it is under 90%):\n${lines.join('\n')}`;
 }
 
 /** /secret CLAUDE_TOKEN_<n> <token> (or unset): replaces a Claude account for the whole bot. */
