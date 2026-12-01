@@ -501,6 +501,9 @@ const WB_SUBNET = '172.30.240.0/24';
 const WB_BRIDGE = 'br-binjai-wb'; // the host firewall matches on this name
 const WB_MEMORY = process.env.WORKBENCH_MEMORY || '4g';
 const WB_CPUS = process.env.WORKBENCH_CPUS || '2';
+// Weight when the host's CPUs are contended (Docker's default is 1024). A group's machine is
+// batch work: it may use spare CPU up to its limit, but yields to everything else on the host.
+const WB_CPU_SHARES = process.env.WORKBENCH_CPU_SHARES || '256';
 const WB_PIDS = process.env.WORKBENCH_PIDS || '4096';
 // Docker's embedded DNS (127.0.0.11) does not work under gVisor, and the cloud's own resolver
 // sits on a link-local address the firewall blocks, so workbenches use public resolvers.
@@ -689,6 +692,7 @@ async function createWorkbench(group, uid, name) {
     '--network', WB_NETWORK,
     '--memory', WB_MEMORY, '--memory-swap', WB_MEMORY,
     '--cpus', WB_CPUS,
+    '--cpu-shares', WB_CPU_SHARES,
     '--pids-limit', WB_PIDS,
     '--restart', 'unless-stopped',
     '--label', `binjaibot.workbench=${group}`,
