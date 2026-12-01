@@ -90,3 +90,23 @@ test('a job that throws frees its slot like one that finishes', async () => {
   await tick();
   assert.deepEqual(started, ['bad', 'next']);
 });
+
+test('a waiting job can be moved to another place in line, and the new order is kept', async () => {
+  const h = harness(1, 5);
+  for (const id of ['a', 'b', 'c', 'd']) h.queue.submit({ id, chatId: 1 });
+  assert.deepEqual(h.queue.runningJobs(1).map((job) => job.id), ['a']);
+  assert.deepEqual(h.queue.move(1, 'd', 1)?.map((job) => job.id), ['d', 'b', 'c'], 'to the front');
+  assert.deepEqual(h.queue.move(1, 'b', 99)?.map((job) => job.id), ['d', 'c', 'b'], 'past the end = last');
+  assert.deepEqual(h.queue.move(1, 'c', 0)?.map((job) => job.id), ['c', 'd', 'b'], 'below 1 = first');
+  assert.equal(h.queue.move(1, 'a', 1), undefined, 'a running job cannot be moved');
+  assert.equal(h.queue.move(1, 'zz', 1), undefined, 'nor an unknown one');
+  assert.equal(h.queue.move(2, 'c', 1), undefined, "nor one from another group's line");
+  await h.done('a');
+  assert.deepEqual(h.started, ['a', 'dequeued:c', 'c'], 'the moved job takes the freed slot');
+  assert.deepEqual(h.queue.runningJobs(1).map((job) => job.id), ['c']);
+  await h.done('c');
+  await h.done('d');
+  await h.done('b');
+  assert.deepEqual(h.started.filter((s) => !s.startsWith('dequeued')), ['a', 'c', 'd', 'b']);
+  assert.deepEqual(h.queue.runningJobs(1), []);
+});
