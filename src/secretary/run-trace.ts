@@ -22,6 +22,12 @@ export interface RunTraceFields {
   effort?: string;
   /** Index of the Claude account the run ended on (1, 2, ...), never a token. */
   account?: number;
+  /** How the model router chose `model`: fixed, fast, strong or escalated (see model-router.ts). */
+  route?: string;
+  /** The router's label for that choice (e.g. "default", "code", "background", "group model"). */
+  routeReason?: string;
+  /** The small model the run started on before it handed the question to `model`. */
+  escalatedFrom?: string;
 }
 
 const SKILL_PREFIX = /^group-skills:/;
@@ -47,6 +53,9 @@ export class RunTrace {
   model?: string;
   effort?: string;
   account?: number;
+  route?: string;
+  routeReason?: string;
+  escalatedFrom?: string;
   /** Answers that actually went out with text in them (an empty final answer posts nothing). */
   postedAnswers = 0;
   /** Set by the run once it is known (collectAnswers), kept even when the run then fails. */
@@ -97,6 +106,9 @@ export class RunTrace {
     if (this.model) out.model = this.model;
     if (this.effort) out.effort = this.effort;
     if (this.account !== undefined) out.account = this.account;
+    if (this.route) out.route = this.route;
+    if (this.routeReason) out.routeReason = this.routeReason;
+    if (this.escalatedFrom) out.escalatedFrom = this.escalatedFrom;
     return out;
   }
 }

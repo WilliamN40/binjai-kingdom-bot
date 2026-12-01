@@ -59,6 +59,19 @@ import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { isErrorResponse, RunTrace } from './run-trace.js';
 import { RunInbox, userMessage, type SteerTarget } from './steering.js';
 import { accountEnv, allLimitedMessage, isLimitText, noteLimitHit, pickAccount, PlanLimitError } from './accounts.js';
+import {
+  changingTools,
+  defaultModel,
+  describeModelSetting,
+  escalationModel,
+  FAST_MODEL_NOTE,
+  handoverNote,
+  routeModel,
+  type ModelRoute,
+} from './model-router.js';
+
+/** The Agent SDK entry point, behind an object so tests can stand in for Claude. */
+export const sdkRuntime = { query };
 
 /** The extra Claude account tokens (CLAUDE_CODE_OAUTH_TOKEN_2 ...): a run only gets the one it uses. */
 const EXTRA_CLAUDE_TOKEN = /^CLAUDE_CODE_OAUTH_TOKEN_\d+$/;
@@ -164,6 +177,12 @@ export interface AskParams {
   handBack?: (messageId: number, why: string) => string;
   /** Moves a waiting background job to another place in line (owner/manager only); returns the new order. */
   moveJob?: (jobId: string, position: number) => string;
+  /** The model this attempt runs on, from the model router (set by runSecretary). */
+  route?: ModelRoute;
+  /** Told to the model when it takes over a question the small model handed on (set by runSecretary). */
+  handover?: string;
+  /** Hands the question to a larger model (only on the small model; set by runSecretary). Returns what to tell the model. */
+  escalate?: (reason: string, model?: string) => { ok: string } | { refused: string };
 }
 
 export interface AskResult {
@@ -391,7 +410,7 @@ export function describeSettings(group: GroupState): string {
   const managers = (group.managers ?? []).map((id) => memberName(group.chatId, id));
   return [
     `Answers go to: ${group.answerTopic === undefined ? 'the topic each question was asked in' : `${topic(group.answerTopic)} (all answers)`}`,
-    `Model: ${group.model ?? `default (${config.SECRETARY_MODEL || config.CLAUDE_MODEL})`}`,
+    `Model: ${describeModelSetting(group)}`,
     `Effort: ${group.effort ?? `default (${config.SECRETARY_EFFORT})`}`,
     `House rules: ${group.houseRules?.trim() ? group.houseRules.trim() : 'none'}`,
     `Repeats: reminders and scripts at most every ${repeatLimits(group.chatId).seconds} s, tasks at most every ${repeatLimits(group.chatId).taskMinutes} min`,
@@ -471,6 +490,7 @@ function buildPrompt(params: AskParams): string {
     }
   }
   if (repliedTo) facts.push(`They are replying to this message:\n${repliedTo}`);
+  if (params.handover) facts.push(params.handover);
   if (params.images?.length) facts.push('The image they are asking about is attached.');
   sections.push(facts.join('\n'));
 
@@ -559,7 +579,11 @@ function secretaryTools(params: AskParams) {
           .max(100)
           .optional()
           .describe('Topic that receives every answer: a topic name, "here" for the topic of this question, "General", or "off" to answer in each question\'s own topic.'),
-        model: z.string().max(80).optional().describe('fable, opus, sonnet, haiku, a full "claude-..." model id, or "default".'),
+        model: z
+          .string()
+          .max(80)
+          .optional()
+          .describe('fable, opus, sonnet, haiku, a full "claude-..." model id, or "auto"/"default" (the model router: small model first, default model when needed).'),
         effort: z.union([z.enum(EFFORT_LEVELS), z.literal('default')]).optional(),
         min_repeat_seconds: z.number().int().min(5).max(86400).optional().describe('Shortest gap between repeats of reminder messages and scripts.'),
         task_min_repeat_minutes: z.number().int().min(1).max(1440).optional().describe('Shortest gap between repeats of tasks (each runs Claude, so each costs).'),
@@ -586,7 +610,7 @@ function secretaryTools(params: AskParams) {
           if (change.answerTopic !== null && !group.isForum) return failed('This group has no topics.');
         }
         if (model !== undefined) {
-          if (model.trim().toLowerCase() === 'default') change.model = null;
+          if (['default', 'auto'].includes(model.trim().toLowerCase())) change.model = null;
           else {
             const id = resolveModel(model);
             if (!id) return failed(`"${model}" is not a Claude model. Use fable, opus, sonnet, haiku or a full claude-... id.`);
@@ -628,6 +652,26 @@ function secretaryTools(params: AskParams) {
           } catch (error) {
             return failed(`Could not check that pull request: ${(error as Error).message}`);
           }
+        },
+      ) as never,
+    );
+  }
+
+  if (params.escalate) {
+    const escalate = params.escalate;
+    tools.push(
+      tool(
+        'escalate',
+        'Restart this same question on the group\'s larger model, which then does all of it from the start (see "Your model" in your instructions). ' +
+          'Call it before anything else when the request needs code, many steps, a booking, outside contact, settings or careful judgement, or partway through when you are stuck. ' +
+          'After calling it, stop: no more tools and no answer.',
+        {
+          reason: z.string().max(300).describe('A few words on why, e.g. "needs a PR" or "multi-step research".'),
+          model: z.string().max(20).optional().describe('Leave out for the default model. "fable" only when the question explicitly asks for Fable.'),
+        },
+        async ({ reason, model }) => {
+          const result = escalate(reason, model);
+          return 'refused' in result ? failed(result.refused) : ok(result.ok);
         },
       ) as never,
     );
@@ -1232,16 +1276,19 @@ export function buildSecretaryOptions(
     ],
   };
 
-  const model = params.model || group.model || config.SECRETARY_MODEL || config.CLAUDE_MODEL;
+  const route = params.route ?? routeModel({ ...params, model: params.model });
+  const model = route.model;
   const effort = params.effort ?? group.effort ?? config.SECRETARY_EFFORT;
   trace.model = model || undefined;
   trace.effort = effort || undefined;
+  trace.route = route.kind;
+  trace.routeReason = route.reason;
 
   return {
     cwd: root,
     model,
     effort,
-    systemPrompt: buildSystemPrompt(group, params.botName),
+    systemPrompt: route.kind === 'fast' && params.escalate ? `${buildSystemPrompt(group, params.botName)}\n\n${FAST_MODEL_NOTE}` : buildSystemPrompt(group, params.botName),
     tools: builtinTools,
     allowedTools: [...builtinTools, ...ownToolNames, ...groupMcpNames.map((name) => `mcp__${name}`)],
     // Anything not explicitly allowed above is refused instead of prompting.
@@ -1329,15 +1376,18 @@ async function runSecretary(
       })
     : undefined;
   const trace = params.trace ?? new RunTrace();
-  const options = buildSecretaryOptions({ ...params, trace }, abortController, toolsUsed, groupSkills);
+  let route = params.route ?? routeModel(params);
+  let handover: string | undefined;
 
   const inbox = params.inbox ?? new RunInbox();
-  const question = () => userMessage(buildPrompt(params), params.images ?? []);
   // /stop aborts the same controller, so the reason says which of the two it was.
   const timeout = setTimeout(() => abortController.abort(TIME_LIMIT), params.timeoutMs ?? config.SECRETARY_TIMEOUT_MS);
 
   const answers: string[] = [];
+  // Set while the small model is handing the question over: nothing it still says gets posted.
+  let handingOver: { reason: string; model: string } | undefined;
   const onAnswer = async (text: string, index: number) => {
+    if (handingOver) throw new HandedOver();
     // After posting through the telegram tool (a poll, buttons, a reaction) there may be nothing
     // left to say; a further answer with nothing in it is simply not posted.
     const final = text.trim() || (index === 0 && !toolsUsed.includes('telegram') ? 'I have nothing to say to that.' : '');
@@ -1349,32 +1399,92 @@ async function runSecretary(
     }
   };
   let outcome: CollectedRun = { answers: 0, turns: 0 };
-  // Accounts tried for this run: one that hits its plan limit before the run has done anything
-  // is swapped for another with room, and the run starts over there.
-  const tried = new Set<number>();
+  let inboxStarted = false;
   try {
+    // One pass per model: the small model first when the router chose it, then the larger one
+    // if it handed the question over (or failed before doing anything).
     for (;;) {
-      const account = pickAccount(tried);
-      if (!account) throw new PlanLimitError(allLimitedMessage(), 0, toolsUsed.length > 0);
-      if (tried.size === 0) inbox.start(question());
-      else inbox.reopen(question());
-      tried.add(account.index);
-      trace.account = account.index;
+      handingOver = undefined;
+      // Each model gets its own controller, so a hand-over can end the small model's run alone.
+      // A /stop or the time limit still reaches it through the run's own controller.
+      const attempt = new AbortController();
+      const relay = () => attempt.abort(abortController.signal.reason);
+      if (abortController.signal.aborted) relay();
+      else abortController.signal.addEventListener('abort', relay, { once: true });
+      const attemptParams: AskParams = {
+        ...params,
+        trace,
+        route,
+        handover,
+        escalate:
+          route.kind === 'fast'
+            ? (reason, model) => {
+                const target = escalationModel(model, params.question);
+                if ('refused' in target) return target;
+                if (!handingOver) {
+                  handingOver = { reason, model: target.model };
+                  // After the tool call returns, so the tool itself does not fail.
+                  setTimeout(() => attempt.abort(HANDOVER), 0);
+                }
+                return { ok: 'Handed over. Stop now: no more tools and no answer.' };
+              }
+            : undefined,
+      };
+      const options = buildSecretaryOptions(attemptParams, attempt, toolsUsed, groupSkills);
+      const question = () => userMessage(buildPrompt(attemptParams), params.images ?? []);
+      const usedBefore = toolsUsed.length;
       try {
-        const response = query({ prompt: inbox, options: { ...options, env: accountEnv(options.env ?? subprocessEnv(), account) } });
-        outcome = await collectAnswers(response, inbox, onAnswer, account.index, trace);
+        // Accounts tried for this model: one that hits its plan limit before the run has done
+        // anything is swapped for another with room, and the run starts over there.
+        const tried = new Set<number>();
+        for (;;) {
+          const account = pickAccount(tried);
+          if (!account) throw new PlanLimitError(allLimitedMessage(), 0, toolsUsed.length > 0);
+          if (!inboxStarted) inbox.start(question());
+          else inbox.reopen(question());
+          inboxStarted = true;
+          tried.add(account.index);
+          trace.account = account.index;
+          try {
+            const response = sdkRuntime.query({ prompt: inbox, options: { ...options, env: accountEnv(options.env ?? subprocessEnv(), account) } });
+            outcome = await collectAnswers(response, inbox, onAnswer, account.index, trace);
+            break;
+          } catch (error) {
+            if (abortController.signal.aborted || handingOver || !(error instanceof PlanLimitError)) throw error;
+            console.warn(`[Secretary] Claude account ${account.index} is at its limit: ${error.message}`);
+            if (toolsUsed.length === usedBefore) continue;
+            // Starting over could do things twice: stop here, saying how to carry on.
+            throw new PlanLimitError(
+              `The bot's Claude usage ran out partway through this (account ${account.index}). ` +
+                (pickAccount() ? 'Another account has room: reply "continue" to pick up from there.' : allLimitedMessage()),
+              account.index,
+              true,
+            );
+          }
+        }
         break;
       } catch (error) {
-        if (abortController.signal.aborted || !(error instanceof PlanLimitError)) throw error;
-        console.warn(`[Secretary] Claude account ${account.index} is at its limit: ${error.message}`);
-        if (toolsUsed.length === 0) continue;
-        // Starting over could do things twice: stop here, saying how to carry on.
-        throw new PlanLimitError(
-          `The bot's Claude usage ran out partway through this (account ${account.index}). ` +
-            (pickAccount() ? 'Another account has room: reply "continue" to pick up from there.' : allLimitedMessage()),
-          account.index,
-          true,
-        );
+        if (abortController.signal.aborted) throw error;
+        const handed = handingOver as { reason: string; model: string } | undefined;
+        if (handed) {
+          console.log(`[Secretary] ${route.model} handed a question in group ${params.group.chatId} to ${handed.model}: ${handed.reason}`);
+          trace.escalatedFrom = route.model;
+          handover = handoverNote(handed.reason, toolsUsed.slice(usedBefore));
+          route = { model: handed.model, kind: 'escalated', reason: route.reason };
+          continue;
+        }
+        // The small model failing outright (an unknown model id, an option it does not take) must
+        // not cost the answer: the larger model takes over, unless it may already have changed something.
+        if (route.kind === 'fast' && !(error instanceof PlanLimitError) && !changingTools(toolsUsed.slice(usedBefore)).length) {
+          console.warn(`[Secretary] ${route.model} failed in group ${params.group.chatId}, retrying on the default model: ${(error as Error).message}`);
+          trace.escalatedFrom = route.model;
+          route = { model: defaultModel(), kind: 'escalated', reason: 'fast failed' };
+          handover = undefined;
+          continue;
+        }
+        throw error;
+      } finally {
+        abortController.signal.removeEventListener('abort', relay);
       }
     }
   } catch (error) {
@@ -1393,6 +1503,16 @@ async function runSecretary(
     turns: outcome.turns,
     durationMs: Date.now() - started,
   };
+}
+
+/** Why the small model's run was aborted when it handed the question to a larger model. */
+const HANDOVER = 'handed over';
+
+/** Thrown instead of posting what the small model said after it had handed the question over. */
+class HandedOver extends Error {
+  constructor() {
+    super('The question was handed to a larger model.');
+  }
 }
 
 /** Carries a failure to post an answer past the "already answered" leniency in collectAnswers. */

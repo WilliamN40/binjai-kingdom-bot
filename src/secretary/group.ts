@@ -12,6 +12,7 @@ import { config } from '../config.js';
 import { processMessageForTelegram, splitMessage } from '../telegram/markdown.js';
 import type { ImageAttachment } from '../providers/types.js';
 import { askSecretary, describeSettings, messageLinkBase, type StartedJob } from './agent.js';
+import { defaultModel, describeModelSetting, fastModel, routerEnabled } from './model-router.js';
 import { describeContent, formatMessageBody, senderLabel, senderOf, topicNameFromReply } from './format.js';
 import { sendBackup } from './backup.js';
 import {
@@ -2245,14 +2246,17 @@ async function handleGroupCommand(
     }
 
     case 'model': {
-      const current = group.model ?? 'default';
+      const current = group.model ?? (routerEnabled() ? 'auto' : 'default');
       const names = Object.keys(MODEL_CHOICES).join(', ');
       const wanted = args.trim();
       if (!wanted) {
         await say(
-          `Model: ${group.model ?? `the default (${config.SECRETARY_MODEL || config.CLAUDE_MODEL})`}. ` +
-            `Choices: ${names}, or any claude-... model id. Bigger models answer harder questions better but cost more per answer (see /usage). ` +
-            'The owner or a manager can change it with /model <name>, or /model default.',
+          `Model: ${describeModelSetting(group)}. ` +
+            `Choices: auto, ${names}, or any claude-... model id. Bigger models answer harder questions better but cost more per answer (see /usage). ` +
+            (routerEnabled()
+              ? 'auto (the default) starts ordinary answers on the small model and moves them to the big one when needed; a specific model switches that off for this group. '
+              : '') +
+            'The owner or a manager can change it with /model <name>, or /model auto.',
         );
         return;
       }
@@ -2260,9 +2264,13 @@ async function handleGroupCommand(
         await say("Only the bot's owner or a manager can change the model.");
         return;
       }
-      if (wanted.toLowerCase() === 'default') {
+      if (['default', 'auto'].includes(wanted.toLowerCase())) {
         setGroupModel(chatId, undefined);
-        await say(`Model is back to the default (${config.SECRETARY_MODEL || config.CLAUDE_MODEL}).`);
+        await say(
+          routerEnabled()
+            ? `Model is back to auto: answers start on ${fastModel()} and move to ${defaultModel()} when needed (was ${current}).`
+            : `Model is back to the default (${defaultModel()}).`,
+        );
         return;
       }
       const model = resolveModel(wanted);
@@ -2271,7 +2279,10 @@ async function handleGroupCommand(
         return;
       }
       setGroupModel(chatId, model);
-      await say(`Model set to ${model} for this group (was ${current}). It applies from the next question.`);
+      await say(
+        `Model set to ${model} for this group (was ${current}). It applies from the next question` +
+          (routerEnabled() ? '; the automatic small/big model choice is off until /model auto.' : '.'),
+      );
       return;
     }
 

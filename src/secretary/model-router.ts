@@ -1,0 +1,164 @@
+/**
+ * Model router: which Claude model a run starts on, to spend less plan quota.
+ *
+ * Ordinary answers start on a small, fast model (Haiku by default). That run gets an `escalate`
+ * tool which restarts the same question on the group's default model (Opus) when it needs code,
+ * multi-step research, careful judgement or keeps failing. Some requests skip the small model
+ * altogether: background jobs, anything about code/PRs/deploys, bookings and payments, messages to
+ * people outside the group, and group settings. Fable is only used when someone names it.
+ *
+ * Nothing here applies when a model was chosen on purpose: a job or task that carries its own
+ * model, a group whose owner or manager set /model to a specific model, or a scheduled task
+ * (which keeps the group's model). SECRETARY_MODEL_ROUTER=false switches it off everywhere.
+ */
+
+import { config } from '../config.js';
+import { MODEL_CHOICES, resolveModel, type GroupState } from './state.js';
+
+/**
+ * fixed: a model chosen on purpose (or the router is off); fast: the small model, which may
+ * escalate; strong: the default model straight away; escalated: the default model after the small
+ * one handed the question over.
+ */
+export type RouteKind = 'fixed' | 'fast' | 'strong' | 'escalated';
+
+export interface ModelRoute {
+  /** Model id, or '' to leave it to the Claude Code default. */
+  model: string;
+  kind: RouteKind;
+  /** A short fixed label for the usage log (never message text). */
+  reason: string;
+}
+
+export interface RouteInput {
+  group: Pick<GroupState, 'model'>;
+  /** A model this run carries itself (a background job or scheduled task with its own). */
+  model?: string;
+  background?: boolean;
+  scheduled?: boolean;
+  question: string;
+  repliedTo?: string;
+}
+
+/** The group's default model: what answers ran on before the router, and what escalation goes to. */
+export function defaultModel(): string {
+  return config.SECRETARY_MODEL || config.CLAUDE_MODEL;
+}
+
+/** The small model ordinary answers start on. */
+export function fastModel(): string {
+  return resolveModel(config.SECRETARY_ROUTER_FAST_MODEL) ?? MODEL_CHOICES.haiku;
+}
+
+/** True when the router decides the model for groups that have not set one. */
+export function routerEnabled(): boolean {
+  return config.SECRETARY_MODEL_ROUTER;
+}
+
+/** How /settings and <settings> describe the model of a group. */
+export function describeModelSetting(group: Pick<GroupState, 'model'>): string {
+  if (group.model) return group.model;
+  if (!routerEnabled()) return `default (${defaultModel()})`;
+  return `auto (answers start on ${fastModel()} and move to ${defaultModel()} when needed; background jobs, code, bookings and outside contact go straight to ${defaultModel()}; scheduled tasks use ${defaultModel()})`;
+}
+
+const FABLE_ASK = /\b(?:use|using|with|on|via|pakai|pake|pakek|gunakan|ganti(?:\s+ke)?|switch(?:\s+to)?|run(?:\s+it)?\s+(?:on|with))\s+fable\b|\bfable\s+(?:model|mode|aja|dong|please|pls)\b|\/model\s+fable\b/i;
+
+/** True when the text explicitly asks for the Fable model. */
+export function asksForFable(text: string): boolean {
+  return FABLE_ASK.test(text);
+}
+
+/** Request kinds the small model should never start on, with the label logged for each. */
+const STRONG_RULES: [label: string, pattern: RegExp][] = [
+  [
+    'code',
+    /\b(?:pr|prs|pull request|merge|merged|deploy|deployed|redeploy|commit|branch|github|gh|repo|repository|code|coding|kode|codingan|bug|debug|refactor|implement|implementasi|typescript|javascript|python|script|scripts|skrip|hook|hooks|mcp|sandbox|npm|pip|apt|install|dockerfile|api|endpoint|scraper|scrape|cron|regex|sql)\b/i,
+  ],
+  [
+    'booking',
+    /\b(?:book|booking|booked|reserve|reserved|reservation|reservasi|cancel|cancell?ed|cancellation|batal|batalin|deposit|refund|payment|pay|bayar|transfer|checkout|order(?:in)?|pesan(?:in)?|beli(?:in)?)\b/i,
+  ],
+  [
+    'outbound',
+    /\b(?:whatsapp|wa|email|e-mail|gmail|mail|dm|instagram|ig|sms|covesms|agentmail|outbound|salai|chat (?:them|him|her)|message (?:them|him|her)|kirim(?:in)? (?:ke|pesan|email|wa|dm)|send (?:it|this|that|a message|an email|a dm) to)\b/i,
+  ],
+  [
+    'settings',
+    /\b(?:house rules?|settings?|\/model|\/effort|manager|managers|owner|secret|secrets|token|api key|password|permission|ban|mute|kick)\b/i,
+  ],
+  ['research', /\b(?:research|riset|analy[sz]e|analysis|analisis|analisa|compare|comparison|bandingin|bandingkan|investigate|step by step|in depth|deep dive|thorough)\b/i],
+];
+
+/** Questions this long are rarely quick ones. */
+const LONG_QUESTION = 1500;
+
+/** Why a request should go straight to the default model, as a log label; undefined if it need not. */
+export function strongReason(question: string, repliedTo?: string): string | undefined {
+  if (question.length > LONG_QUESTION) return 'long';
+  // What they reply to says what "this" is ("fix this", "cancel that"), so it counts as well.
+  const text = repliedTo ? `${question}\n${repliedTo.slice(0, 1500)}` : question;
+  for (const [label, pattern] of STRONG_RULES) if (pattern.test(text)) return label;
+  return undefined;
+}
+
+/** The model a run starts on. */
+export function routeModel(input: RouteInput): ModelRoute {
+  if (input.model) return { model: input.model, kind: 'fixed', reason: 'run model' };
+  if (input.group.model) return { model: input.group.model, kind: 'fixed', reason: 'group model' };
+  const model = defaultModel();
+  if (input.scheduled) return { model, kind: 'fixed', reason: 'scheduled' };
+  if (!routerEnabled()) return { model, kind: 'fixed', reason: 'router off' };
+  if (asksForFable(input.question)) return { model: MODEL_CHOICES.fable, kind: 'fixed', reason: 'fable asked' };
+  if (input.background) return { model, kind: 'strong', reason: 'background' };
+  const reason = strongReason(input.question, input.repliedTo);
+  if (reason) return { model, kind: 'strong', reason };
+  const fast = fastModel();
+  // Nothing to save when the small model is the default anyway.
+  if (fast === model) return { model, kind: 'fixed', reason: 'fast is default' };
+  return { model: fast, kind: 'fast', reason: 'default' };
+}
+
+/** The model an escalation goes to: Fable only when the question named it, otherwise the default. */
+export function escalationModel(wanted: string | undefined, question: string): { model: string } | { refused: string } {
+  const name = (wanted ?? '').trim().toLowerCase();
+  if (!name || name === 'opus' || name === 'default') return { model: defaultModel() };
+  if (name === 'fable') {
+    if (asksForFable(question)) return { model: MODEL_CHOICES.fable };
+    return { refused: 'Fable is only used when someone explicitly asks for it. Escalate without a model to get the default model.' };
+  }
+  return { refused: `"${wanted}" is not a model you can escalate to. Leave the model out (default model) or use "fable" only when the question asks for it.` };
+}
+
+/** Added to the system prompt of runs on the small model. */
+export const FAST_MODEL_NOTE = `## Your model
+
+To save the group's Claude quota you are running on a small, fast model. The escalate tool restarts this same question on the group's larger model, which then does all of it from the start. Call escalate FIRST, before any other tool and before writing anything, when the request needs any of these:
+- writing or changing code, hooks, scripts, schedules that run scripts, pull requests or deploys;
+- research across several sources or many steps, or a careful analysis or comparison;
+- a booking, payment or cancellation, or any message, email or DM to someone outside the group;
+- changing the group's settings, house rules or someone else's notes, or anything only the owner or a manager may do;
+- careful judgement, where a wrong answer would cost someone money, time or trust;
+- a house rule or member preference you are not sure how to apply here.
+Also call it partway through if a tool has failed twice, if you are going in circles, or if you are not confident your answer is right. Give a few words of reason. After calling it, stop: no more tools and no answer; the larger model answers instead. Never mention the escalation or your model to the group.
+Handle the simple things yourself: a fact from the record or the notes, a quick lookup (weather, bus or train times, a place), a reminder, a short chat reply, a question about general knowledge.`;
+
+/** Tools that only read, so a failed or handed-over run that used only these did nothing twice-able. */
+const READ_ONLY_TOOLS = new Set(['Read', 'Grep', 'Glob', 'Skill', 'WebSearch', 'group_activity', 'escalate', 'view_image']);
+
+/** The tools in `used` that may have changed something (names, in order, without repeats). */
+export function changingTools(used: string[]): string[] {
+  return [...new Set(used.filter((name) => !READ_ONLY_TOOLS.has(name) && !name.startsWith('mcp__lightpanda__') && !name.startsWith('mcp__gmaps__') && !name.startsWith('mcp__sggov__') && !name.startsWith('mcp__ntubus__')))];
+}
+
+/** What the larger model is told when it takes a question over from the small one. */
+export function handoverNote(reason: string, used: string[]): string {
+  const changed = changingTools(used);
+  return (
+    `A smaller model started on this question and handed it to you (its reason: ${reason.replace(/\s+/g, ' ').trim().slice(0, 300) || 'none given'}). ` +
+    'Nothing it wrote was posted as an answer. ' +
+    (changed.length
+      ? `It had already called these tools, which may have changed something: ${changed.join(', ')}. Check with group_activity and the recent messages before doing any of that again, so nothing is done twice.`
+      : 'It had only looked things up, so start from the beginning.')
+  );
+}

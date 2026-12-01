@@ -41,6 +41,12 @@ const envSchema = z.object({
   // Model for group answers (empty = CLAUDE_MODEL)
   SECRETARY_MODEL: z.string().default(''),
   SECRETARY_EFFORT: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).default('high'),
+  // Model router (model-router.ts): ordinary answers start on a small model that can hand the question
+  // to the default model; jobs, code, bookings and outside contact go straight to the default.
+  // Only for groups without their own /model. false switches it off everywhere.
+  SECRETARY_MODEL_ROUTER: z.string().default('true').transform(toBool),
+  // The small model the router starts answers on (a short name or a claude-... id)
+  SECRETARY_ROUTER_FAST_MODEL: z.string().default('haiku'),
   // Extra house rules for the secretary's replies (tone, words to avoid, language), in plain words
   SECRETARY_INSTRUCTIONS: z.string().default(''),
   // Timezone used for transcript timestamps and daily file boundaries
