@@ -177,3 +177,28 @@ test('collectAnswers hands the turns and cost to the trace as they come', async 
   assert.equal(trace.turns, 4);
   assert.equal(trace.costUsd, 0.3);
 });
+
+test('usage: scheduled task names are short readable titles, not cut mid-word', () => {
+  // Old usage lines kept only the first 40 characters of the instruction.
+  assert.equal(usage.taskTitle('Follow internships/instructions.md in yo'), 'internships');
+  assert.equal(usage.taskTitle('Follow lunch/instructions.md in your workspace and post the result.'), 'lunch');
+  assert.equal(usage.taskTitle('Ian pool full sync for William N (@Willi'), 'Ian pool full sync for William N');
+  assert.equal(usage.taskTitle('Knowledge factory nightly curator (set up 1 Dec 2026 for Parvez'), 'Knowledge factory nightly curator');
+  assert.equal(usage.taskTitle('SALAI lunch reminder, Wed 2 Dec 12:30, SALAI, 5 Dunlop St (Little India)'), 'SALAI lunch reminder');
+  assert.equal(usage.taskTitle('Post a recap of the past week'), 'Post a recap of the past week');
+  const long = usage.taskTitle('Every morning check the weather forecast for Buona Vista and post it here with a joke');
+  assert.ok(long.endsWith('…') && long.length <= 49 && !/\s…$/.test(long), long);
+});
+
+test('usage: one row per schedule id, labelled with its title and id', () => {
+  const chatId = -100777;
+  const t = new Date().toISOString();
+  usage.logUsage(chatId, { t, kind: 'task', name: 'Follow internships/instructions.md in yo', costUsd: 1, seconds: 60, turns: 3, ref: 'f260' });
+  usage.logUsage(chatId, { t, kind: 'task', name: 'Follow internships/instructions.md in your workspace and post the result.', costUsd: 2, seconds: 60, turns: 3, ref: 'f260' });
+  usage.logUsage(chatId, { t, kind: 'digest', name: 'digest', costUsd: 0.1, seconds: 5, turns: 1 });
+  const { rows } = usage.summarizeUsage(chatId, 7);
+  const task = rows.find((row) => row.name.startsWith('Scheduled task'));
+  assert.equal(task?.name, 'Scheduled task: internships [f260]');
+  assert.equal(task?.runs, 2);
+  assert.equal(rows.filter((row) => row.name.startsWith('Scheduled task')).length, 1);
+});

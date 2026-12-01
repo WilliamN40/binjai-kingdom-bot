@@ -81,6 +81,33 @@ export function logUsage(chatId: number, entry: UsageEntry): void {
   }
 }
 
+/**
+ * A short readable title for a scheduled task, from its instruction text. Older usage lines
+ * kept only the first 40 characters, so this also has to cope with a word cut in half.
+ * "Follow internships/instructions.md in your workspace…" → "internships";
+ * anything else → its first sentence or clause, cut at a word boundary with "…".
+ */
+export function taskTitle(text: string, max = 48): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  const follow = /^(?:follow|run|read)\s+((?:[\w.-]+\/)*[\w.-]+)\/[\w.-]+\.md\b/i.exec(flat);
+  if (follow) return follow[1].split('/').pop() as string;
+  const clause = /^(.+?)(?:[:.;!?](?=\s|$)|\s\(|\s[-–—]\s)/.exec(flat)?.[1];
+  if (clause && clause.length < flat.length && clause.length <= max) return clause;
+  const beforeComma = /^(.{12,}?),\s/.exec(flat)?.[1];
+  if (beforeComma && beforeComma.length <= max) return beforeComma;
+  // Exactly 40 characters with no ending punctuation: an old line cut mid-word.
+  const legacyCut = flat.length === 40 && !/[.!?)]$/.test(flat);
+  if (flat.length <= max && !legacyCut) return flat;
+  return cutAtWord(flat, max);
+}
+
+function cutAtWord(text: string, max: number): string {
+  const slice = text.slice(0, Math.min(max, text.length));
+  const space = slice.lastIndexOf(' ');
+  const head = (space > 10 ? slice.slice(0, space) : slice).replace(/[\s,;:(@-]+$/, '');
+  return `${head}…`;
+}
+
 export interface UsageRow {
   name: string;
   runs: number;
@@ -111,13 +138,22 @@ export function summarizeUsage(chatId: number, days: number, now = new Date()): 
     }
     if (new Date(entry.t).getTime() < since) continue;
 
+    // Scheduled tasks group by schedule id when there is one, so one schedule is one row.
+    const key = entry.kind === 'task' ? `task:${entry.ref ?? entry.name}` : null;
     const label =
-      entry.kind === 'digest' ? 'Daily digest' : entry.kind === 'task' ? `Scheduled tasks (${entry.name})` : entry.kind === 'hook' ? `Hooks (${entry.name})` : entry.name;
-    const row = byName.get(label) ?? { name: label, runs: 0, costUsd: 0, seconds: 0 };
+      entry.kind === 'digest'
+        ? 'Daily digest'
+        : entry.kind === 'task'
+          ? `Scheduled task: ${taskTitle(entry.name)}${entry.ref ? ` [${entry.ref}]` : ''}`
+          : entry.kind === 'hook'
+            ? `Hooks (${entry.name})`
+            : entry.name;
+    const rowKey = key ?? label;
+    const row = byName.get(rowKey) ?? { name: label, runs: 0, costUsd: 0, seconds: 0 };
     row.runs += 1;
     row.costUsd += entry.costUsd || 0;
     row.seconds += entry.seconds || 0;
-    byName.set(label, row);
+    byName.set(rowKey, row);
 
     total.runs += 1;
     total.costUsd += entry.costUsd || 0;
