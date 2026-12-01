@@ -70,7 +70,8 @@ test('a Claude token can be set from chat: it replaces the .env one, starts fres
 
   const third = `sk-ant-oat01-${'B'.repeat(90)}`;
   const previous = accounts.setAccountToken(2, third, 'sean', new Date(NOW));
-  accounts.restoreAccountToken(2, previous);
+  assert.equal(accounts.restoreAccountToken(2, previous, 'sk-ant-oat01-somethingelse'), false, 'a newer token is left alone');
+  assert.equal(accounts.restoreAccountToken(2, previous, third), true);
   assert.equal(accounts.claudeAccounts(ENV).find((a) => a.index === 2)?.token, good, 'a token that failed its check is rolled back');
 
   accounts.setAccountToken(3, third, 'sean', new Date(NOW));

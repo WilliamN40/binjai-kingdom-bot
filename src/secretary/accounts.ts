@@ -67,13 +67,19 @@ export function setAccountToken(index: number, token: string, setBy: string, now
   return before;
 }
 
-/** Puts back what setAccountToken replaced (or removes the slot when nothing was there). */
-export function restoreAccountToken(index: number, before: StoredToken | undefined): void {
+/**
+ * Puts back what setAccountToken replaced (or empties the slot when nothing was there), but only
+ * while `failed` is still the slot's token: a newer replacement made meanwhile is left alone.
+ * Returns whether it put anything back.
+ */
+export function restoreAccountToken(index: number, before: StoredToken | undefined, failed: string): boolean {
   const store = readStore();
+  if (store[index]?.token !== failed.trim()) return false;
   if (before) store[index] = before;
   else delete store[index];
   writeStore(store);
   forgetAccountReadings(index);
+  return true;
 }
 
 /** Removes a token set from chat; the account falls back to its .env token, if any. */

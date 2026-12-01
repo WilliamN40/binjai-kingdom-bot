@@ -17,8 +17,12 @@ export interface AccountCheck {
   limited?: boolean;
 }
 
-export async function checkAccount(index: number, timeoutMs = 60_000): Promise<AccountCheck> {
-  const account = claudeAccounts().find((a) => a.index === index);
+/**
+ * Tests account `index` with `token` when given (the token just set, even if the slot has been
+ * changed again since), else with whatever token the account has now.
+ */
+export async function checkAccount(index: number, token?: string, timeoutMs = 60_000): Promise<AccountCheck> {
+  const account = token ? { index, token } : claudeAccounts().find((a) => a.index === index);
   if (!account) return { ok: false, error: `There is no account ${index}.` };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

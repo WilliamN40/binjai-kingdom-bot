@@ -2448,7 +2448,7 @@ function applySecretCommand(group: GroupState, userId: number | undefined, who: 
 /** What a /secret command answers, and the Claude account to test when it set one. */
 interface SecretReply {
   text: string;
-  check?: { slot: number; before: ReturnType<typeof setAccountToken> };
+  check?: { slot: number; token: string; before: ReturnType<typeof setAccountToken> };
 }
 
 /** The bot's Claude accounts for /secret listings: where each token came from, never the token. */
@@ -2478,7 +2478,7 @@ function applyClaudeToken(allowed: boolean, who: string, slot: number, value: st
   try {
     const before = setAccountToken(slot, value, who);
     console.log(`[Accounts] Claude account ${slot} replaced from chat by ${who}`);
-    return { text: `🔑 Claude account ${slot} replaced; runs use it from now on. Checking that it works…`, check: { slot, before } };
+    return { text: `🔑 Claude account ${slot} replaced; runs use it from now on. Testing it now…`, check: { slot, token: value.trim(), before } };
   } catch (error) {
     return { text: (error as Error).message };
   }
@@ -2486,7 +2486,8 @@ function applyClaudeToken(allowed: boolean, who: string, slot: number, value: st
 
 /** Tests a Claude token just set from chat: reports its usage, or puts the previous one back. */
 async function reportAccountCheck(api: Api, where: Target, check: NonNullable<SecretReply['check']>): Promise<void> {
-  const result = await checkAccount(check.slot);
+  // The token that was set, even if the slot has been changed again since.
+  const result = await checkAccount(check.slot, check.token);
   let text: string;
   if (result.ok) {
     // Its own lines from the /usage listing: those after "Account <n>:" up to the next heading.
@@ -2498,8 +2499,10 @@ async function reportAccountCheck(api: Api, where: Target, check: NonNullable<Se
     }
     text = `✅ Claude account ${check.slot} works${result.limited ? ', but it is at a usage limit right now (it is used again once that resets)' : ''}.${usage.length ? `\n${usage.join('\n')}` : ''}`;
   } else {
-    restoreAccountToken(check.slot, check.before);
-    text = `❌ That token for account ${check.slot} does not work (${(result.error ?? 'no reason given').slice(0, 200)}), so I put the previous one back.`;
+    const restored = restoreAccountToken(check.slot, check.before, check.token);
+    text =
+      `❌ That token for account ${check.slot} does not work (${(result.error ?? 'no reason given').slice(0, 200)}), ` +
+      (restored ? 'so I put the previous one back.' : 'but it has already been replaced again, so nothing was changed.');
   }
   await sendPlain(api, where, text).catch(() => {});
 }
