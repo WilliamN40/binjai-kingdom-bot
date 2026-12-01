@@ -433,6 +433,16 @@ async function gatherAttachments(api: Api, group: GroupState, messages: Array<Me
       continue;
     }
 
+    // A sticker (e.g. someone replies to one and asks about it): shown as a picture.
+    const sticker = stickerPicture(msg);
+    if (sticker && config.SECRETARY_VISION && !result.images.length) {
+      const data = await downloadTelegramFile(api, sticker.fileId, MAX_IMAGE_BYTES);
+      const mediaType = data && (sniffImageType(data) ?? sticker.mediaType);
+      if (data && mediaType && VISION_TYPES.has(mediaType)) result.images.push({ data: data.toString('base64'), mediaType });
+      continue;
+    }
+    if (msg.sticker) continue;
+
     // Anything else that is a file: documents, videos, audio, voice notes.
     const doc: { file_id: string; file_name?: string; mime_type?: string } | undefined =
       msg.document ??
@@ -484,6 +494,31 @@ function pictureOf(msg: Message): { fileId: string; mediaType: string } | undefi
   if (doc?.mime_type && VISION_TYPES.has(doc.mime_type) && (doc.file_size ?? 0) <= MAX_IMAGE_BYTES) {
     return { fileId: doc.file_id, mediaType: doc.mime_type };
   }
+  return stickerPicture(msg);
+}
+
+/**
+ * A sticker as a picture: a plain sticker is a WebP image the model can read as it is; an animated
+ * (.tgs) or video (.webm) sticker cannot be read, so its still thumbnail (WebP or JPEG) is used.
+ * The real format is checked from the bytes when it is downloaded (see imageViewer).
+ */
+export function stickerPicture(msg: Pick<Message, 'sticker'>): { fileId: string; mediaType: string } | undefined {
+  const sticker = msg.sticker;
+  if (!sticker) return undefined;
+  if (!sticker.is_animated && !sticker.is_video && (sticker.file_size ?? 0) <= MAX_IMAGE_BYTES) {
+    return { fileId: sticker.file_id, mediaType: 'image/webp' };
+  }
+  const thumb = sticker.thumbnail;
+  if (thumb && (thumb.file_size ?? 0) <= MAX_IMAGE_BYTES) return { fileId: thumb.file_id, mediaType: 'image/webp' };
+  return undefined;
+}
+
+/** The image type from a file's first bytes, so a mislabelled picture is still sent to the model correctly. */
+export function sniffImageType(data: Buffer): string | undefined {
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg';
+  if (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (data.length >= 6 && /^GIF8[79]a$/.test(data.subarray(0, 6).toString('latin1'))) return 'image/gif';
+  if (data.length >= 12 && data.subarray(0, 4).toString('latin1') === 'RIFF' && data.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
   return undefined;
 }
 
@@ -568,7 +603,11 @@ function imageViewer(api: Api, chatId: number) {
     const media = findMedia(chatId, messageId);
     if (!media || !VISION_TYPES.has(media.mediaType)) return undefined;
     const data = await downloadTelegramFile(api, media.fileId, MAX_IMAGE_BYTES);
-    return data ? { data: data.toString('base64'), mediaType: media.mediaType } : undefined;
+    if (!data) return undefined;
+    // Sticker thumbnails may be JPEG or WebP; trust the bytes over the recorded type.
+    const mediaType = sniffImageType(data) ?? media.mediaType;
+    if (!VISION_TYPES.has(mediaType)) return undefined;
+    return { data: data.toString('base64'), mediaType };
   };
 }
 
@@ -629,6 +668,13 @@ function telegramCaller(
         (poll
           ? `[poll${poll.is_anonymous ? ', anonymous' : ''}] ${poll.question} (options: ${poll.options.map((o) => o.text).join(' / ')})`
           : `[${method.replace(/^send/, '').toLowerCase() || method}]`);
+      // A picture or sticker the bot posted or forwarded (e.g. a sticker forwarded into a topic just to
+      // look at it) is remembered by its message number, so view_image can open it even after the
+      // forward is deleted.
+      if (sent.chat?.id === chatId) {
+        const picture = pictureOf(sent as unknown as Message);
+        if (picture) recordMedia(chatId, { msg: sent.message_id, ...picture });
+      }
       // Recorded under the topic it actually landed in, which may differ from the conversation's.
       if (sent.chat?.id === chatId && method !== 'forwardMessage') {
         recordBotMessage(me, sent as unknown as Message, body, `${label} via ${method}`, topicOf(sent as unknown as Message) ?? topic);
