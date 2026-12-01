@@ -217,3 +217,279 @@ export function writeActivity(activity: Activity): void {
     console.warn('[Deploy] Could not write activity.json:', (error as Error).message);
   }
 }
+
+// ── Self-deploy (auto-deploy) ────────────────────────────────────────────
+//
+// With the owner's standing permission (/autodeploy on), the secretary may ask for a deploy of a
+// pull request it merged, without the owner typing /deploy. It goes through the very same host
+// deploy script, which checks everything again on its own side (see deploy/deploy.sh: "auto"
+// requests), runs the full test suite and a dry boot of the new code before switching, and rolls
+// back by itself when the new version does not come up healthy. The secretary can only ask for a
+// commit that is already on main; it never runs anything on the host.
+//
+// The marker below tells the host deploy script that this version writes health.json once it
+// has started, so the host can wait for it after a switch. Keep it. BOT_HEALTH_V1
+
+export interface AutoDeploySettings {
+  enabled: boolean;
+  /** Where every self-deploy is reported (the chat and topic /autodeploy on was sent in). */
+  chatId?: number;
+  threadId?: number;
+  changedBy?: string;
+  changedAt?: string;
+  /** Set when a failed self-deploy switched it off by itself. */
+  pausedReason?: string;
+}
+
+export interface AutoDeployHistoryEntry {
+  sha: string;
+  pr: number;
+  at: string;
+  ok?: boolean;
+}
+
+/** The most self-deploys asked for in any 24 hours. */
+export function autoDeployMaxPerDay(): number {
+  const raw = Number(process.env.AUTO_DEPLOY_MAX_PER_DAY ?? '');
+  return Number.isInteger(raw) && raw > 0 && raw <= 20 ? raw : 3;
+}
+
+function readJson<T>(name: string, fallback: T): T {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(deployDir(), name), 'utf8')) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(name: string, value: unknown): void {
+  fs.mkdirSync(deployDir(), { recursive: true });
+  atomicWriteFileSync(path.join(deployDir(), name), JSON.stringify(value, null, 2));
+}
+
+/** Off unless the owner turned it on. The host deploy script reads the same file. */
+export function autoDeploySettings(): AutoDeploySettings {
+  const raw = readJson<Partial<AutoDeploySettings>>('autodeploy.json', {});
+  return { ...raw, enabled: raw.enabled === true };
+}
+
+export function setAutoDeploy(enabled: boolean, changedBy: string, chatId: number, threadId?: number): AutoDeploySettings {
+  const settings: AutoDeploySettings = { enabled, chatId, threadId, changedBy, changedAt: new Date().toISOString() };
+  writeJson('autodeploy.json', settings);
+  return settings;
+}
+
+/** A failed self-deploy switches auto-deploy off until the owner turns it on again. */
+export function pauseAutoDeploy(reason: string): void {
+  const settings = autoDeploySettings();
+  writeJson('autodeploy.json', { ...settings, enabled: false, pausedReason: reason.slice(0, 300), changedBy: 'failed self-deploy', changedAt: new Date().toISOString() });
+}
+
+export function autoDeployHistory(): AutoDeployHistoryEntry[] {
+  const list = readJson<AutoDeployHistoryEntry[]>('auto-history.json', []);
+  return Array.isArray(list) ? list : [];
+}
+
+/** Commits that failed a self-deploy are never tried again by themselves. */
+export function badShas(): string[] {
+  const list = readJson<string[]>('bad-shas.json', []);
+  return Array.isArray(list) ? list.filter((s) => typeof s === 'string') : [];
+}
+
+function markBad(sha: string): void {
+  const list = badShas();
+  if (!list.includes(sha)) writeJson('bad-shas.json', [...list, sha].slice(-200));
+}
+
+function deploysInLastDay(now: Date): number {
+  return autoDeployHistory().filter((e) => now.getTime() - new Date(e.at).getTime() < 24 * 3600_000).length;
+}
+
+type GitHubFetch = <T>(endpoint: string) => Promise<T>;
+
+interface PullInfo {
+  number: number;
+  title: string;
+  merged?: boolean;
+  merged_at?: string | null;
+  merge_commit_sha?: string | null;
+  base?: { ref?: string };
+}
+
+export interface AutoDeployCheck {
+  ok: boolean;
+  /** Why it was refused (ok false), in a sentence for the chat. */
+  reason?: string;
+  sha?: string;
+  pr?: number;
+  title?: string;
+  previous?: string;
+  commits?: number;
+  checks?: string;
+}
+
+const refuse = (reason: string): AutoDeployCheck => ({ ok: false, reason });
+
+/**
+ * Everything that must be true before a self-deploy is even asked for. The host checks the
+ * main-branch, newer-than-running, sensitive-files, kill switch and rate limit parts again itself,
+ * and adds the full test suite and a dry boot.
+ */
+export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHubFetch } = {}): Promise<AutoDeployCheck> {
+  const now = opts.now ?? new Date();
+  const gh: GitHubFetch = opts.gh ?? github;
+  if (!deployEnabled()) return refuse('Deploying from the chat is not set up on this server.');
+  const settings = autoDeploySettings();
+  if (!settings.enabled) {
+    return refuse(
+      `Auto-deploy is off${settings.pausedReason ? ` (paused: ${settings.pausedReason})` : ''}. The owner turns it on with /autodeploy on, or deploys by hand with /deploy main.`,
+    );
+  }
+  if (settings.chatId === undefined) return refuse('Auto-deploy has no chat to report to. The owner sends /autodeploy on again in the topic for reports.');
+  if (deployPending()) return refuse('Another deploy is already waiting or running. Try again after it has finished.');
+  const max = autoDeployMaxPerDay();
+  if (deploysInLastDay(now) >= max) return refuse(`The limit of ${max} self-deploys in 24 hours is reached. The owner can still /deploy by hand.`);
+  if (!Number.isInteger(pr) || pr <= 0) return refuse('That is not a pull request number.');
+
+  const pull = await gh<PullInfo>(`pulls/${pr}`);
+  if (!pull.merged || !pull.merged_at || !pull.merge_commit_sha) return refuse(`PR #${pr} is not merged. Only merged pull requests can be self-deployed.`);
+  if (pull.base?.ref !== 'main') return refuse(`PR #${pr} was merged into ${pull.base?.ref ?? '?'}, not main.`);
+  const sha = pull.merge_commit_sha.toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(sha)) return refuse(`PR #${pr} has no usable merge commit.`);
+  if (badShas().includes(sha)) return refuse(`${sha.slice(0, 7)} already failed a self-deploy. Only the owner can deploy it now (/deploy).`);
+
+  // On main: main is the same commit or ahead of it.
+  const onMain = await gh<{ status: string }>(`compare/${sha}...main`);
+  if (onMain.status !== 'identical' && onMain.status !== 'ahead') return refuse(`${sha.slice(0, 7)} is not on main (${onMain.status}).`);
+
+  const current = currentVersion()?.sha;
+  if (!current) return refuse("I don't know which version is running, so I can't check what would change. The owner deploys by hand once (/deploy main).");
+  if (current === sha) return refuse(`PR #${pr} (${sha.slice(0, 7)}) is already running.`);
+  const compare = await gh<{ status: string; commits?: unknown[]; files?: Array<{ filename: string }> }>(`compare/${current}...${sha}`);
+  if (compare.status !== 'ahead') {
+    return refuse(`${sha.slice(0, 7)} is not newer than the running ${current.slice(0, 7)} (${compare.status}). Self-deploys only go forward; going back is /deploy by the owner.`);
+  }
+  const files = (compare.files ?? []).map((f) => f.filename);
+  const sensitive = files.filter((f) => SENSITIVE.test(f) || f === '.dockerignore');
+  if (sensitive.length) {
+    return refuse(
+      `This would change the containers, sandbox, dependencies or the deploy setup (${sensitive.slice(0, 6).join(', ')}). Those always need the owner to read and /deploy by hand.`,
+    );
+  }
+
+  // Checks on GitHub (CI): all finished, none failed. Without any, the host's own test run decides.
+  const runs = await gh<{ check_runs?: Array<{ name: string; status: string; conclusion: string | null }> }>(`commits/${sha}/check-runs?per_page=100`);
+  const list = runs.check_runs ?? [];
+  const unfinished = list.filter((r) => r.status !== 'completed');
+  if (unfinished.length) return refuse(`CI is still running on ${sha.slice(0, 7)} (${unfinished.map((r) => r.name).join(', ')}). Try again when it is done.`);
+  const failedRuns = list.filter((r) => !['success', 'neutral', 'skipped'].includes(r.conclusion ?? ''));
+  if (failedRuns.length) return refuse(`CI failed on ${sha.slice(0, 7)}: ${failedRuns.map((r) => `${r.name} (${r.conclusion})`).join(', ')}.`);
+
+  return {
+    ok: true,
+    sha,
+    pr,
+    title: pull.title.slice(0, 120),
+    previous: current,
+    commits: compare.commits?.length ?? 0,
+    checks: list.length ? `${list.length} CI check(s) passed` : 'no CI checks on GitHub; the host runs the full test suite',
+  };
+}
+
+/** Checks a merged PR and, if everything holds, asks the host to deploy it. Returns what to tell the person. */
+export async function requestAutoDeploy(pr: number, requestedBy: string, opts: { now?: Date; gh?: GitHubFetch } = {}): Promise<AutoDeployCheck> {
+  const check = await checkAutoDeploy(pr, opts);
+  if (!check.ok || !check.sha) return check;
+  const settings = autoDeploySettings();
+  const at = (opts.now ?? new Date()).toISOString();
+  const request: DeployRequest & { auto: true; pr: number; prTitle: string; previous?: string } = {
+    sha: check.sha,
+    ref: 'main',
+    requestedBy: `${requestedBy} (auto-deploy)`,
+    chatId: settings.chatId!,
+    threadId: settings.threadId,
+    at,
+    auto: true,
+    pr,
+    prTitle: check.title ?? '',
+    previous: check.previous,
+  };
+  writeJson('request.json', request);
+  writeJson('auto-history.json', [...autoDeployHistory(), { sha: check.sha, pr, at }].slice(-100));
+  return check;
+}
+
+/** Self-deploys post one message only: the result. The waiting notice is skipped for them. */
+export function announceWaiting(waiting: DeployWaiting & { auto?: boolean }): boolean {
+  return waiting.auto !== true;
+}
+
+export type AutoDeployResult = DeployResult & {
+  auto?: boolean;
+  pr?: number;
+  prTitle?: string;
+  /** Where it failed: "preflight tests", "dry boot", "health check", ... */
+  stage?: string;
+  /** False when it failed before the running version was touched. */
+  rolledBack?: boolean;
+  /** The server's own rules said no (kill switch, rate limit, not on main...). Nothing was tried. */
+  refused?: boolean;
+  /** The rollback itself did not come up cleanly: the owner has to look at the server. */
+  rollbackFailed?: boolean;
+};
+
+/**
+ * The one message a self-deploy posts. A failure also switches auto-deploy off and marks the
+ * commit, so nothing is retried until the owner looks at it.
+ */
+export function finishAutoDeploy(result: AutoDeployResult): string {
+  const from = result.previous ? result.previous.slice(0, 7) : '?';
+  const to = result.sha.slice(0, 7);
+  const head = `🤖 Auto-deploy PR #${result.pr ?? '?'}${result.prTitle ? ` "${result.prTitle}"` : ''}: ${from} → ${to}`;
+  const history = autoDeployHistory();
+  const entry = [...history].reverse().find((e) => e.sha === result.sha && e.ok === undefined);
+  if (entry) {
+    entry.ok = result.ok;
+    writeJson('auto-history.json', history);
+  }
+  if (result.ok) return `${head} ✅ live.`;
+  const lastLine = (result.message || '').trim().split('\n').filter(Boolean).slice(-1)[0]?.slice(0, 200) ?? '';
+  if (result.refused) return `${head} ⛔ refused by the server, nothing changed: ${lastLine || 'no reason given'}`;
+  markBad(result.sha);
+  pauseAutoDeploy(`PR #${result.pr ?? '?'} (${to}) failed ${result.stage ?? 'to deploy'}`);
+  const where = result.rollbackFailed
+    ? `and the rollback to ${from} did not come up cleanly either, so the owner has to check the server`
+    : result.rolledBack === false
+      ? `nothing switched, still on ${from}`
+      : `rolled back, on ${from} again`;
+  return `${head} ❌ failed ${result.stage ?? ''}`.trimEnd() + `, ${where}. Auto-deploy is now off (/autodeploy on to resume).${lastLine ? `\n${lastLine}` : ''}`;
+}
+
+export function describeAutoDeploy(now = new Date()): string {
+  const s = autoDeploySettings();
+  const max = autoDeployMaxPerDay();
+  const recent = autoDeployHistory().slice(-3).reverse();
+  const lines = [
+    `Auto-deploy is ${s.enabled ? 'ON' : 'OFF'}${s.pausedReason && !s.enabled ? ` (paused: ${s.pausedReason})` : ''}${s.changedBy ? `, last changed by ${s.changedBy}` : ''}.`,
+    `${deploysInLastDay(now)} of ${max} self-deploys used in the last 24 hours.`,
+  ];
+  if (recent.length) {
+    lines.push('Recent:');
+    for (const e of recent) lines.push(`• PR #${e.pr} ${e.sha.slice(0, 7)} ${e.at.slice(0, 16).replace('T', ' ')} UTC: ${e.ok === undefined ? 'pending' : e.ok ? 'ok' : 'failed'}`);
+  }
+  lines.push(
+    '',
+    'When on, I may deploy a pull request I merged into main, but only if: it is newer than what runs, it does not touch Dockerfile, docker-compose, package files, sandbox/ or deploy/, CI on GitHub (if any) passed, and the server itself passes the full test suite and a dry start of the new code. If the new version does not come up healthy, the server rolls back and auto-deploy turns itself off.',
+    'Owner: /autodeploy on (reports go to the topic you send it in) · /autodeploy off',
+  );
+  return lines.join('\n');
+}
+
+/** Written once the bot has fully started, so the host deploy script knows a new version came up. */
+export function markStarted(info: { username?: string } = {}): void {
+  try {
+    writeJson('health.json', { startedAt: new Date().toISOString(), pid: process.pid, username: info.username });
+  } catch (error) {
+    console.warn('[Deploy] Could not write health.json:', (error as Error).message);
+  }
+}

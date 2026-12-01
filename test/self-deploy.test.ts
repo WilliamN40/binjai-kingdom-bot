@@ -1,0 +1,190 @@
+import { test, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'self-deploy-test-'));
+process.env.CLAUDEGRAM_ENV_PATH = path.join(dataDir, 'no-such.env');
+process.env.TELEGRAM_BOT_TOKEN = 'test-token';
+process.env.DATA_DIR = dataDir;
+process.env.DEPLOY_FROM_CHAT = 'true';
+process.env.BOT_REPO_URL = 'https://github.com/example/bot';
+delete process.env.AUTO_DEPLOY_MAX_PER_DAY;
+
+const deploy = await import('../src/secretary/deploy.js');
+const deployDir = path.join(dataDir, 'deploy');
+after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+const RUNNING = 'a'.repeat(40);
+const MERGED = 'b'.repeat(40);
+const CHAT = -1003799684495;
+
+/** A fake GitHub: PR 12 merged into main as MERGED, which is on main and ahead of RUNNING. */
+function fakeGitHub(over: Record<string, unknown> = {}) {
+  const calls: string[] = [];
+  const answers: Record<string, unknown> = {
+    'pulls/12': { number: 12, title: 'Usage log: skills and tools', merged: true, merged_at: '2026-12-02T00:00:00Z', merge_commit_sha: MERGED, base: { ref: 'main' } },
+    [`compare/${MERGED}...main`]: { status: 'identical' },
+    [`compare/${RUNNING}...${MERGED}`]: { status: 'ahead', commits: [{}], files: [{ filename: 'src/secretary/usage.ts' }, { filename: 'test/usage.test.ts' }] },
+    [`commits/${MERGED}/check-runs?per_page=100`]: { check_runs: [{ name: 'test', status: 'completed', conclusion: 'success' }] },
+    ...over,
+  };
+  const gh = async <T>(endpoint: string): Promise<T> => {
+    calls.push(endpoint);
+    if (!(endpoint in answers)) throw new Error(`GitHub answered 404 for ${endpoint}`);
+    return answers[endpoint] as T;
+  };
+  return { gh, calls };
+}
+
+beforeEach(() => {
+  fs.rmSync(deployDir, { recursive: true, force: true });
+  fs.mkdirSync(deployDir, { recursive: true });
+  fs.writeFileSync(path.join(deployDir, 'current.json'), JSON.stringify({ sha: RUNNING }));
+});
+
+test('auto-deploy is off by default, and the kill switch refuses before anything is looked up', async () => {
+  assert.equal(deploy.autoDeploySettings().enabled, false);
+  const { gh, calls } = fakeGitHub();
+  const result = await deploy.requestAutoDeploy(12, 'William', { gh });
+  assert.equal(result.ok, false);
+  assert.match(result.reason!, /Auto-deploy is off/);
+  assert.equal(calls.length, 0);
+  assert.equal(fs.existsSync(path.join(deployDir, 'request.json')), false);
+
+  deploy.setAutoDeploy(true, 'William', CHAT, 31714);
+  deploy.setAutoDeploy(false, 'William', CHAT, 31714);
+  assert.match((await deploy.requestAutoDeploy(12, 'William', { gh })).reason!, /off/);
+});
+
+test('a merged PR on main, newer than what runs, with green CI is requested for the report topic', async () => {
+  deploy.setAutoDeploy(true, 'William N (@WilliamN40)', CHAT, 31714);
+  const { gh } = fakeGitHub();
+  const result = await deploy.requestAutoDeploy(12, 'William', { gh });
+  assert.equal(result.ok, true, result.reason);
+  const request = JSON.parse(fs.readFileSync(path.join(deployDir, 'request.json'), 'utf8'));
+  assert.equal(request.sha, MERGED);
+  assert.equal(request.auto, true);
+  assert.equal(request.pr, 12);
+  assert.equal(request.prTitle, 'Usage log: skills and tools');
+  assert.equal(request.chatId, CHAT);
+  assert.equal(request.threadId, 31714);
+  assert.equal(request.previous, RUNNING);
+  assert.equal(deploy.deployPending(), true);
+  const again = await deploy.requestAutoDeploy(12, 'William', { gh });
+  assert.match(again.reason!, /already waiting or running/, 'one at a time');
+});
+
+test('refuses what is not a merged PR on main, not newer, sensitive, failing CI or already failed', async () => {
+  deploy.setAutoDeploy(true, 'William', CHAT, 31714);
+  const cases: Array<[Record<string, unknown>, RegExp]> = [
+    [{ 'pulls/12': { number: 12, title: 't', merged: false, merged_at: null, merge_commit_sha: MERGED, base: { ref: 'main' } } }, /not merged/],
+    [{ 'pulls/12': { number: 12, title: 't', merged: true, merged_at: 'x', merge_commit_sha: MERGED, base: { ref: 'dev' } } }, /not main/],
+    [{ [`compare/${MERGED}...main`]: { status: 'diverged' } }, /not on main/],
+    [{ [`compare/${MERGED}...main`]: { status: 'behind' } }, /not on main/],
+    [{ [`compare/${RUNNING}...${MERGED}`]: { status: 'behind', files: [] } }, /not newer/],
+    [{ [`compare/${RUNNING}...${MERGED}`]: { status: 'ahead', files: [{ filename: 'deploy/deploy.sh' }] } }, /deploy\/deploy\.sh/],
+    [{ [`compare/${RUNNING}...${MERGED}`]: { status: 'ahead', files: [{ filename: 'package.json' }] } }, /package\.json/],
+    [{ [`compare/${RUNNING}...${MERGED}`]: { status: 'ahead', files: [{ filename: 'Dockerfile' }] } }, /Dockerfile/],
+    [{ [`commits/${MERGED}/check-runs?per_page=100`]: { check_runs: [{ name: 'test', status: 'completed', conclusion: 'failure' }] } }, /CI failed/],
+    [{ [`commits/${MERGED}/check-runs?per_page=100`]: { check_runs: [{ name: 'test', status: 'in_progress', conclusion: null }] } }, /still running/],
+  ];
+  for (const [over, reason] of cases) {
+    const { gh } = fakeGitHub(over);
+    const result = await deploy.requestAutoDeploy(12, 'William', { gh });
+    assert.equal(result.ok, false, `expected a refusal matching ${reason}`);
+    assert.match(result.reason!, reason);
+    assert.equal(fs.existsSync(path.join(deployDir, 'request.json')), false, `nothing requested for ${reason}`);
+  }
+  fs.writeFileSync(path.join(deployDir, 'current.json'), JSON.stringify({ sha: MERGED }));
+  assert.match((await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh })).reason!, /already running/);
+  fs.writeFileSync(path.join(deployDir, 'current.json'), JSON.stringify({ sha: RUNNING }));
+  fs.writeFileSync(path.join(deployDir, 'bad-shas.json'), JSON.stringify([MERGED]));
+  assert.match((await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh })).reason!, /already failed/);
+});
+
+test('no CI on GitHub is allowed (the host runs the tests), and is said so', async () => {
+  deploy.setAutoDeploy(true, 'William', CHAT, 31714);
+  const { gh } = fakeGitHub({ [`commits/${MERGED}/check-runs?per_page=100`]: { check_runs: [] } });
+  const result = await deploy.checkAutoDeploy(12, { gh });
+  assert.equal(result.ok, true);
+  assert.match(result.checks!, /host runs the full test suite/);
+});
+
+test('at most 3 self-deploys in 24 hours', async () => {
+  deploy.setAutoDeploy(true, 'William', CHAT, 31714);
+  const now = new Date('2026-12-02T12:00:00Z');
+  const old = { sha: 'c'.repeat(40), pr: 1, at: '2026-12-01T10:00:00Z', ok: true };
+  const recent = (h: number) => ({ sha: 'd'.repeat(40), pr: 2, at: new Date(now.getTime() - h * 3600_000).toISOString(), ok: true });
+  fs.writeFileSync(path.join(deployDir, 'auto-history.json'), JSON.stringify([old, recent(1), recent(5)]));
+  const ok = await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh, now });
+  assert.equal(ok.ok, true, ok.reason);
+  fs.rmSync(path.join(deployDir, 'request.json'));
+  const limited = await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh, now });
+  assert.equal(limited.ok, false);
+  assert.match(limited.reason!, /limit of 3 self-deploys/);
+  assert.match(deploy.describeAutoDeploy(now), /3 of 3 self-deploys used/);
+});
+
+test('the Sekre report: one line on success, and a failure pauses auto-deploy and marks the commit', () => {
+  deploy.setAutoDeploy(true, 'William', CHAT, 31714);
+  fs.writeFileSync(path.join(deployDir, 'auto-history.json'), JSON.stringify([{ sha: MERGED, pr: 12, at: new Date().toISOString() }]));
+  const base = { sha: MERGED, previous: RUNNING, message: '', chatId: CHAT, threadId: 31714, finishedAt: new Date().toISOString(), auto: true, pr: 12, prTitle: 'Usage log' };
+
+  const good = deploy.finishAutoDeploy({ ...base, ok: true });
+  assert.equal(good, '🤖 Auto-deploy PR #12 "Usage log": aaaaaaa → bbbbbbb ✅ live.');
+  assert.equal(good.split('\n').length, 1);
+  assert.equal(deploy.autoDeploySettings().enabled, true);
+  assert.equal(deploy.autoDeployHistory()[0].ok, true);
+
+  const refused = deploy.finishAutoDeploy({ ...base, ok: false, refused: true, message: 'The limit of 3 self-deploys in 24 hours is reached.' });
+  assert.match(refused, /⛔ refused by the server, nothing changed: The limit of 3/);
+  assert.equal(deploy.autoDeploySettings().enabled, true, 'a refusal by the rules does not pause it');
+  assert.deepEqual(deploy.badShas(), []);
+
+  const bad = deploy.finishAutoDeploy({ ...base, ok: false, stage: 'the health check after the switch', rolledBack: true, message: 'log…\n[12:00:01] the bot did not report itself started within 180s' });
+  assert.match(bad, /^🤖 Auto-deploy PR #12 "Usage log": aaaaaaa → bbbbbbb ❌ failed the health check after the switch, rolled back, on aaaaaaa again\. Auto-deploy is now off/);
+  assert.match(bad, /did not report itself started/);
+  assert.equal(deploy.autoDeploySettings().enabled, false);
+  assert.match(deploy.autoDeploySettings().pausedReason!, /PR #12/);
+  assert.deepEqual(deploy.badShas(), [MERGED]);
+
+  const early = deploy.finishAutoDeploy({ ...base, ok: false, stage: 'the pre-flight tests', rolledBack: false, message: 'not ok 3 - x' });
+  assert.match(early, /failed the pre-flight tests, nothing switched, still on aaaaaaa/);
+  const worst = deploy.finishAutoDeploy({ ...base, ok: false, stage: 'the health check after the switch', rollbackFailed: true, message: '' });
+  assert.match(worst, /rollback to aaaaaaa did not come up cleanly either, so the owner has to check the server/);
+});
+
+test('self-deploys skip the waiting notice, manual deploys keep it', () => {
+  const waiting = { sha: MERGED, waitingFor: '1 answer', chatId: CHAT };
+  assert.equal(deploy.announceWaiting(waiting), true);
+  assert.equal(deploy.announceWaiting({ ...waiting, auto: true }), false);
+});
+
+test('the bot writes health.json when it has started, for the host to wait on', () => {
+  deploy.markStarted({ username: 'sekre_bot' });
+  const health = JSON.parse(fs.readFileSync(path.join(deployDir, 'health.json'), 'utf8'));
+  assert.equal(health.pid, process.pid);
+  assert.ok(Date.now() - new Date(health.startedAt).getTime() < 5_000);
+  const source = fs.readFileSync(new URL('../src/secretary/deploy.ts', import.meta.url), 'utf8');
+  assert.match(source, /BOT_HEALTH_V1/, 'the marker the host deploy script looks for');
+});
+
+test('the dry boot (--self-check) loads the whole bot and exits without connecting anywhere', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'self-check-'));
+  try {
+    const run = spawnSync(process.execPath, ['--import', 'tsx', 'src/index.ts', '--self-check'], {
+      cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'),
+      env: { PATH: process.env.PATH, HOME: scratch, TELEGRAM_BOT_TOKEN: '123:test', DATA_DIR: path.join(scratch, 'data'), WORKSPACE_DIR: path.join(scratch, 'ws'), CLAUDEGRAM_ENV_PATH: path.join(scratch, 'none.env') },
+      encoding: 'utf8',
+      timeout: 90_000,
+    });
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    assert.match(run.stdout, /SELF-CHECK OK/);
+    assert.equal(fs.existsSync(path.join(scratch, 'data', 'deploy', 'health.json')), false, 'a dry boot never claims to be a started bot');
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});
