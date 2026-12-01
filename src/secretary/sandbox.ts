@@ -38,6 +38,16 @@ interface SandboxRequest {
   lane?: 'main' | 'hook';
   /** Machine management instead of a command (workbench backend). */
   action?: 'status' | 'reset';
+  /** Someone waiting for this (the default) or background work: see sandbox/lanes.mjs. */
+  priority?: 'interactive' | 'background';
+  /** Which run the command belongs to, so the group's runs take turns fairly. */
+  flow?: string;
+}
+
+/** How the runner should queue a request: for whom, and how urgently. */
+export interface SandboxSchedule {
+  priority: 'interactive' | 'background';
+  flow?: string;
 }
 
 export const MAX_SEND_FILE_BYTES = 45_000_000;
@@ -107,8 +117,9 @@ export function runInSandbox(
   command: string,
   timeoutSeconds = 60,
   env?: Record<string, string>,
+  schedule?: SandboxSchedule,
 ): Promise<SandboxResult> {
-  return request(chatId, uid, { command, timeoutMs: Math.round(timeoutSeconds * 1000), env });
+  return request(chatId, uid, { command, timeoutMs: Math.round(timeoutSeconds * 1000), env, ...schedule });
 }
 
 /**
@@ -116,12 +127,19 @@ export function runInSandbox(
  * and the write happens as the group's own user, so a path that points outside
  * the workspace simply fails with "permission denied".
  */
-export function writeSandboxFile(chatId: number, uid: number, filePath: string, content: string): Promise<SandboxResult> {
+export function writeSandboxFile(
+  chatId: number,
+  uid: number,
+  filePath: string,
+  content: string,
+  schedule?: SandboxSchedule,
+): Promise<SandboxResult> {
   return request(chatId, uid, {
     command: 'mkdir -p -- "$(dirname -- "$SANDBOX_FILE")" && cat > "$SANDBOX_FILE"',
     env: { SANDBOX_FILE: filePath },
     stdin: content,
     timeoutMs: 20_000,
+    ...schedule,
   });
 }
 
@@ -148,9 +166,11 @@ export async function readSandboxFile(
   uid: number,
   filePath: string,
   lane: 'main' | 'hook' = 'main',
+  schedule?: SandboxSchedule,
 ): Promise<Buffer> {
   const result = await request(chatId, uid, {
     lane,
+    ...schedule,
     command:
       `test -f "$SANDBOX_FILE" || { echo "no such file" >&2; exit 2; }; ` +
       `test "$(stat -c %s -- "$SANDBOX_FILE")" -le ${MAX_SEND_FILE_BYTES} || { echo "file is larger than 45 MB" >&2; exit 3; }; ` +

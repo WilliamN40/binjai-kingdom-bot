@@ -24,6 +24,7 @@ import {
   type SDKUserMessage,
   type HookCallbackMatcher,
 } from '@anthropic-ai/claude-agent-sdk';
+import { randomBytes } from 'crypto';
 import { z } from 'zod';
 import { config } from '../config.js';
 import type { ImageAttachment } from '../providers/types.js';
@@ -46,6 +47,7 @@ import {
   runInSandbox,
   sandboxEnabled,
   writeSandboxFile,
+  type SandboxSchedule,
 } from './sandbox.js';
 import { cancelSchedule, createSchedule, describeSchedule, listSchedules, repeatLimits } from './schedule.js';
 import { listSecrets } from './secrets.js';
@@ -434,6 +436,12 @@ const failed = (text: string) => ({ content: [{ type: 'text' as const, text }], 
 function secretaryTools(params: AskParams) {
   const { group } = params;
   const chatId = group.chatId;
+  // How this run's workspace commands queue: background jobs and scheduled tasks give way to answers
+  // someone is waiting for, and each run is its own flow so the group's runs take turns.
+  const schedule: SandboxSchedule = {
+    priority: params.background || params.scheduled ? 'background' : 'interactive',
+    flow: `run-${randomBytes(6).toString('hex')}`,
+  };
 
   const activityTool = tool(
     'group_activity',
@@ -763,7 +771,7 @@ function secretaryTools(params: AskParams) {
           // Audit trail: every command the secretary runs is in the bot's log.
           console.log(`[Sandbox] ${chatId} (${params.asker}) $ ${command.replace(/\s+/g, ' ').slice(0, 500)}`);
           try {
-            return ok(describeResult(await runInSandbox(chatId, uid(), command, timeout_seconds ?? 60)));
+            return ok(describeResult(await runInSandbox(chatId, uid(), command, timeout_seconds ?? 60, undefined, schedule)));
           } catch (error) {
             return failed((error as Error).message);
           }
@@ -775,7 +783,7 @@ function secretaryTools(params: AskParams) {
         { path: z.string().min(1).max(500), content: z.string().max(2_000_000) },
         async ({ path: filePath, content }) => {
           try {
-            const result = await writeSandboxFile(chatId, uid(), filePath, content);
+            const result = await writeSandboxFile(chatId, uid(), filePath, content, schedule);
             return result.code === 0 ? ok(`Wrote ${filePath}.`) : failed(describeResult(result));
           } catch (error) {
             return failed((error as Error).message);
@@ -876,7 +884,7 @@ function secretaryTools(params: AskParams) {
           },
           async ({ path: filePath, caption }) => {
             try {
-              const data = await readSandboxFile(chatId, uid(), filePath);
+              const data = await readSandboxFile(chatId, uid(), filePath, 'main', schedule);
               const name = filePath.split(/[\\/]/).pop() || 'file';
               await sendFile(data, name, caption);
               return ok(`Sent ${name} (${data.length} bytes).`);

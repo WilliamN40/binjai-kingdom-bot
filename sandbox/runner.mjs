@@ -1049,7 +1049,14 @@ const server = net.createServer({ allowHalfOpen: true }, (socket) => {
       const started = () => {
         if (!socket.destroyed) socket.write(' ');
       };
-      reply(await lanes.enqueue(`${request.uid}:${lane}`, slots, () => backend.execute(request), started));
+      // Interactive (someone is waiting) or background work, and whose run it belongs to: see
+      // lanes.mjs for how seats are shared between them.
+      const schedule = {
+        slots,
+        cls: request.priority === 'background' ? 'background' : 'interactive',
+        flow: typeof request.flow === 'string' ? request.flow.slice(0, 80) : undefined,
+      };
+      reply(await lanes.enqueue(`${request.uid}:${lane}`, schedule, () => backend.execute(request), started));
     } catch (err) {
       reply({ ok: false, error: err.message });
     }

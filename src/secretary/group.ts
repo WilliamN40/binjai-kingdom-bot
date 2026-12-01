@@ -1247,7 +1247,11 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
       // Runs in the sandbox without Claude. What it prints is the post; printing nothing posts nothing.
       const file = schedule.text;
       const runner = file.endsWith('.py') ? 'python3' : /\.m?js$/.test(file) ? 'node' : 'bash';
-      const result = await runInSandbox(chatId, sandboxUidFor(chatId), `${runner} "$SCHEDULED_SCRIPT"`, 240, { SCHEDULED_SCRIPT: file });
+      const result = await runInSandbox(chatId, sandboxUidFor(chatId), `${runner} "$SCHEDULED_SCRIPT"`, 240, { SCHEDULED_SCRIPT: file }, {
+        // Nobody is waiting on a scheduled script: it gives way to answers, and takes turns per schedule.
+        priority: 'background',
+        flow: `schedule-${schedule.id}`,
+      });
       const output = result.stdout.trim();
       if (result.code !== 0) {
         const why = result.timedOut ? 'ran past its time limit' : (result.stderr.trim().split('\n').pop() ?? `exit code ${result.code}`);
