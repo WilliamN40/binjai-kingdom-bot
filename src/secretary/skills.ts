@@ -44,18 +44,31 @@ export interface SkillFile {
   text: string;
 }
 
-/** The name and description from a SKILL.md's front matter, or why it cannot be used. */
-export function parseSkill(dir: string, text: string): { name: string; description: string } | { error: string } {
+/**
+ * The name, description and instructions of a SKILL.md, or why it cannot be used.
+ *
+ * Only these three things are taken from the file. Its front matter is never copied: Claude
+ * Code runs `hooks:` declared in a skill's front matter as commands in the bot's own container
+ * (checked 2026-12-01: PreToolUse, PostToolUse and Stop hooks all ran, with settings off), and
+ * `allowed-tools:` there could widen what a run may do.
+ */
+export function parseSkill(dir: string, text: string): { name: string; description: string; body: string } | { error: string } {
   if (!NAME_PATTERN.test(dir)) return { error: `folder name "${dir}" (use lowercase letters, digits and "-")` };
   if (Buffer.byteLength(text, 'utf8') > MAX_SKILL_BYTES) return { error: `${dir}: larger than ${MAX_SKILL_BYTES / 1000} KB` };
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text);
   if (!match) return { error: `${dir}: no front matter (--- name: ... description: ... ---)` };
-  const field = (key: string) => new RegExp(`^${key}:\\s*(.+)$`, 'm').exec(match[1])?.[1].trim().replace(/^["']|["']$/g, '');
+  const field = (key: string) => new RegExp(`^${key}:[ \\t]*(.+)$`, 'm').exec(match[1])?.[1].trim().replace(/^["']|["']$/g, '');
   const name = field('name');
-  const description = field('description');
+  const description = field('description')?.replace(/\s+/g, ' ').slice(0, 1000);
   if (!name || !description) return { error: `${dir}: front matter needs both name and description` };
   if (name !== dir) return { error: `${dir}: name "${name}" must match its folder` };
-  return { name, description };
+  return { name, description, body: text.slice(match[0].length) };
+}
+
+/** The SKILL.md the bot writes: a front matter of its own with just the name and description. */
+export function cleanSkillFile(skill: { name: string; description: string; body: string }): string {
+  // JSON string syntax is valid YAML, so the description cannot break out of its line.
+  return `---\nname: ${skill.name}\ndescription: ${JSON.stringify(skill.description)}\n---\n${skill.body}`;
 }
 
 /**
@@ -78,7 +91,8 @@ export function buildSkillsPlugin(group: string, files: SkillFile[], root = path
       continue;
     }
     total += size;
-    usable.push({ ...file, name: parsed.name });
+    // From here on only the rebuilt text is used; the workspace's own front matter is gone.
+    usable.push({ dir: file.dir, name: parsed.name, text: cleanSkillFile(parsed) });
   }
   if (!usable.length) return undefined;
 
