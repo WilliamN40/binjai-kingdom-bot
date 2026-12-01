@@ -9,8 +9,13 @@ import * as path from 'path';
 import { groupDir } from './transcript.js';
 import { describePlanLimits } from './plan-limits.js';
 import { claudeAccounts } from './accounts.js';
+import { failureOutcome, successOutcome, type RunOutcome, type RunTrace, type RunTraceFields } from './run-trace.js';
 
-export interface UsageEntry {
+/**
+ * One line of usage.jsonl. The fields after `turns` came later (Dec 2026) and are optional:
+ * older lines lack them, and readers must not rely on them. Never message text or secrets.
+ */
+export interface UsageEntry extends RunTraceFields {
   /** ISO time the run finished. */
   t: string;
   kind: 'ask' | 'task' | 'hook' | 'digest' | 'job';
@@ -19,6 +24,48 @@ export interface UsageEntry {
   costUsd: number;
   seconds: number;
   turns: number;
+  /** The question's message number (answers), or the message a job replies to. */
+  msg?: number;
+  /** Forum topic (message_thread_id) the question was asked in; absent in General / non-forum groups. */
+  thread?: number;
+  /** A job id or a schedule id. */
+  ref?: string;
+}
+
+/** Who and what a run was for: the part of its usage line known before it runs. */
+export type UsageBase = Pick<UsageEntry, 'kind' | 'userId' | 'name' | 'msg' | 'thread' | 'ref'>;
+
+function compact<T extends object>(entry: T): T {
+  return Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== undefined)) as T;
+}
+
+/** The usage line for a run that finished (answered, or ended with nothing to post). */
+export function usageOfRun(
+  base: UsageBase,
+  result: { costUsd?: number; turns?: number; durationMs: number; text?: string; trace?: RunTrace },
+  now = new Date(),
+): UsageEntry {
+  const outcome: RunOutcome = successOutcome(result.trace, result.text);
+  return compact({
+    t: now.toISOString(),
+    ...base,
+    costUsd: result.costUsd ?? 0,
+    seconds: Math.round(result.durationMs / 1000),
+    turns: result.turns ?? 0,
+    ...(result.trace ? result.trace.fields(outcome) : { outcome }),
+  });
+}
+
+/** The usage line for a run that threw: out of usage, timed out, stopped or failed. */
+export function usageOfFailure(base: UsageBase, trace: RunTrace, error: unknown, aborted: boolean, startedMs: number, now = new Date()): UsageEntry {
+  return compact({
+    t: now.toISOString(),
+    ...base,
+    costUsd: trace.costUsd ?? 0,
+    seconds: Math.round((now.getTime() - startedMs) / 1000),
+    turns: trace.turns ?? 0,
+    ...trace.fields(failureOutcome(error, aborted)),
+  });
 }
 
 function filePath(chatId: number): string {
