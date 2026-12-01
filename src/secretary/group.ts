@@ -1447,8 +1447,12 @@ export function describeJobQueue(chatId: number): string {
   if (!runningNow.length && !line.length) return 'No background jobs are running or waiting.';
   const label = (job: JobSpec) => `${job.id} "${job.title}" (${job.askerName})`;
   const parts: string[] = [];
-  if (runningNow.length) parts.push(`Running (${runningNow.length}/${MAX_JOBS_PER_GROUP}):\n${runningNow.map((job) => `• ${label(job)}`).join('\n')}`);
-  if (line.length) parts.push(`Waiting, in the order they start:\n${line.map((job, i) => `${i + 1}. ${label(job)}`).join('\n')}`);
+  const limit = `${JOB_LIMITS.min} always, up to ${JOB_LIMITS.max} while the server and Claude usage have room`;
+  if (runningNow.length) parts.push(`Running (${runningNow.length}; ${limit}):\n${runningNow.map((job) => `• ${label(job)}`).join('\n')}`);
+  if (line.length) {
+    const why = deployPending() ? 'a deploy is waiting' : !anyAccountAvailable() ? 'every Claude account is at its limit' : lastJobGateWhy;
+    parts.push(`Waiting, in the order they start${why ? ` (held: ${why})` : ''}:\n${line.map((job, i) => `${i + 1}. ${label(job)}`).join('\n')}`);
+  }
   else parts.push('Nothing is waiting.');
   return parts.join('\n\n');
 }
