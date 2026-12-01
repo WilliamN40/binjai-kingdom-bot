@@ -49,6 +49,7 @@ import {
 } from './sandbox.js';
 import { cancelSchedule, createSchedule, describeSchedule, listSchedules, repeatLimits } from './schedule.js';
 import { listSecrets } from './secrets.js';
+import { recordRateLimit } from './plan-limits.js';
 import { methodLevel } from './telegram-api.js';
 import {
   builtinMcpServers,
@@ -1027,7 +1028,9 @@ async function runSecretary(
     });
 
     for await (const message of response) {
-      if (message.type === 'assistant') {
+      if (message.type === 'rate_limit_event') {
+        recordRateLimit(message.rate_limit_info);
+      } else if (message.type === 'assistant') {
         const parts = message.message.content
           .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
           .map((block) => block.text);
