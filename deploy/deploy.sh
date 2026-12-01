@@ -25,7 +25,7 @@ CHAT=$(field chatId)
 THREAD=$(field threadId)
 NOW=$(field now)
 # How long to wait for running work before giving up (the systemd unit allows 3 hours in all).
-MAX_WAIT=${DEPLOY_MAX_WAIT_SECONDS:-7200}
+MAX_WAIT=${DEPLOY_MAX_WAIT_SECONDS:-9000}
 
 git_as_app() { sudo -u "$APP_USER" git -C "$APP_DIR" "$@"; }
 PREVIOUS=$(git_as_app rev-parse HEAD 2>/dev/null || echo "")

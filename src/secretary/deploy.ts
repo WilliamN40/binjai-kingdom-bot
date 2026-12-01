@@ -190,6 +190,14 @@ function take<T>(name: string): T | undefined {
   }
 }
 
+/**
+ * True from the moment a deploy is asked for until the host has finished with it (it may be
+ * waiting for the bot to go quiet). New background jobs are held back meanwhile.
+ */
+export function deployPending(): boolean {
+  return ['request.json', 'processing.json'].some((name) => fs.existsSync(path.join(deployDir(), name)));
+}
+
 /** A finished deploy the host reported. */
 export function takeDeployResult(): DeployResult | undefined {
   return take<DeployResult>('result.json');

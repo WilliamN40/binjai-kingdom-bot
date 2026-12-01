@@ -19,7 +19,7 @@ import type { Message } from 'grammy/types';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { describeContent, senderOf } from './format.js';
 import { runHookScripts } from './sandbox.js';
-import { groupDir, localTime } from './transcript.js';
+import { findMember, groupDir, localTime } from './transcript.js';
 
 export interface Hook {
   name: string;
@@ -28,6 +28,8 @@ export interface Hook {
   description: string;
   enabled: boolean;
   createdBy: string;
+  /** Telegram user id of whoever saved it last; decides what the hook may do (see hookMakerId). */
+  createdById?: number;
   createdAt: string;
   /** Which events it runs on; unset means new and edited messages only. */
   events?: HookEventType[];
@@ -169,6 +171,7 @@ export function saveHook(
     file: string;
     description: string;
     createdBy: string;
+    createdById?: number;
     events?: HookEventType[];
     /** Unset keeps the hook's current commands; an empty list removes them. */
     commands?: Array<{ command: string; description: string }>;
@@ -192,6 +195,10 @@ export function saveHook(
     existing.file = file;
     existing.description = input.description.trim().slice(0, 300);
     existing.enabled = true;
+    // Whoever saves a hook answers for it from then on (its script may be theirs now).
+    existing.createdBy = input.createdBy;
+    if (input.createdById !== undefined) existing.createdById = input.createdById;
+    else delete existing.createdById;
     if (sameAsDefault) delete existing.events;
     else existing.events = events;
     if (commands !== undefined) {
@@ -211,6 +218,7 @@ export function saveHook(
     description: input.description.trim().slice(0, 300),
     enabled: true,
     createdBy: input.createdBy,
+    ...(input.createdById !== undefined ? { createdById: input.createdById } : {}),
     createdAt: new Date().toISOString(),
     ...(sameAsDefault ? {} : { events }),
     ...(commands?.length ? { commands } : {}),
@@ -218,6 +226,22 @@ export function saveHook(
   hooks.push(hook);
   save(chatId);
   return hook;
+}
+
+/**
+ * Who answers for a hook: the stored id, or for hooks saved before ids were kept, the member
+ * whose @username (or, without one, exact name) the "made by" label carries.
+ */
+export function hookMakerId(chatId: number, hook: Hook): number | undefined {
+  if (hook.createdById !== undefined) return hook.createdById;
+  const username = /\(@([A-Za-z0-9_]{3,})\)\s*$/.exec(hook.createdBy)?.[1];
+  return findMember(chatId, username ? `@${username}` : hook.createdBy)?.id;
+}
+
+/** True when this person made the hook: by id when both are known, else by the label (older hooks). */
+export function madeHook(hook: Hook, userId: number | undefined, label: string): boolean {
+  if (userId === undefined) return false;
+  return hook.createdById !== undefined ? hook.createdById === userId : hook.createdBy === label;
 }
 
 export function setHookEnabled(chatId: number, name: string, enabled: boolean): Hook | undefined {

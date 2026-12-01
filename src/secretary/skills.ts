@@ -109,14 +109,34 @@ export function buildSkillsPlugin(group: string, files: SkillFile[], root = path
       fs.mkdirSync(path.join(staging, 'skills', skill.name), { recursive: true });
       fs.writeFileSync(path.join(staging, 'skills', skill.name, 'SKILL.md'), skill.text);
     }
-    try {
-      fs.renameSync(staging, pluginDir);
-    } catch {
-      fs.rmSync(staging, { recursive: true, force: true }); // another run wrote the same folder first
-    }
+    moveIntoPlace(staging, pluginDir);
   }
+  // Mark the folder as in use now: pruning goes by this time, so a folder that was built long
+  // ago but handed to a run a moment ago is not removed under that run.
+  const now = new Date();
+  fs.utimesSync(pluginDir, now, now);
   pruneOld(groupRoot, pluginDir);
   return { pluginDir, names: usable.map((s) => s.name), skipped };
+}
+
+/**
+ * Rename the finished folder to its final name. If the name is taken, another run built the
+ * same content first and its folder is used. Any other failure is retried briefly (Windows can
+ * hold a new folder for a moment) and then reported, never mistaken for "already there".
+ */
+function moveIntoPlace(staging: string, pluginDir: string): void {
+  const built = () => fs.existsSync(path.join(pluginDir, '.claude-plugin', 'plugin.json'));
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 6 && !built(); attempt++) {
+    try {
+      fs.renameSync(staging, pluginDir);
+    } catch (error) {
+      lastError = error;
+      if (!built()) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
+    }
+  }
+  fs.rmSync(staging, { recursive: true, force: true });
+  if (!built()) throw new Error(`could not put the skills folder in place: ${(lastError as Error)?.message ?? 'unknown error'}`);
 }
 
 function pruneOld(groupRoot: string, keep: string): void {
@@ -173,7 +193,9 @@ export function loadGroupSkills(chatId: number, uid: number, group: string, sche
       return value;
     } catch (error) {
       console.warn(`[Skills] ${chatId}: could not load the group's skills: ${(error as Error).message}`);
-      return hit?.value; // keep using the last good ones
+      // Keep using the last good ones, and do not ask the sandbox again on every run while it fails.
+      cache.set(chatId, { at: Date.now(), value: hit?.value });
+      return hit?.value;
     } finally {
       pending.delete(chatId);
     }

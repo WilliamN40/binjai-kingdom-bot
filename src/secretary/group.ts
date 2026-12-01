@@ -11,7 +11,7 @@ import type { BotFullInfo, Message } from 'grammy/types';
 import { config } from '../config.js';
 import { processMessageForTelegram, splitMessage } from '../telegram/markdown.js';
 import type { ImageAttachment } from '../providers/types.js';
-import { askSecretary, describeSettings, messageLinkBase } from './agent.js';
+import { askSecretary, describeSettings, messageLinkBase, type StartedJob } from './agent.js';
 import { describeContent, formatMessageBody, senderLabel, senderOf, topicNameFromReply } from './format.js';
 import { sendBackup } from './backup.js';
 import {
@@ -19,13 +19,16 @@ import {
   forgetHooks,
   hasActiveHooks,
   hasHookCommands,
+  hookMakerId,
   listHooks,
+  madeHook,
   menuCommands,
   onHooksChanged,
   parseActions,
   runHooks,
   runHooksForEvent,
   setHookEnabled,
+  type Hook,
   type HookAction,
   type HookEventType,
   type HookOutcome,
@@ -33,7 +36,9 @@ import {
 import { forgetMcpServers } from './mcp.js';
 import { callTelegram, methodLevel, prepareCall, sentMessages } from './telegram-api.js';
 import { describeResult, describeVote, findPoll, rememberPoll } from './polls.js';
-import { confirmDeploy, currentVersion, deployEnabled, describePlan, planDeploy, takeDeployResult, takeDeployWaiting, writeActivity } from './deploy.js';
+import { confirmDeploy, currentVersion, deployEnabled, deployPending, describePlan, planDeploy, takeDeployResult, takeDeployWaiting, writeActivity } from './deploy.js';
+import { createJobQueue } from './job-queue.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { busyPrivateChats } from '../claude/request-queue.js';
 import { clearSandbox, readSandboxFile, runInSandbox, sandboxEnabled, sandboxMachineAction, uploadToSandbox } from './sandbox.js';
 import { formatUsage, logUsage } from './usage.js';
@@ -269,25 +274,29 @@ async function sendPlain(api: Api, target: Target, text: string, clearKeyboard =
   });
 }
 
-/** Post text formatted for Telegram, falling back to plain text if the markup is rejected. */
+/**
+ * Post text formatted for Telegram. A part whose markup Telegram rejects is sent again as plain
+ * text, so a long answer never loses its later parts to one bad split.
+ */
 async function sendFormatted(api: Api, target: Target, text: string): Promise<Message | undefined> {
   let first: Message | undefined;
-  try {
-    for (const part of processMessageForTelegram(text, CHUNK_LENGTH)) {
-      const sent = await api.sendMessage(target.chatId, part, { ...sendOptions(target, !first), parse_mode: 'MarkdownV2' });
-      first ??= sent;
+  for (const part of processMessageForTelegram(text, CHUNK_LENGTH)) {
+    let sent: Message;
+    try {
+      sent = await api.sendMessage(target.chatId, part, { ...sendOptions(target, !first), parse_mode: 'MarkdownV2' });
+    } catch (error) {
+      if (!(error instanceof GrammyError) || error.error_code !== 400) throw error;
+      // The markup characters stay visible in this part, which beats losing it.
+      sent = await api.sendMessage(target.chatId, plainFromMarkdownV2(part), sendOptions(target, !first));
     }
-    return first;
-  } catch (error) {
-    if (!(error instanceof GrammyError) || error.error_code !== 400 || first) throw error;
-  }
-
-  // Telegram rejected the MarkdownV2 markup before anything was sent: resend as plain text.
-  for (const chunk of splitMessage(text, CHUNK_LENGTH)) {
-    const sent = await api.sendMessage(target.chatId, chunk, sendOptions(target, !first));
     first ??= sent;
   }
   return first;
+}
+
+/** MarkdownV2 text with its escaping removed, for sending as plain text. */
+export function plainFromMarkdownV2(text: string): string {
+  return text.replace(/\\([_*[\]()~`>#+\-=|{}.!\\])/g, '$1');
 }
 
 function startTyping(api: Api, target: Target): () => void {
@@ -709,7 +718,16 @@ async function answer(
           fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
           telegramCall: telegramCaller(api, me, chatId, target.threadId, answerTopic, `asked by ${senderOf(msg).name}`),
           // A hook-originated run may not start jobs either.
-          startJob: ask.viaHook ? undefined : jobStarter(api, me, group, msg, target, answerTopic),
+          startJob: ask.viaHook
+            ? undefined
+            : jobStarter(api, me, group, {
+                asker: senderLabel(senderOf(msg)),
+                askerName: senderOf(msg).name,
+                askerId: msg.from?.id,
+                threadId: target.threadId,
+                replyTo: msg.message_id,
+                topic: answerTopic,
+              }),
         },
         entry.controller,
       ),
@@ -781,111 +799,192 @@ async function answer(
 
 // ── Background jobs ──────────────────────────────────────────────────
 
-const JOB_TIMEOUT_MS = 60 * 60_000;
+const JOB_TIMEOUT_MS = config.SECRETARY_JOB_TIMEOUT_MS;
 const JOB_MAX_TURNS = 400;
 const MAX_JOBS_PER_GROUP = 3;
-const jobsByGroup = new Map<number, Set<string>>();
+const MAX_JOBS_WAITING = 10;
+
+/** Everything a background job needs to run, kept on disk while it waits or runs. */
+interface JobSpec {
+  id: string;
+  chatId: number;
+  threadId?: number;
+  replyTo?: number;
+  topic?: string;
+  title: string;
+  instruction: string;
+  effort?: EffortLevel;
+  /** Who it runs for: the label, the short name for the usage log, and the id whose rights it has. */
+  asker: string;
+  askerName: string;
+  askerId?: number;
+  state: 'queued' | 'running';
+  queuedAt: string;
+  startedAt?: string;
+}
 
 function jobsDir(): string {
   return path.join(config.DATA_DIR, 'jobs');
 }
 
+function saveJob(job: JobSpec): void {
+  fs.mkdirSync(jobsDir(), { recursive: true });
+  atomicWriteFileSync(path.join(jobsDir(), `${job.id}.json`), JSON.stringify(job));
+}
+
+function forgetJob(id: string): void {
+  fs.rmSync(path.join(jobsDir(), `${id}.json`), { force: true });
+}
+
+/** The bot's API handles, known from the first job started or resumed. */
+let jobBot: { api: Api; me: BotFullInfo } | undefined;
+
 /**
- * Lets the secretary hand long work to a background run of itself: up to an hour and many more
- * steps, not holding an answer slot, posting its result as a reply to the request. /stop cancels
- * it like an answer. A file per job marks it as running, so one cut off by a restart is reported.
+ * A group runs up to three background jobs at once; further ones wait in line (see job-queue.ts)
+ * instead of being refused. Nothing new starts while a deploy is waiting for the bot to go quiet:
+ * waiting jobs stay on disk and start after the restart.
  */
-function jobStarter(api: Api, me: BotFullInfo, group: GroupState, msg: Message, target: Target, topic: string | undefined) {
-  const asker = senderLabel(senderOf(msg));
-  return (instruction: string, title: string, effort?: EffortLevel): string => {
-    const chatId = group.chatId;
-    const active = jobsByGroup.get(chatId) ?? new Set<string>();
-    jobsByGroup.set(chatId, active);
-    if (active.size >= MAX_JOBS_PER_GROUP) {
-      throw new Error(`This group already has ${MAX_JOBS_PER_GROUP} background jobs running. Wait for one to finish, or /stop.`);
+const jobQueue = createJobQueue<JobSpec>({
+  maxRunning: MAX_JOBS_PER_GROUP,
+  maxWaiting: MAX_JOBS_WAITING,
+  hold: deployPending,
+  run: runJob,
+});
+
+async function runJob(job: JobSpec): Promise<void> {
+  const group = getGroup(job.chatId);
+  if (!jobBot || !group?.enabled) {
+    forgetJob(job.id);
+    return;
+  }
+  const { api, me } = jobBot;
+  const { chatId, id, title, topic } = job;
+  saveJob({ ...job, state: 'running', startedAt: new Date().toISOString() });
+  const replyTarget: Target = { chatId, threadId: job.threadId, replyTo: job.replyTo };
+  const entry: RunningAnswer = { userId: job.askerId ?? 0, controller: new AbortController() };
+  const runningHere = running.get(chatId) ?? new Set<RunningAnswer>();
+  running.set(chatId, runningHere);
+  runningHere.add(entry);
+  console.log(`[Jobs] ${chatId}: started ${id} "${title}" for ${job.asker}`);
+  try {
+    const result = await askSecretary(
+      {
+        group,
+        botName: config.BOT_NAME,
+        asker: job.asker,
+        askerId: job.askerId,
+        question: job.instruction,
+        topic,
+        threadId: job.threadId,
+        background: true,
+        effort: job.effort,
+        timeoutMs: JOB_TIMEOUT_MS,
+        maxTurns: JOB_MAX_TURNS,
+        sendFile: fileSender(api, me, replyTarget, topic),
+        viewImage: imageViewer(api, chatId),
+        fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
+        telegramCall: telegramCaller(api, me, chatId, job.threadId, topic, `job ${id}`),
+      },
+      entry.controller,
+    );
+    if (result.text) {
+      const text = `🧰 ${title}\n${result.text}`;
+      const sent = await sendFormatted(api, replyTarget, text);
+      if (sent) recordBotMessage(me, sent, text, `background job ${id} for ${job.askerName}`, topic);
     }
-    const id = Math.random().toString(16).slice(2, 6);
-    active.add(id);
-    const replyTarget: Target = { chatId, threadId: target.threadId, replyTo: msg.message_id };
-    const file = path.join(jobsDir(), `${id}.json`);
-    fs.mkdirSync(jobsDir(), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ id, chatId, threadId: target.threadId, replyTo: msg.message_id, title, startedBy: asker, startedAt: new Date().toISOString() }));
+    logUsage(chatId, {
+      t: new Date().toISOString(),
+      kind: 'job',
+      userId: job.askerId,
+      name: job.askerName,
+      costUsd: result.costUsd ?? 0,
+      seconds: Math.round(result.durationMs / 1000),
+      turns: result.turns ?? 0,
+    });
+    console.log(`[Jobs] ${chatId}: ${id} done (${Math.round(result.durationMs / 1000)}s, ${result.turns ?? '?'} turns)`);
+  } catch (error) {
+    const reason = (error as Error).message;
+    const timedOut = /too long/.test(reason);
+    const stopped = entry.controller.signal.aborted && !timedOut;
+    console.warn(`[Jobs] ${chatId}: ${id} ${stopped ? 'stopped' : `failed: ${reason}`}`);
+    const text = stopped
+      ? `🧰 ${title}: stopped.`
+      : timedOut
+        ? `⚠️ The background job "${title}" hit its ${Math.round(JOB_TIMEOUT_MS / 60_000)}-minute limit before finishing. What it saved in the workspace is kept; ask me to continue it as a new background job.`
+        : `⚠️ The background job "${title}" did not finish: ${reason.slice(0, 300)}`;
+    await sendPlain(api, replyTarget, text).catch(() => {});
+  } finally {
+    runningHere.delete(entry);
+    forgetJob(id);
+  }
+}
 
-    const entry: RunningAnswer = { userId: msg.from?.id ?? 0, controller: new AbortController() };
-    const runningHere = running.get(chatId) ?? new Set<RunningAnswer>();
-    running.set(chatId, runningHere);
-    runningHere.add(entry);
-    console.log(`[Jobs] ${chatId}: started ${id} "${title}" for ${asker}`);
+/** Who a background job runs for and where its result goes. */
+interface JobOrigin {
+  asker: string;
+  askerName: string;
+  askerId?: number;
+  threadId?: number;
+  replyTo?: number;
+  topic?: string;
+}
 
-    void (async () => {
-      try {
-        const result = await askSecretary(
-          {
-            group,
-            botName: config.BOT_NAME,
-            asker,
-            askerId: msg.from?.id,
-            question: instruction,
-            topic,
-            threadId: target.threadId,
-            background: true,
-            effort,
-            timeoutMs: JOB_TIMEOUT_MS,
-            maxTurns: JOB_MAX_TURNS,
-            sendFile: fileSender(api, me, replyTarget, topic),
-            viewImage: imageViewer(api, chatId),
-            fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
-            telegramCall: telegramCaller(api, me, chatId, target.threadId, topic, `job ${id}`),
-          },
-          entry.controller,
-        );
-        if (result.text) {
-          const text = `🧰 ${title}\n${result.text}`;
-          const sent = await sendFormatted(api, replyTarget, text);
-          if (sent) recordBotMessage(me, sent, text, `background job ${id} for ${senderOf(msg).name}`, topic);
-        }
-        logUsage(chatId, {
-          t: new Date().toISOString(),
-          kind: 'job',
-          userId: msg.from?.id,
-          name: senderOf(msg).name,
-          costUsd: result.costUsd ?? 0,
-          seconds: Math.round(result.durationMs / 1000),
-          turns: result.turns ?? 0,
-        });
-        console.log(`[Jobs] ${chatId}: ${id} done (${Math.round(result.durationMs / 1000)}s, ${result.turns ?? '?'} turns)`);
-      } catch (error) {
-        const reason = (error as Error).message;
-        const stopped = entry.controller.signal.aborted && !/too long/.test(reason);
-        console.warn(`[Jobs] ${chatId}: ${id} ${stopped ? 'stopped' : `failed: ${reason}`}`);
-        const text = stopped
-          ? `🧰 ${title}: stopped.`
-          : /too long/.test(reason)
-            ? `⚠️ The background job "${title}" hit its ${Math.round(JOB_TIMEOUT_MS / 60_000)}-minute limit before finishing. What it saved in the workspace is kept; ask me to continue it as a new background job.`
-            : `⚠️ The background job "${title}" did not finish: ${reason.slice(0, 300)}`;
-        await sendPlain(api, replyTarget, text).catch(() => {});
-      } finally {
-        active.delete(id);
-        runningHere.delete(entry);
-        fs.rmSync(file, { force: true });
-      }
-    })();
-    return id;
+/**
+ * Lets the secretary hand long work to a background run of itself: more time and many more
+ * steps, not holding an answer slot, posting its result as a reply to the request. /stop cancels
+ * it like an answer. A file per job records it, so a waiting one starts again after a restart
+ * and one that was cut off while running is reported.
+ */
+function jobStarter(api: Api, me: BotFullInfo, group: GroupState, origin: JobOrigin) {
+  jobBot = { api, me };
+  return (instruction: string, title: string, effort?: EffortLevel): StartedJob => {
+    const job: JobSpec = {
+      id: Math.random().toString(16).slice(2, 6),
+      chatId: group.chatId,
+      threadId: origin.threadId,
+      replyTo: origin.replyTo,
+      topic: origin.topic,
+      title,
+      instruction,
+      effort,
+      asker: origin.asker,
+      askerName: origin.askerName,
+      askerId: origin.askerId,
+      state: 'queued',
+      queuedAt: new Date().toISOString(),
+    };
+    saveJob(job);
+    try {
+      const { state, ahead } = jobQueue.submit(job);
+      return { id: job.id, ahead, started: state === 'started' };
+    } catch (error) {
+      forgetJob(job.id);
+      throw error;
+    }
   };
 }
 
-/** Jobs still marked as running at startup were cut off by a restart: say so where they were asked. */
-export function reportInterruptedJobs(api: Api): void {
+/**
+ * At startup: jobs that were still waiting go back in line and start by themselves; jobs that
+ * were running were cut off by the restart, and that is said where they were asked for.
+ */
+export function resumeJobs(api: Api, me: BotFullInfo): void {
+  jobBot = { api, me };
   let files: string[];
   try {
     files = fs.readdirSync(jobsDir()).filter((name) => name.endsWith('.json'));
   } catch {
     return;
   }
+  const waiting: JobSpec[] = [];
   for (const name of files) {
     const file = path.join(jobsDir(), name);
     try {
-      const job = JSON.parse(fs.readFileSync(file, 'utf8')) as { chatId: number; threadId?: number; replyTo?: number; title: string };
+      const job = JSON.parse(fs.readFileSync(file, 'utf8')) as JobSpec;
+      if (job.state === 'queued' && job.instruction && isGroupEnabled(job.chatId)) {
+        waiting.push(job);
+        continue;
+      }
       if (isGroupEnabled(job.chatId)) {
         void sendPlain(api, { chatId: job.chatId, threadId: job.threadId, replyTo: job.replyTo }, `⚠️ The background job "${job.title}" was cut off by a restart of the bot. Ask again to run it.`).catch(() => {});
       }
@@ -893,6 +992,13 @@ export function reportInterruptedJobs(api: Api): void {
       // unreadable: just drop it
     }
     fs.rmSync(file, { force: true });
+  }
+  for (const job of waiting.sort((x, y) => x.queuedAt.localeCompare(y.queuedAt))) {
+    try {
+      jobQueue.submit(job);
+    } catch {
+      forgetJob(job.id);
+    }
   }
 }
 
@@ -920,9 +1026,9 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
   if (!deployEnabled()) return;
   // The host's deploy script waits until this shows nothing running before it restarts the bot.
   const report = () => {
-    let jobs = 0;
-    for (const active of jobsByGroup.values()) jobs += active.size;
-    writeActivity({ answers: inFlight, jobs, privateChats: busyPrivateChats() });
+    // Waiting jobs do not count: they are held while a deploy waits, and start after it.
+    writeActivity({ answers: inFlight, jobs: jobQueue.counts().running, privateChats: busyPrivateChats() });
+    jobQueue.pump();
   };
   report();
   setInterval(report, 10_000).unref();
@@ -961,6 +1067,15 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
  * Pick up questions that were cut off by a restart or crash. Called once at startup.
  * A question is retried once, and only while it is recent enough to still be wanted.
  */
+/** A question lost to a restart: clear its 👀 and say so, instead of leaving the asker waiting. */
+async function tellDropped(api: Api, msg: Message): Promise<void> {
+  const chatId = msg.chat.id;
+  await api.setMessageReaction(chatId, msg.message_id, []).catch(() => {});
+  await sendPlain(api, targetOf(msg), 'I was restarted while working on this and could not finish it. Please ask again.').catch((error) => {
+    console.warn(`[Secretary] Could not report the dropped question (msg ${msg.message_id}) in ${chatId}:`, (error as Error).message);
+  });
+}
+
 export function resumePendingAnswers(api: Api, me: BotFullInfo): number {
   let files: string[];
   try {
@@ -978,6 +1093,7 @@ export function resumePendingAnswers(api: Api, me: BotFullInfo): number {
       const fresh = Date.now() - new Date(pending.startedAt).getTime() <= PENDING_MAX_AGE_MS;
       if (!group?.enabled || !fresh || pending.attempts >= PENDING_MAX_ATTEMPTS) {
         fs.rmSync(full, { force: true });
+        if (group?.enabled) void tellDropped(api, pending.msg);
         continue;
       }
       answerInBackground(
@@ -1019,6 +1135,22 @@ function allow(times: Map<number, number[]>, chatId: number, limit: number, wind
   recent.push(now);
   times.set(chatId, recent);
   return true;
+}
+
+/**
+ * Deleting and pinning messages is moderation (the telegram tool keeps it to the owner and
+ * managers), so a hook or scheduled script may do it only when the owner or a manager set it up.
+ */
+function hookMayModerate(group: GroupState, hook: Hook): boolean {
+  if (canManage(group, hookMakerId(group.chatId, hook))) return true;
+  console.warn(`[Hooks] ${group.chatId}: "${hook.name}" may not delete or pin messages: it was saved by ${hook.createdBy}, not by the owner or a manager`);
+  return false;
+}
+
+function scheduleMayModerate(group: GroupState, schedule: Schedule): boolean {
+  if (canManage(group, schedule.createdById)) return true;
+  console.warn(`[Schedule] ${group.chatId}: script ${schedule.id} may not delete or pin messages: it was set by ${schedule.createdBy}, not by the owner or a manager`);
+  return false;
 }
 
 async function applyHookActions(
@@ -1068,6 +1200,7 @@ async function applyHookActions(
             noteChosenReaction(chatId, msg.message_id, [action.emoji]);
             break;
           case 'delete': {
+            if (!hookMayModerate(group, hook)) break;
             // An earlier message can be deleted too (Telegram allows it for 48 hours), so a
             // hook can keep a list of message ids and clean them up later.
             const id = action.message_id ?? msg.message_id;
@@ -1077,6 +1210,7 @@ async function applyHookActions(
             break;
           }
           case 'pin':
+            if (!hookMayModerate(group, hook)) break;
             await api.pinChatMessage(chatId, action.message_id ?? msg.message_id, { disable_notification: true });
             break;
           case 'note':
@@ -1132,6 +1266,8 @@ async function applyEventActions(
   topic: string | undefined,
   label: string,
   actions: HookAction[],
+  /** Whether whoever set this up may delete and pin (asked only when an action needs it). */
+  mayModerate: () => boolean,
 ): Promise<void> {
   const schedule = { topic };
   for (const action of actions) {
@@ -1156,12 +1292,14 @@ async function applyEventActions(
           break;
         }
         case 'delete':
-          if (action.message_id === undefined) break;
+          if (action.message_id === undefined || !mayModerate()) break;
           await api.deleteMessage(chatId, action.message_id);
           appendTranscript(chatId, new Date(), `* msg ${action.message_id} was removed by ${label}`, schedule.topic);
           break;
         case 'pin':
-          if (action.message_id !== undefined) await api.pinChatMessage(chatId, action.message_id, { disable_notification: true });
+          if (action.message_id !== undefined && mayModerate()) {
+            await api.pinChatMessage(chatId, action.message_id, { disable_notification: true });
+          }
           break;
         case 'note':
           appendNote(chatId, action.text, label);
@@ -1276,7 +1414,7 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
         }
       }
       if (actions.length) {
-        await applyEventActions(api, me, chatId, target, schedule.topic, `scheduled script ${schedule.id}`, actions);
+        await applyEventActions(api, me, chatId, target, schedule.topic, `scheduled script ${schedule.id}`, actions, () => scheduleMayModerate(group, schedule));
       } else if (output) {
         const text = output.slice(0, 12_000);
         const sent = await post(text);
@@ -1299,6 +1437,12 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
           threadId: schedule.threadId,
           scheduled: true,
           effort: schedule.effort,
+          startJob: jobStarter(api, me, group, {
+            asker: schedule.createdBy,
+            askerName: `Scheduled task ${schedule.id}`,
+            threadId: target.threadId,
+            topic: schedule.topic,
+          }),
           sendFile: fileSender(api, me, target, schedule.topic),
           viewImage: imageViewer(api, chatId),
           fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
@@ -1436,8 +1580,11 @@ async function handleGroupCommand(
 
   /** Reply to the command, and keep the reply in the record so the secretary can refer to it later. */
   const say = async (text: string): Promise<void> => {
-    const sent = await sendPlain(api, target, text);
-    recordBotMessage(ctx.me, sent, text, `reply to /${command} by ${senderOf(msg).name}`, recorded.topic);
+    // Lists of reminders, hooks or settings can pass Telegram's 4096 characters.
+    for (const part of splitMessage(text, CHUNK_LENGTH)) {
+      const sent = await sendPlain(api, target, part);
+      recordBotMessage(ctx.me, sent, part, `reply to /${command} by ${senderOf(msg).name}`, recorded.topic);
+    }
   };
 
   if (command === 'enable') {
@@ -1514,7 +1661,7 @@ async function handleGroupCommand(
         }
         // The person who made a hook, group admins and the owner may switch it.
         const allowed =
-          existing.createdBy === senderLabel(senderOf(msg)) || canManage(group, msg.from?.id) || (await isAdminOrOwner(ctx, msg));
+          madeHook(existing, msg.from?.id, senderLabel(senderOf(msg))) || canManage(group, msg.from?.id) || (await isAdminOrOwner(ctx, msg));
         if (!allowed) {
           await say(`Only ${existing.createdBy}, a group admin, the bot's owner or a manager can switch "${existing.name}" ${verb}.`);
           return;
@@ -1754,7 +1901,10 @@ async function handleGroupCommand(
       const active = [...(running.get(chatId) ?? [])];
       const all = await isAdminOrOwner(ctx, msg);
       const mine = active.filter((entry) => all || entry.userId === msg.from?.id);
-      if (!mine.length) {
+      const dequeued = jobQueue.cancelWaiting(chatId, (job) => all || job.askerId === msg.from?.id);
+      for (const job of dequeued) forgetJob(job.id);
+      if (dequeued.length) await say(`Removed ${dequeued.length} waiting background job(s): ${dequeued.map((job) => job.title).join(', ')}.`);
+      if (!mine.length && !dequeued.length) {
         await say(active.length ? 'You can only stop your own question.' : 'Nothing is running.');
         return;
       }
@@ -2058,7 +2208,7 @@ async function handleGroupEvent(ctx: Context): Promise<boolean> {
       const outcomes = await runHooksForEvent(group.chatId, sandboxUidFor(group.chatId), event);
       for (const { hook, actions } of outcomes) {
         answered ||= actions.some((a) => a.do === 'api' && a.method === 'answerCallbackQuery');
-        await applyEventActions(ctx.api, ctx.me, group.chatId, { chatId: group.chatId, threadId }, topic, `hook ${hook.name}`, actions);
+        await applyEventActions(ctx.api, ctx.me, group.chatId, { chatId: group.chatId, threadId }, topic, `hook ${hook.name}`, actions, () => hookMayModerate(group, hook));
       }
     } catch (error) {
       console.warn(`[Hooks] ${group.chatId}: could not run hooks on a ${String(event.event)}:`, (error as Error).message);

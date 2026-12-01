@@ -49,6 +49,9 @@ const envSchema = z.object({
   SECRETARY_WEB_SEARCH: z.string().default('true').transform(toBool),
   SECRETARY_MAX_TURNS: z.string().default('150').transform(toInt),
   SECRETARY_TIMEOUT_MS: z.string().default('1800000').transform(toInt),
+  // How long a background job may run (answers hand long work to these). The deploy script waits
+  // for running jobs, so its own patience (DEPLOY_MAX_WAIT_SECONDS) should be longer than this.
+  SECRETARY_JOB_TIMEOUT_MS: z.string().default('7200000').transform(toInt),
   // How much recent transcript is placed directly in each prompt (older history is searched on demand)
   SECRETARY_CONTEXT_CHARS: z.string().default('40000').transform(toInt),
   SECRETARY_MAX_CONCURRENT: z.string().default('4').transform(toInt),

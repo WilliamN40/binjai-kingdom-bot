@@ -385,7 +385,12 @@ export function flushMembers(): void {
 
 // ── Notes ────────────────────────────────────────────────────────────
 
-const NOTES_PROMPT_CHARS = 8000;
+/**
+ * How much of the notes goes into every prompt. Notes are what the group asked the secretary to
+ * remember (each at most 1,000 characters), so the budget is generous; past it the oldest are
+ * left out and the prompt says so, with where to read them.
+ */
+const NOTES_PROMPT_CHARS = 30_000;
 
 function notesPath(chatId: number): string {
   return path.join(groupDir(chatId), 'notes.md');
@@ -456,7 +461,10 @@ export function readNotes(chatId: number): string {
     .join('\n');
   if (notes.length <= NOTES_PROMPT_CHARS) return notes;
   const tail = notes.slice(-NOTES_PROMPT_CHARS);
-  return tail.slice(tail.indexOf('\n') + 1);
+  const shown = tail.slice(tail.indexOf('\n') + 1);
+  const firstShown = Number(/^#(\d+) /.exec(shown)?.[1] ?? 1);
+  // Never drop notes silently: the secretary must know there are more, and where they are.
+  return `(Notes #1 to #${firstShown - 1} are older and not shown here. Read notes.md in the record for them, and remove or merge outdated notes to make room.)\n${shown}`;
 }
 
 // ── Lifecycle ────────────────────────────────────────────────────────

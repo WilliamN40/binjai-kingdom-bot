@@ -53,6 +53,7 @@ import {
 import { cancelSchedule, createSchedule, describeSchedule, listSchedules, repeatLimits } from './schedule.js';
 import { listSecrets } from './secrets.js';
 import { recordRateLimit } from './plan-limits.js';
+import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { methodLevel } from './telegram-api.js';
 import {
@@ -66,7 +67,7 @@ import {
   setMcpEnabled,
   setMcpManagersOnly,
 } from './mcp.js';
-import { HOOK_EVENTS, describeHook, listHooks, removeHook, saveHook, setHookEnabled } from './hooks.js';
+import { HOOK_EVENTS, describeHook, listHooks, madeHook, removeHook, saveHook, setHookEnabled } from './hooks.js';
 import {
   appendNote,
   editNote,
@@ -84,6 +85,13 @@ import {
   recentContext,
   transcriptStats,
 } from './transcript.js';
+
+/** A background job that was accepted: running already, or waiting behind `ahead` others. */
+export interface StartedJob {
+  id: string;
+  started: boolean;
+  ahead: number;
+}
 
 export interface AskParams {
   group: GroupState;
@@ -110,7 +118,7 @@ export interface AskParams {
   /** Saves a file or picture posted earlier in the group into the workspace; returns its path there. */
   fetchFile?: (messageId: number) => Promise<string>;
   /** Starts a background job (a longer secretary run that posts when done); returns its id. */
-  startJob?: (instruction: string, title: string, effort?: EffortLevel) => string;
+  startJob?: (instruction: string, title: string, effort?: EffortLevel) => StartedJob;
   /** True for a background job's own run. */
   background?: boolean;
   /** Overrides for longer runs (background jobs). */
@@ -202,6 +210,7 @@ You have a private Linux workspace for this group, for work that needs computing
 - run_command runs a bash command there. Python 3 (with pandas, matplotlib, openpyxl, python-docx and pypdf), pdftotext, ffmpeg, ImageMagick, curl, git, ssh, node, jq, sqlite3 and zip are installed. It has internet access, so when a job needs a tool that is not there, get it: pip install, npm install, or download a standalone program into the workspace.${machineLine} Addresses on internal networks are blocked.
 ${browserLine}
 - Your own skills: reusable know-how for this group lives in skills/<name>/SKILL.md in the workspace (name: lowercase letters, digits and "-"). Start each with front matter: ---, then "name: <name>" (the same as the folder), then "description: Use when ..." saying when it applies, then ---, then the instructions. From the next question on they are loaded as skills: you see each one's description and open it with the Skill tool when it applies. Only the SKILL.md text is loaded, so refer to helper scripts by their workspace path. Keep each skill to one job and short (at most 32 KB), never put secrets in one (anyone here can read them), and update a skill when you learn something that would have helped.
+- To look at an image file in the workspace yourself (a download, a video frame, a chart you made), use view_image with its path; Read cannot open workspace files. For many pictures at once, tile them into a contact sheet with ImageMagick first.
 - Files you create stay in the workspace between questions. write_file creates one directly, and send_file posts one in the chat (pictures appear as photos).
 - When someone asks about a file they sent (a document, video, audio or voice note), it is saved under inbox/ and the question tells you its path. Telegram limits you to files up to 20 MB coming in and 45 MB going out.
 - $RECORD points to a read-only copy of this group's record (transcript/, notes.md, members.json), so a script can analyse the history.
@@ -583,7 +592,8 @@ function secretaryTools(params: AskParams) {
       tool(
         'background_job',
         'Hand work that takes more than a few minutes (a booking flow, a big scrape or analysis, a long build, research across many sites) ' +
-          'to a background run of yourself with up to an hour and many more steps. It posts its result as a reply to this request when done. ' +
+          `to a background run of yourself with up to ${Math.round(config.SECRETARY_JOB_TIMEOUT_MS / 60_000)} minutes and many more steps. It posts its result as a reply to this request when done. ` +
+          'A group runs three jobs at a time; a further one waits in line and starts by itself. ' +
           'Then tell the person it is running and roughly what to expect. /stop cancels it.',
         {
           title: z.string().min(1).max(80).describe('A few words naming the job, shown to the group.'),
@@ -596,8 +606,13 @@ function secretaryTools(params: AskParams) {
         },
         async ({ title, instruction, effort }) => {
           try {
-            const id = startJob(instruction, title, effort);
-            return ok(`Background job ${id} ("${title}") started. It will post its result as a reply when it finishes.`);
+            const job = startJob(instruction, title, effort);
+            return ok(
+              job.started
+                ? `Background job ${job.id} ("${title}") started. It will post its result as a reply when it finishes.`
+                : `Background job ${job.id} ("${title}") is waiting in line: the group's job slots are busy${job.ahead ? ` and ${job.ahead} other job(s) are ahead of it` : ''}. ` +
+                  'It starts by itself when a slot frees and posts its result as a reply. Nobody needs to ask again.',
+            );
           } catch (error) {
             return failed((error as Error).message);
           }
@@ -616,7 +631,9 @@ function secretaryTools(params: AskParams) {
           'inline buttons (reply_markup), editing or deleting your messages, reactions, pins, reading members or admins, ' +
           'and for the owner or a manager: moderation (ban, mute, permissions), topics, title, photo, invite links. ' +
           'A string "workspace:<path>" as a file parameter uploads that file from the workspace. ' +
-          'Messages go to the topic of this conversation unless message_thread_id names another topic; "general" posts in General.',
+          'Messages go to the topic of this conversation unless message_thread_id names another topic; "general" posts in General. ' +
+          'To answer a message from one topic in another, post there with "reply_parameters": {"message_id": <its msg number>}: ' +
+          'it shows as a real reply quoting that message, which is better than a link back to it. Fall back to a link only if Telegram refuses.',
         {
           method: z.string().min(2).max(60).describe('Bot API method name, e.g. "sendPoll", "setMessageReaction", "createForumTopic".'),
           params: z.record(z.string(), z.unknown()).default({}).describe('Its parameters as in the Bot API docs, e.g. {"question": "...", "options": [{"text": "A"}, {"text": "B"}]}.'),
@@ -642,17 +659,39 @@ function secretaryTools(params: AskParams) {
     );
   }
 
-  if (params.viewImage && config.SECRETARY_VISION) {
+  if (config.SECRETARY_VISION && (params.viewImage || sandboxEnabled())) {
     const viewImage = params.viewImage;
+    const fromWorkspace = sandboxEnabled();
     tools.push(
       tool(
         'view_image',
-        'Look at a photo or image that was posted in the group, by its msg number from the record.',
-        { message_id: z.number().int().positive().describe('The msg number of the message with the picture.') },
-        async ({ message_id }) => {
-          const image = await viewImage(message_id);
-          if (!image) return failed(`No picture is on record for msg ${message_id} (or it could not be downloaded).`);
-          return { content: [{ type: 'image' as const, data: image.data, mimeType: image.mediaType }] };
+        'Look at pictures: one that was posted in the group, by its msg number from the record' +
+          (fromWorkspace
+            ? ', or image files in the workspace, by path (JPEG, PNG, GIF or WebP, up to 4.5 MB each, at most 4 per call; shrink bigger ones first, e.g. with ImageMagick).'
+            : '.'),
+        {
+          message_id: z.number().int().positive().optional().describe('The msg number of the message with the picture.'),
+          ...(fromWorkspace
+            ? { paths: z.array(z.string().min(1).max(500)).min(1).max(4).optional().describe('Image files in the workspace, relative to it, e.g. ["frames/001.jpg"].') }
+            : {}),
+        },
+        async ({ message_id, paths }: { message_id?: number; paths?: string[] }) => {
+          const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [];
+          if (message_id !== undefined) {
+            const image = viewImage ? await viewImage(message_id) : undefined;
+            if (image) content.push({ type: 'image', data: image.data, mimeType: image.mediaType });
+            else content.push({ type: 'text', text: `No picture is on record for msg ${message_id} (or it could not be downloaded).` });
+          }
+          for (const file of fromWorkspace ? paths ?? [] : []) {
+            try {
+              const image = workspaceImage(await readSandboxFile(chatId, sandboxUidFor(chatId), file, 'main', schedule), file);
+              content.push({ type: 'text', text: `${file}:` }, { type: 'image', data: image.data, mimeType: image.mediaType });
+            } catch (error) {
+              content.push({ type: 'text', text: `${file}: ${(error as Error).message}` });
+            }
+          }
+          if (!content.length) return failed('Give a message_id or paths.');
+          return content.some((part) => part.type === 'image') ? { content } : { content, isError: true };
         },
       ) as never,
     );
@@ -715,6 +754,12 @@ function secretaryTools(params: AskParams) {
         'Cancel one of this group\'s schedules by its id (the four characters in square brackets).',
         { id: z.string().min(1).max(16) },
         async ({ id }) => {
+          // People cancel what they set up; the owner or a manager can cancel anything.
+          const existing = listSchedules(chatId).find((s) => s.id === id.trim().toLowerCase());
+          const own = existing && (existing.createdById !== undefined ? existing.createdById === params.askerId : existing.createdBy === params.asker);
+          if (existing && !own && !canManage(group, params.askerId)) {
+            return failed(`Schedule ${existing.id} was set by ${existing.createdBy}. Only they, the owner or a manager can cancel it.`);
+          }
           const removed = cancelSchedule(chatId, id);
           return removed ? ok(`Cancelled: ${describeSchedule(removed)}`) : failed(`There is no schedule with id "${id}".`);
         },
@@ -727,13 +772,14 @@ function secretaryTools(params: AskParams) {
     const hookChangeDenied = (name: string): string | undefined => {
       const hook = listHooks(chatId).find((h) => h.name === name.trim().toLowerCase());
       if (!hook || canManage(group, params.askerId)) return undefined;
-      if (params.askerId !== undefined && hook.createdBy === params.asker) return undefined;
+      if (madeHook(hook, params.askerId, params.asker)) return undefined;
       return `"${hook.name}" was made by ${hook.createdBy}. Only they, the owner or a manager can switch it off or remove it through you; a group admin can use /hooks off ${hook.name}.`;
     };
     tools.push(
       tool(
         'hook_save',
-        'Register a hook script (or update the one with the same name) so the bot runs it on every message. The script must already exist in hooks/.',
+        'Register a hook script (or update the one with the same name) so the bot runs it on every message. The script must already exist in hooks/. ' +
+          'A hook answers for whoever saved it last: its delete and pin actions only work when that is the owner or a manager.',
         {
           name: z.string().min(1).max(40).describe('Short id: lowercase letters, digits, "-" and "_".'),
           file: z.string().min(1).max(90).describe('Script file inside hooks/, e.g. "no_spam.py".'),
@@ -749,8 +795,12 @@ function secretaryTools(params: AskParams) {
             .describe('Slash commands the hook answers (e.g. [{"command":"mon","description":"Machine status"}]), shown in this group\'s "/" menu while the hook is on. Omit to keep the current ones; [] removes them.'),
         },
         async ({ name, file, description, events, commands }) => {
+          // Saving over someone else's hook would switch it back on with another script under their name.
+          const denied = hookChangeDenied(name);
+          if (denied) return failed(denied);
           try {
-            return ok(`Registered and switched on. ${describeHook(saveHook(chatId, { name, file, description, events, commands, createdBy: params.asker }))}`);
+            const saved = saveHook(chatId, { name, file, description, events, commands, createdBy: params.asker, createdById: params.askerId });
+            return ok(`Registered and switched on. ${describeHook(saved)}`);
           } catch (error) {
             return failed((error as Error).message);
           }
@@ -1044,6 +1094,32 @@ export async function askSecretary(params: AskParams, abortController = new Abor
   }
 }
 
+const WORKSPACE_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+const MAX_WORKSPACE_IMAGE_BYTES = 4_500_000;
+
+/**
+ * A workspace file as a picture for the model. What it is comes from its bytes, not its name,
+ * and only the formats and sizes the model accepts go through.
+ */
+export function workspaceImage(data: Buffer, file: string): ImageAttachment {
+  if (data.length > MAX_WORKSPACE_IMAGE_BYTES) {
+    throw new Error(`is ${(data.length / 1_000_000).toFixed(1)} MB, over the 4.5 MB limit: make a smaller copy first (e.g. convert "${file}" -resize "1600x1600>" -quality 85 small.jpg).`);
+  }
+  const type = detectImageType(data);
+  if (!type || !WORKSPACE_IMAGE_TYPES.has(type.mimeType)) {
+    throw new Error(`is not a JPEG, PNG, GIF or WebP image${type ? ` (it is ${type.mimeType})` : ''}: convert it first.`);
+  }
+  return { data: data.toString('base64'), mediaType: type.mimeType };
+}
+
+/** Why a run's controller was aborted when it reached its time limit (anything else is a /stop). */
+export const TIME_LIMIT = 'time limit';
+
+/** What a run that was cut short reports: the time limit and a /stop read differently to the group. */
+export function abortMessage(signal: AbortSignal): string {
+  return signal.reason === TIME_LIMIT ? 'The question took too long and was stopped.' : 'Stopped.';
+}
+
 async function runSecretary(
   params: AskParams,
   abortController: AbortController,
@@ -1058,7 +1134,8 @@ async function runSecretary(
   const options = buildSecretaryOptions(params, abortController, toolsUsed, groupSkills);
 
   const text = buildPrompt(params);
-  const timeout = setTimeout(() => abortController.abort(), params.timeoutMs ?? config.SECRETARY_TIMEOUT_MS);
+  // /stop aborts the same controller, so the reason says which of the two it was.
+  const timeout = setTimeout(() => abortController.abort(TIME_LIMIT), params.timeoutMs ?? config.SECRETARY_TIMEOUT_MS);
 
   let answer = '';
   let lastAssistantText = '';
@@ -1094,9 +1171,7 @@ async function runSecretary(
       }
     }
   } catch (error) {
-    if (abortController.signal.aborted) {
-      throw new Error('The question took too long and was stopped.');
-    }
+    if (abortController.signal.aborted) throw new Error(abortMessage(abortController.signal));
     // The SDK can report the subprocess exit after a result was already delivered.
     if (!answer) throw error;
   } finally {
