@@ -1102,10 +1102,14 @@ async function applyHookActions(
   }
 }
 
-/** A photo action's picture: a URL Telegram fetches itself, or a file read out of the workspace. */
+/**
+ * A photo action's picture: a URL Telegram fetches itself, or a file read out of the workspace.
+ * The file is read in the hook lane, so a pic hook's photo never waits behind the secretary's
+ * own long commands (which share the main lane and can run for minutes).
+ */
 async function photoSource(chatId: number, action: { url?: string; file?: string }): Promise<string | InputFile> {
   if (action.url) return action.url;
-  return new InputFile(await readSandboxFile(chatId, sandboxUidFor(chatId), action.file!), action.file!.split('/').pop());
+  return new InputFile(await readSandboxFile(chatId, sandboxUidFor(chatId), action.file!, 'hook'), action.file!.split('/').pop());
 }
 
 /**

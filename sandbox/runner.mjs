@@ -236,6 +236,24 @@ const activeByUid = new Map();
 const markActive = (uid) => activeByUid.set(uid, (activeByUid.get(uid) ?? 0) + 1);
 const markDone = (uid) => activeByUid.set(uid, Math.max(0, (activeByUid.get(uid) ?? 1) - 1));
 
+/**
+ * Hook requests ("hook" lane) skip measuring the workspace: two `du` walks of a big workspace
+ * took longer than the hooks themselves and every message waited for them. They use the last
+ * size a full measurement saw (at most a minute old) instead; hooks are capped at a few seconds
+ * and by `ulimit -f`, so they cannot grow a workspace by much between measurements.
+ */
+const usageCache = new Map();
+const HOOK_USAGE_MAX_AGE_MS = 60_000;
+const isHookLane = (request) => request.lane === 'hook';
+function rememberUsage(work, bytes) {
+  usageCache.set(work, { bytes, at: Date.now() });
+  return bytes;
+}
+function cachedUsage(work) {
+  const seen = usageCache.get(work);
+  return seen && Date.now() - seen.at < HOOK_USAGE_MAX_AGE_MS ? seen.bytes : undefined;
+}
+
 function clampTimeout(request) {
   return Math.min(Math.max(Number(request.timeoutMs) || DEFAULT_TIMEOUT_MS, 1000), MAX_TIMEOUT_MS);
 }
@@ -324,7 +342,8 @@ function execute(request) {
     const { work, record } = prepareGroup(group, uid);
     const timeoutMs = clampTimeout(request);
     const limit = request.binary ? MAX_BINARY_OUTPUT : MAX_TEXT_OUTPUT;
-    const startBytes = usageBytes(work, uid);
+    const fast = isHookLane(request);
+    const startBytes = (fast ? cachedUsage(work) : undefined) ?? rememberUsage(work, usageBytes(work, uid));
 
     const child = spawnLocal(request, startBytes, work, record);
 
@@ -346,7 +365,7 @@ function execute(request) {
     // A workspace already over quota may still run commands (to delete things), but may not grow.
     let measuring = false;
     const quotaWatch = setInterval(async () => {
-      if (measuring || overQuota) return;
+      if (fast || measuring || overQuota) return;
       measuring = true;
       const { bytes, files } = await measure(work, uid);
       measuring = false;
@@ -401,7 +420,7 @@ function execute(request) {
         stdout: output.encode('stdout', request.binary),
         stderr: output.encode('stderr', request.binary),
         truncated: output.state.truncated,
-        usageBytes: usageBytes(work, uid),
+        usageBytes: fast ? startBytes : rememberUsage(work, usageBytes(work, uid)),
       });
     };
 
@@ -781,7 +800,8 @@ async function runWorkbenchCommand(name, request) {
   const timeoutMs = clampTimeout(request);
   const seconds = Math.ceil(timeoutMs / 1000);
   const limit = request.binary ? MAX_BINARY_OUTPUT : MAX_TEXT_OUTPUT;
-  const startBytes = (await measure(work)).bytes;
+  const fast = isHookLane(request);
+  const startBytes = (fast ? cachedUsage(work) : undefined) ?? rememberUsage(work, (await measure(work)).bytes);
   const execId = randomBytes(12).toString('hex');
   const env = { ...workbenchEnv(request), SANDBOX_EXEC_ID: execId };
 
@@ -811,7 +831,7 @@ async function runWorkbenchCommand(name, request) {
 
     let measuring = false;
     const quotaWatch = setInterval(async () => {
-      if (measuring || overQuota) return;
+      if (fast || measuring || overQuota) return;
       measuring = true;
       const { bytes, files } = await measure(work);
       measuring = false;
@@ -847,7 +867,7 @@ async function runWorkbenchCommand(name, request) {
         stdout: output.encode('stdout', request.binary),
         stderr: output.encode('stderr', request.binary),
         truncated: output.state.truncated,
-        usageBytes: (await measure(work)).bytes,
+        usageBytes: fast ? startBytes : rememberUsage(work, (await measure(work)).bytes),
       });
     };
 
