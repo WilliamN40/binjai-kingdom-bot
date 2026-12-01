@@ -54,6 +54,30 @@ function save(all: AllLimits): void {
   cache = all;
   fs.mkdirSync(config.DATA_DIR, { recursive: true });
   atomicWriteFileSync(filePath(), JSON.stringify(all, null, 2));
+  mirrorToGroups(all);
+}
+
+/**
+ * A copy in every group's folder, so workspace scripts (which see the group folder read-only as
+ * $RECORD) can chart the plan windows without Claude, e.g. the /usage PNG. Percentages and reset
+ * times only: nothing secret. Never throws.
+ */
+function mirrorToGroups(all: AllLimits): void {
+  try {
+    const root = path.join(config.DATA_DIR, 'groups');
+    if (!fs.existsSync(root)) return;
+    const body = JSON.stringify(all, null, 2);
+    for (const name of fs.readdirSync(root)) {
+      if (!name.startsWith('group_')) continue;
+      try {
+        atomicWriteFileSync(path.join(root, name, 'plan-limits.json'), body);
+      } catch {
+        // One group's folder failing must not stop the others.
+      }
+    }
+  } catch (error) {
+    console.warn('[PlanLimits] Could not mirror the readings to the groups:', (error as Error).message);
+  }
 }
 
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
