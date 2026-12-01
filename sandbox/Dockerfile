@@ -29,7 +29,7 @@ COPY --from=docker:29-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY workbench/ntubus/ntubus.mjs /opt/ntubus/ntubus.mjs
 RUN chmod 755 /opt/ntubus/ntubus.mjs && ln -s /opt/ntubus/ntubus.mjs /usr/local/bin/ntubus
 
-COPY runner.mjs /opt/sandbox/runner.mjs
+COPY runner.mjs lanes.mjs /opt/sandbox/
 
 # Starts as root only to set the firewall and switch each command to its group's unprivileged user
 # (local backend), or to manage the workbench containers (workbench backend).

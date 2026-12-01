@@ -62,6 +62,8 @@ test('a window past its reset is not shown as still used, and nothing seen yet s
 });
 
 test('/usage starts with the plan limits', () => {
-  limits.recordRateLimit({ unifiedWindows: { five_hour: { utilization: 0.5, resetsAt: 1796101200 } } }, NOW);
+  // formatUsage reads the clock, so the window must still be open whenever the test runs.
+  const inAnHour = Math.floor(Date.now() / 1000) + 3600;
+  limits.recordRateLimit({ unifiedWindows: { five_hour: { utilization: 0.5, resetsAt: inAnHour } } });
   assert.match(formatUsage(-1007770001, 7), /^Claude plan limits \(whole bot account[\s\S]*5-hour: 50% used[\s\S]*No Claude usage in this group/);
 });

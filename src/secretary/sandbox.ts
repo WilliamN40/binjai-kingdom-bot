@@ -42,6 +42,9 @@ interface SandboxRequest {
 
 export const MAX_SEND_FILE_BYTES = 45_000_000;
 
+/** How long a command may wait behind the group's other commands before the bot gives up on it. */
+const MAX_QUEUE_WAIT_MS = 10 * 60_000;
+
 export function sandboxEnabled(): boolean {
   return config.SANDBOX_SOCKET.length > 0;
 }
@@ -51,17 +54,27 @@ function request(chatId: number, uid: number, body: SandboxRequest): Promise<San
     const socket = net.createConnection(config.SANDBOX_SOCKET);
     const chunks: Buffer[] = [];
     // The runner enforces the command timeout itself; this is only a backstop for a dead runner.
-    const deadline = setTimeout(
-      () => socket.destroy(new Error('The sandbox did not respond.')),
-      (body.timeoutMs ?? 60_000) + 30_000,
-    );
+    // The runner sends a single space when the command leaves the group's queue and starts, so
+    // the backstop covers the command from then on; before that it allows for the wait behind
+    // the group's other commands.
+    const backstopMs = (body.timeoutMs ?? 60_000) + 30_000;
+    const giveUp = () => socket.destroy(new Error('The sandbox did not respond.'));
+    let started = false;
+    let deadline = setTimeout(giveUp, MAX_QUEUE_WAIT_MS + backstopMs);
 
     socket.on('connect', () => {
       // The group's secrets ride along as environment variables; the request's own variables win.
       const env = { ...secretEnv(chatId), ...(body.env ?? {}) };
       socket.write(JSON.stringify({ group: path.basename(groupDir(chatId)), uid, ...body, env }) + '\n');
     });
-    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.on('data', (chunk) => {
+      if (!started) {
+        started = true;
+        clearTimeout(deadline);
+        deadline = setTimeout(giveUp, backstopMs);
+      }
+      chunks.push(chunk);
+    });
     socket.on('error', (error) => {
       clearTimeout(deadline);
       const code = (error as NodeJS.ErrnoException).code;

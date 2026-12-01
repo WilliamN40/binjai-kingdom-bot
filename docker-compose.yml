@@ -92,6 +92,11 @@ services:
       # Workbench only: where ./data is on the host. The docker daemon resolves the
       # workbenches' bind mounts on the host, not in this container.
       HOST_DATA_DIR: ${HOST_DATA_DIR:-}
+      # Workbench only: limits of each group's machine, and how many of a group's commands may
+      # run at once (its answers and background jobs share the machine).
+      WORKBENCH_MEMORY: ${WORKBENCH_MEMORY:-4g}
+      WORKBENCH_CPUS: ${WORKBENCH_CPUS:-2}
+      SANDBOX_MAIN_LANE_SLOTS: ${SANDBOX_MAIN_LANE_SLOTS:-}
     volumes:
       - sandbox-socket:/run/sandbox
       # Workbench only: the host's docker daemon, to manage the workbench containers.

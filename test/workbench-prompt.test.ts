@@ -27,6 +27,7 @@ test('on a workbench the secretary reaches for curl, then Lightpanda, and Chromi
   assert.match(prompt, /lightpanda fetch --dump markdown/);
   assert.match(prompt, /installed at \$CHROMIUM/, 'Chromium is still there for what Lightpanda cannot do');
   assert.match(prompt, /one browser for the whole job/);
+  assert.match(prompt, /never sleep inside a command to wait for something/, 'a sleeping command holds up the group');
 });
 
 test('the secretary may merge its own pull requests only for the owner or a manager, and deploying stays with the owner', () => {

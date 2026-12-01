@@ -67,6 +67,7 @@ import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
+import { createLanes, createMeasureCache } from './lanes.mjs';
 
 const BACKEND = process.env.SANDBOX_BACKEND || 'local';
 const SOCKET_PATH = process.env.SANDBOX_SOCKET || '/run/sandbox/runner.sock';
@@ -83,7 +84,12 @@ const GITHUB_TOKEN = process.env.SANDBOX_GITHUB_TOKEN || '';
 // command runs and the command is killed if it pushes the workspace over either limit.
 const QUOTA_BYTES = Number(process.env.SANDBOX_QUOTA_MB || 1024) * 1024 * 1024;
 const QUOTA_FILES = Number(process.env.SANDBOX_QUOTA_FILES || 200_000);
-const QUOTA_POLL_MS = 500;
+// How often a running command's workspace is re-measured. Measuring walks every file, which
+// on a workspace of tens of thousands of files is the runner's heaviest routine work, so
+// it is shared: all requests within MEASURE_FRESH_MS reuse one measurement. Runaway single
+// files are stopped sooner anyway by each command's file-size limit (ulimit -f).
+const QUOTA_POLL_MS = Number(process.env.SANDBOX_QUOTA_POLL_MS || 10_000);
+const MEASURE_FRESH_MS = 5_000;
 const QUOTA_SLACK_BYTES = 20 * 1024 * 1024;
 
 const UID_MIN = 20000;
@@ -210,16 +216,18 @@ function prepareGroup(group, uid) {
  * Bytes and file count of a workspace, measured without blocking the runner. Without a uid
  * the measuring runs as the runner's root (which needs DAC_READ_SEARCH to see everything).
  */
-function measure(work, uid) {
+function measureNow(work, uid) {
   const asUser = uid === undefined ? {} : { uid, gid: uid };
   const du = (args) =>
     new Promise((resolve) => {
-      execFile('du', [...args, work], { encoding: 'utf8', timeout: 15_000, ...asUser }, (_error, stdout) => {
+      // Low CPU priority: the measurement must not slow down the commands it watches.
+      execFile('nice', ['-n', '10', 'du', ...args, work], { encoding: 'utf8', timeout: 15_000, ...asUser }, (_error, stdout) => {
         resolve(Number(String(stdout || '').split('\t')[0]) || 0);
       });
     });
   return Promise.all([du(['-sb']), du(['-s', '--inodes'])]).then(([bytes, files]) => ({ bytes, files }));
 }
+const measure = createMeasureCache(measureNow, MEASURE_FRESH_MS);
 
 // Measured as the group's own user: the runner's root cannot look inside a workspace.
 function usageBytes(work, uid) {
@@ -960,16 +968,14 @@ function validate(request) {
   return null;
 }
 
-// Two lanes per group, each running one request at a time: "main" for the secretary's
-// commands (which may take minutes) and "hook" for the quick scripts that react to
-// messages, so a long command never holds up the hooks.
-const queues = new Map();
-function enqueue(key, task) {
-  const previous = queues.get(key) ?? Promise.resolve();
-  const next = previous.then(task, task);
-  queues.set(key, next.catch(() => {}));
-  return next;
-}
+// Two lanes per group: "main" for the secretary's commands (which may take minutes) and "hook"
+// for the quick scripts that react to messages, so a long command never holds up the hooks.
+// On a workbench the main lane runs a few commands at once: the group's answers and background
+// jobs run side by side, and one of them waiting on something (a download, a sleep) must not
+// stall the others. The workbench's own CPU and memory limits still cap what they use together.
+const MAIN_LANE_SLOTS = Math.max(1, Number(process.env.SANDBOX_MAIN_LANE_SLOTS || (BACKEND === 'workbench' ? 3 : 1)));
+const HOOK_LANE_SLOTS = 1;
+const lanes = createLanes();
 
 /**
  * Turn the connection into a pipe to a long-lived process. Bypasses the lanes; counts as
@@ -1037,7 +1043,13 @@ const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     try {
       if (request.action) return reply(await backend[request.action](request));
       const lane = request.lane === 'hook' ? 'hook' : 'main';
-      reply(await enqueue(`${request.uid}:${lane}`, () => backend.execute(request)));
+      const slots = lane === 'hook' ? HOOK_LANE_SLOTS : MAIN_LANE_SLOTS;
+      // A single space when the request leaves the queue and starts: the bot starts its own
+      // timeout then, not while the request waits. Leading whitespace is still valid JSON.
+      const started = () => {
+        if (!socket.destroyed) socket.write(' ');
+      };
+      reply(await lanes.enqueue(`${request.uid}:${lane}`, slots, () => backend.execute(request), started));
     } catch (err) {
       reply({ ok: false, error: err.message });
     }
