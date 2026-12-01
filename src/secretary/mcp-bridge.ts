@@ -257,6 +257,12 @@ async function handle(line: string): Promise<void> {
       return fail(id, `The MCP server did not start: ${(error as Error).message}`);
     }
   }
+  // Before initialize there is no session yet: newer clients probe first (Claude sends
+  // server/discover). Answer as a server without that feature would, instead of starting one.
+  if (!initParams) {
+    if (id !== undefined) out({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+    return;
+  }
   if (method === 'notifications/initialized') return; // the bridge does its own when it starts the server
   if (method === 'ping') return out({ jsonrpc: '2.0', id, result: {} });
   if (method === 'logging/setLevel') return out({ jsonrpc: '2.0', id, result: {} });

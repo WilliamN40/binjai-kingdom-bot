@@ -152,6 +152,9 @@ test('later runs answer the handshake from the copy and start the server only on
 test("Claude's startup questions about prompts and resources a server does not offer never start it", async () => {
   const runner = await fakeRunner();
   const b = bridge(runner, 'fake-server --one');
+  // Claude (Claude Code 2.1.332) asks server/discover before initialize.
+  b.send({ jsonrpc: '2.0', id: 0, method: 'server/discover', params: {} });
+  assert.equal((await b.reply(0)).error.code, -32601, 'answered like a server without discovery');
   await b.handshake();
   b.send({ jsonrpc: '2.0', id: 11, method: 'prompts/list', params: {} });
   b.send({ jsonrpc: '2.0', id: 12, method: 'resources/list', params: {} });
