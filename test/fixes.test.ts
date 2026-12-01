@@ -90,3 +90,44 @@ test('a workspace file is shown to the model only if its bytes are a supported i
   assert.throws(() => workspaceImage(Buffer.from('#!/bin/sh\necho hi\n'), 'evil.jpg'), /not a JPEG, PNG, GIF or WebP image/, 'the name does not decide');
   assert.throws(() => workspaceImage(Buffer.concat([png, Buffer.alloc(5_000_000)]), 'big.png'), /over the 4\.5 MB limit/);
 });
+
+test('a hook with a "when" filter starts only for messages that can concern it', () => {
+  const chatId = -1006660004;
+  const message = (text: string, topic: string | null = 'Parvez', from: Record<string, unknown> = { id: 7, username: 'Sean' }) =>
+    ({ event: 'message', text, topic, from });
+
+  const ian = hooks.saveHook(chatId, { name: 'ian_pic', file: 'ian_pic.py', description: 'd', createdBy: 'A', when: { keywords: ['Ian', ' iann '], topics: ['parvez'] } });
+  assert.deepEqual(ian.when, { keywords: ['ian', 'iann'], topics: ['parvez'] }, 'cleaned: trimmed, lower case');
+  assert.equal(hooks.hookWanted(ian, message('IAN lagi dong')), true);
+  assert.equal(hooks.hookWanted(ian, message('makan dimana')), false, 'no keyword: not started');
+  assert.equal(hooks.hookWanted(ian, message('ian', 'General')), false, 'right word, wrong topic');
+  assert.equal(hooks.hookWanted(ian, message('ian', null)), false);
+  assert.equal(hooks.hookWanted(ian, { event: 'callback', data: 'x' }), true, 'other events are not filtered');
+  assert.match(hooks.describeHook(ian), /only when text has "ian" or "iann", in #parvez/);
+
+  const dmark = hooks.saveHook(chatId, { name: 'dmark', file: 'dmark.py', description: 'd', createdBy: 'A', when: { from: ['@Dmark003', '999'] } });
+  assert.equal(hooks.hookWanted(dmark, message('anything', 'General', { id: 5, username: 'dmark003' })), true, 'by username, any case, with or without @');
+  assert.equal(hooks.hookWanted(dmark, message('anything', 'General', { id: 999, username: null })), true, 'or by id');
+  assert.equal(hooks.hookWanted(dmark, message('anything', 'General', { id: 5, username: 'someone' })), false);
+
+  const everything = hooks.saveHook(chatId, { name: 'all', file: 'all.py', description: 'd', createdBy: 'A' });
+  assert.equal(everything.when, undefined);
+  assert.equal(hooks.hookWanted(everything, message('whatever')), true, 'no filter: every message, as before');
+
+  const kept = hooks.saveHook(chatId, { name: 'ian_pic', file: 'ian_pic.py', description: 'd2', createdBy: 'A' });
+  assert.deepEqual(kept.when, { keywords: ['ian', 'iann'], topics: ['parvez'] }, 'saving without "when" keeps the filter');
+  const cleared = hooks.saveHook(chatId, { name: 'ian_pic', file: 'ian_pic.py', description: 'd3', createdBy: 'A', when: null });
+  assert.equal(cleared.when, undefined, 'null removes it');
+  assert.throws(() => hooks.normalizeWhen({ keywords: Array.from({ length: 41 }, (_, i) => `k${i}`) }), /at most 40/);
+});
+
+test('a filter can be set on an existing hook without changing who made it', () => {
+  const chatId = -1006660005;
+  hooks.saveHook(chatId, { name: 'char_pic', file: 'char_pic.py', description: 'd', createdBy: 'Parvez (@haenemn)', createdById: 1098 });
+  const filtered = hooks.setHookWhen(chatId, 'char_pic', { keywords: ['Levi', 'ciel'] })!;
+  assert.deepEqual(filtered.when, { keywords: ['levi', 'ciel'] });
+  assert.equal(filtered.createdBy, 'Parvez (@haenemn)');
+  assert.equal(filtered.createdById, 1098, 'still Parvez\'s hook');
+  assert.equal(hooks.setHookWhen(chatId, 'char_pic', null)!.when, undefined);
+  assert.equal(hooks.setHookWhen(chatId, 'nope', null), undefined);
+});

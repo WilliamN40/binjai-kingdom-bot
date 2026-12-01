@@ -35,8 +35,72 @@ export interface Hook {
   events?: HookEventType[];
   /** Slash commands this hook answers, shown in the group's "/" menu while the hook is on. */
   commands?: HookCommand[];
+  /** Which messages the hook starts for; unset means every message. */
+  when?: HookWhen;
   lastError?: string;
   lastErrorAt?: string;
+}
+
+/**
+ * When a hook is worth starting. Every hook that starts costs an interpreter launch inside the
+ * group's machine for each message, so a hook says up front which messages can concern it and
+ * the bot checks that itself, before anything is started. All the lists given must match; within
+ * a list any entry will do. Plain lists rather than a pattern, so nothing a member writes here
+ * can stall the bot. Applies to new and edited messages; other events always run.
+ */
+export interface HookWhen {
+  /** The text (or caption) contains one of these, ignoring case. */
+  keywords?: string[];
+  /** The message is in one of these topics (names as in the record, ignoring case). */
+  topics?: string[];
+  /** The sender is one of these: a @username (without the @) or a numeric Telegram id. */
+  from?: string[];
+}
+
+const WHEN_LIMITS = { keywords: 40, topics: 20, from: 20 } as const;
+const WHEN_ENTRY_LENGTH = 60;
+
+/** Cleans a `when` given for a hook; undefined when it filters nothing. */
+export function normalizeWhen(input: HookWhen | null | undefined): HookWhen | undefined {
+  if (!input) return undefined;
+  const when: HookWhen = {};
+  for (const key of ['keywords', 'topics', 'from'] as const) {
+    const entries = [...new Set((input[key] ?? []).map((entry) => String(entry).trim().replace(key === 'from' ? /^@/ : /^$/, '').toLowerCase()).filter(Boolean))];
+    if (entries.length > WHEN_LIMITS[key]) throw new Error(`A hook's "${key}" list can have at most ${WHEN_LIMITS[key]} entries.`);
+    if (entries.some((entry) => entry.length > WHEN_ENTRY_LENGTH)) throw new Error(`Entries in "${key}" can be at most ${WHEN_ENTRY_LENGTH} characters.`);
+    if (entries.length) when[key] = entries;
+  }
+  return Object.keys(when).length ? when : undefined;
+}
+
+/** Whether a hook should start for this event (see HookWhen). */
+export function hookWanted(hook: Hook, event: Record<string, unknown>): boolean {
+  const when = hook.when;
+  if (!when || (event.event !== 'message' && event.event !== 'edit')) return true;
+  if (when.keywords) {
+    const text = String(event.text ?? '').toLowerCase();
+    if (!when.keywords.some((keyword) => text.includes(keyword))) return false;
+  }
+  if (when.topics) {
+    const topic = String(event.topic ?? '').toLowerCase();
+    if (!when.topics.includes(topic)) return false;
+  }
+  if (when.from) {
+    const from = (event.from ?? {}) as { id?: unknown; username?: unknown };
+    const names = [String(from.id ?? ''), String(from.username ?? '').toLowerCase()].filter(Boolean);
+    if (!when.from.some((entry) => names.includes(entry))) return false;
+  }
+  return true;
+}
+
+function describeWhen(when: HookWhen | undefined): string {
+  if (!when) return '';
+  const parts = [
+    when.keywords ? `text has ${when.keywords.map((k) => `"${k}"`).join(' or ')}` : '',
+    when.topics ? `in ${when.topics.map((t) => `#${t}`).join(' or ')}` : '',
+    when.from ? `from ${when.from.join(' or ')}` : '',
+  ].filter(Boolean);
+  return `, only when ${parts.join(', ')}`;
 }
 
 export interface HookCommand {
@@ -175,6 +239,8 @@ export function saveHook(
     events?: HookEventType[];
     /** Unset keeps the hook's current commands; an empty list removes them. */
     commands?: Array<{ command: string; description: string }>;
+    /** Unset keeps the hook's current filter; null or empty lists remove it. */
+    when?: HookWhen | null;
   },
 ): Hook {
   const commands = input.commands === undefined ? undefined : normalizeCommands(input.commands) ?? [];
@@ -205,6 +271,11 @@ export function saveHook(
       if (commands.length) existing.commands = commands;
       else delete existing.commands;
     }
+    if (input.when !== undefined) {
+      const when = normalizeWhen(input.when);
+      if (when) existing.when = when;
+      else delete existing.when;
+    }
     delete existing.lastError;
     delete existing.lastErrorAt;
     save(chatId);
@@ -222,6 +293,7 @@ export function saveHook(
     createdAt: new Date().toISOString(),
     ...(sameAsDefault ? {} : { events }),
     ...(commands?.length ? { commands } : {}),
+    ...(normalizeWhen(input.when) ? { when: normalizeWhen(input.when) } : {}),
   };
   hooks.push(hook);
   save(chatId);
@@ -242,6 +314,17 @@ export function hookMakerId(chatId: number, hook: Hook): number | undefined {
 export function madeHook(hook: Hook, userId: number | undefined, label: string): boolean {
   if (userId === undefined) return false;
   return hook.createdById !== undefined ? hook.createdById === userId : hook.createdBy === label;
+}
+
+/** Change only which messages a hook starts for; who made it and everything else stay as they are. */
+export function setHookWhen(chatId: number, name: string, when: HookWhen | null): Hook | undefined {
+  const hook = load(chatId).find((h) => h.name === name.trim().toLowerCase());
+  if (!hook) return undefined;
+  const cleaned = normalizeWhen(when);
+  if (cleaned) hook.when = cleaned;
+  else delete hook.when;
+  save(chatId);
+  return hook;
 }
 
 export function setHookEnabled(chatId: number, name: string, enabled: boolean): Hook | undefined {
@@ -266,7 +349,7 @@ export function describeHook(hook: Hook): string {
   const error = hook.lastError ? ` (last error ${hook.lastErrorAt}: ${hook.lastError})` : '';
   const events = hook.events ? `, on ${hook.events.join('/')}` : '';
   const commands = hook.commands?.length ? `, menu ${hook.commands.map((c) => `/${c.command}`).join(' ')}` : '';
-  return `[${hook.name}] ${state}${events}${commands}, hooks/${hook.file}, by ${hook.createdBy}: ${hook.description}${error}`;
+  return `[${hook.name}] ${state}${events}${describeWhen(hook.when)}${commands}, hooks/${hook.file}, by ${hook.createdBy}: ${hook.description}${error}`;
 }
 
 export function forgetHooks(chatId: number): void {
@@ -403,7 +486,9 @@ export async function runHooks(
 export async function runHooksForEvent(chatId: number, uid: number, event: Record<string, unknown>): Promise<HookOutcome[]> {
   // A hook only sees the kinds of event it asked for: older hooks were written for messages.
   const type = event.event as HookEventType;
-  const hooks = load(chatId).filter((hook) => hook.enabled && (hook.events ?? DEFAULT_EVENTS).includes(type));
+  // ...and is only started for the messages it said can concern it, so most messages start few
+  // hooks or none (and then nothing at all is run in the group's machine).
+  const hooks = load(chatId).filter((hook) => hook.enabled && (hook.events ?? DEFAULT_EVENTS).includes(type) && hookWanted(hook, event));
   if (!hooks.length) return [];
 
   const results = await runHookScripts(

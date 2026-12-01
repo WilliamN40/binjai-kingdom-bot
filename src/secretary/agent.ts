@@ -67,7 +67,7 @@ import {
   setMcpEnabled,
   setMcpManagersOnly,
 } from './mcp.js';
-import { HOOK_EVENTS, describeHook, listHooks, madeHook, removeHook, saveHook, setHookEnabled } from './hooks.js';
+import { HOOK_EVENTS, describeHook, listHooks, madeHook, removeHook, saveHook, setHookEnabled, setHookWhen } from './hooks.js';
 import {
   appendNote,
   editNote,
@@ -250,7 +250,7 @@ A hook is a script in the workspace's hooks/ folder that the bot runs on every n
 The script gets one JSON object on stdin and may print one JSON object on stdout.
 - Input: event ("message" or "edit"), topic, message_id, local_time, from {id, name, username}, kind (text, photo, video, voice, file, sticker, poll, event and so on), text, links, file_name, reply_to {message_id, from_name, text}, and raw, which is Telegram's full message object.
 - Output: {"actions": [...]}, or nothing at all. The actions are {"do":"reply","text":"..."}, {"do":"send","text":"..."}, {"do":"react","emoji":"👍"}, {"do":"photo","url":"https://..."} or {"do":"photo","file":"path/in/workspace.jpg"} (posts a picture as a real photo, as a reply unless "reply":false, with an optional "caption"), {"do":"delete"} (this message) or {"do":"delete","message_id":123} (an earlier message, up to 48 hours old), {"do":"pin"}, {"do":"note","text":"..."} and {"do":"ask","prompt":"..."}. "ask" hands the message to you with that instruction; it is the only action that uses Claude, so reserve it for messages that need thought.
-- A script has 5 seconds per message and runs for every message, so keep it fast and have it print nothing in the usual case. Python (.py), Node (.js, .mjs) and bash (.sh) work.
+- A script has 5 seconds per message. Register every hook with a "when" filter (keywords, topics, from) so it only starts for messages that can concern it: without one it starts for every message in the group, and many such hooks make every reaction slow. Keep it fast and have it print nothing in the usual case. Python (.py), Node (.js, .mjs) and bash (.sh) work.
 
 To add a hook: write the script with write_file, test it with run_command by piping a sample JSON object into it, then register it with hook_save. When a hook answers a slash command (like /leaderboard), give it in hook_save "commands" so it shows in the group's "/" menu. hook_enable switches one off or on, and hook_remove unregisters it. The group's hooks are listed with each question. When you add one, say what it will do and that /hooks off <name> turns it off. Only the person who made a hook, a group admin or the owner can switch it off or remove it.`
       : '';
@@ -793,13 +793,26 @@ function secretaryTools(params: AskParams) {
             .max(10)
             .optional()
             .describe('Slash commands the hook answers (e.g. [{"command":"mon","description":"Machine status"}]), shown in this group\'s "/" menu while the hook is on. Omit to keep the current ones; [] removes them.'),
+          when: z
+            .object({
+              keywords: z.array(z.string().min(1).max(60)).max(40).optional().describe('Start only when the text or caption contains one of these (case does not matter), e.g. ["ian", "/mon"].'),
+              topics: z.array(z.string().min(1).max(60)).max(20).optional().describe('Start only for messages in these topics, by name, e.g. ["Parvez"].'),
+              from: z.array(z.string().min(1).max(60)).max(20).optional().describe('Start only for messages from these people: usernames without @, or numeric ids.'),
+            })
+            .nullable()
+            .optional()
+            .describe(
+              'Which messages can concern this hook. The bot checks it before starting the script, so a hook with a filter costs nothing on other messages. ' +
+                'Give one for every hook unless it truly must see every message: each hook without one starts for every message in the group and slows all of them. ' +
+                'All lists given must match. The script should still do its own exact check (the keyword test is a plain "contains"). Omit to keep the current filter; null removes it.',
+            ),
         },
-        async ({ name, file, description, events, commands }) => {
+        async ({ name, file, description, events, commands, when }) => {
           // Saving over someone else's hook would switch it back on with another script under their name.
           const denied = hookChangeDenied(name);
           if (denied) return failed(denied);
           try {
-            const saved = saveHook(chatId, { name, file, description, events, commands, createdBy: params.asker, createdById: params.askerId });
+            const saved = saveHook(chatId, { name, file, description, events, commands, when, createdBy: params.asker, createdById: params.askerId });
             return ok(`Registered and switched on. ${describeHook(saved)}`);
           } catch (error) {
             return failed((error as Error).message);
@@ -815,6 +828,31 @@ function secretaryTools(params: AskParams) {
           if (denied) return failed(denied);
           const hook = setHookEnabled(chatId, name, enabled);
           return hook ? ok(describeHook(hook)) : failed(`There is no hook named "${name}".`);
+        },
+      ) as never,
+      tool(
+        'hook_filter',
+        'Set which messages an existing hook starts for (keywords, topics, from), without changing anything else about it or who made it. ' +
+          'Make the filter cover everything the script reacts to (all keywords, aliases and command forms): a message it does not cover never reaches the script. null removes the filter.',
+        {
+          name: z.string().min(1).max(40),
+          when: z
+            .object({
+              keywords: z.array(z.string().min(1).max(60)).max(40).optional(),
+              topics: z.array(z.string().min(1).max(60)).max(20).optional(),
+              from: z.array(z.string().min(1).max(60)).max(20).optional(),
+            })
+            .nullable(),
+        },
+        async ({ name, when }) => {
+          const denied = hookChangeDenied(name);
+          if (denied) return failed(denied);
+          try {
+            const hook = setHookWhen(chatId, name, when);
+            return hook ? ok(describeHook(hook)) : failed(`There is no hook named "${name}".`);
+          } catch (error) {
+            return failed((error as Error).message);
+          }
         },
       ) as never,
       tool(
