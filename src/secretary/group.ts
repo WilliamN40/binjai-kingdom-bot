@@ -170,6 +170,18 @@ const running = new Map<number, Set<RunningAnswer>>();
 /** Which messages lead to which running answer or job, for edits and replies sent while it works (see steering.ts). */
 const steering = new SteerRegistry();
 
+/**
+ * The text a run last saw of each message it can be steered through. Telegram also sends "edited"
+ * updates that change nothing in the text (seen on 27 Nov 2026), and those must not reach a run
+ * as an edit.
+ */
+const steerSeenText = new Map<string, string>();
+
+function noteSeenText(msg: Message): void {
+  if (steerSeenText.size > 5000) steerSeenText.clear();
+  steerSeenText.set(`${msg.chat.id}:${msg.message_id}`, msg.text ?? msg.caption ?? '');
+}
+
 function botLabel(me: BotFullInfo): string {
   return `${config.BOT_NAME} (@${me.username})`;
 }
@@ -724,6 +736,7 @@ async function answer(
     closedAt: () => inbox.closedAt,
   };
   steering.link(chatId, msg.message_id, steerTarget);
+  noteSeenText(msg);
   const linkToRun = (messageId: number) => steering.link(chatId, messageId, steerTarget);
   // Jobs this answer starts: the message announcing them also leads to them.
   const startedJobs: string[] = [];
@@ -1164,6 +1177,8 @@ async function steerRun(
   const sentAt = ((edited ? msg.edit_date : undefined) ?? msg.date) * 1000;
   const found = steering.lookup(chatId, aboutId, userId, isOwner(userId) || canManage(group, userId), sentAt);
   if (found.kind !== 'open') return found.kind;
+  // An "edit" that left the text as it was (Telegram sends some) changes nothing for the run.
+  if (edited && steerSeenText.get(`${chatId}:${msg.message_id}`) === (msg.text ?? msg.caption ?? '')) return 'none';
 
   const mention = new RegExp(`@${me.username}\\b`, 'gi');
   let text = (msg.text ?? msg.caption ?? '').replace(mention, ' ').replace(/\s+/g, ' ').trim();
@@ -1189,6 +1204,7 @@ async function steerRun(
   }
   // It finished while the attachments were being fetched.
   if (!delivered) return 'ended';
+  noteSeenText(msg);
 
   // ✍ shows it reached the run (on an edited question it takes the place of the 👀 until the end).
   api.setMessageReaction(chatId, msg.message_id, [{ type: 'emoji', emoji: '✍' }]).catch((error) => {

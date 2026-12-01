@@ -1204,6 +1204,13 @@ async function runSecretary(
   };
 }
 
+/** Carries a failure to post an answer past the "already answered" leniency in collectAnswers. */
+class AnswerNotPosted extends Error {
+  constructor(readonly cause: unknown) {
+    super('The answer could not be posted.');
+  }
+}
+
 export interface CollectedRun {
   /** How many answers were handed on. */
   answers: number;
@@ -1257,10 +1264,18 @@ export async function collectAnswers(
           continue;
         }
         lastAssistantText = '';
-        await onAnswer(text, answers++);
+        try {
+          await onAnswer(text, answers);
+        } catch (error) {
+          // Posting failed (Telegram down, rate limited): that is the run's failure, not noise.
+          throw new AnswerNotPosted(error);
+        }
+        // Counted only once it is out, so a failure to post is never mistaken for an answer.
+        answers++;
       }
     }
   } catch (error) {
+    if (error instanceof AnswerNotPosted) throw error.cause;
     // The SDK can report the subprocess exit after an answer was already delivered.
     if (!answers) throw error;
     console.warn('[Secretary] The run ended with an error after answering:', (error as Error).message);

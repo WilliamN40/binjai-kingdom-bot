@@ -158,6 +158,28 @@ test('a failed first turn fails the run; a failure after an answer does not', as
   assert.deepEqual(kept, ['kept'], 'an exit reported after the answer is not a failure');
 });
 
+test('an answer that cannot be posted fails the run, even after an earlier answer went out', async () => {
+  const fresh = () => {
+    const inbox = new RunInbox();
+    inbox.start(userMessage('q'));
+    return inbox;
+  };
+  await assert.rejects(
+    collectAnswers(stream([result('the answer')]), fresh(), async () => {
+      throw new Error('Too Many Requests: retry after 5');
+    }),
+    /Too Many Requests/,
+    'the person must be told, not left with nothing',
+  );
+  let calls = 0;
+  await assert.rejects(
+    collectAnswers(stream([result('first'), result('second')]), fresh(), async () => {
+      if (++calls === 2) throw new Error('network down');
+    }),
+    /network down/,
+  );
+});
+
 test('running out of turns hands on what was said last; no result at all is an error', async () => {
   const inbox = new RunInbox();
   inbox.start(userMessage('q'));
