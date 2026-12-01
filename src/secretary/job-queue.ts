@@ -32,10 +32,18 @@ export interface JobQueue<T extends QueuedJob> {
   pump(chatId?: number): void;
   counts(chatId?: number): { running: number; waiting: number };
   waiting(chatId: number): T[];
+  /** The jobs of a group that are running now, oldest first. */
+  runningJobs(chatId: number): T[];
+  /**
+   * Moves a waiting job to another place in its group's line (1 = next to start; past the end =
+   * last). Returns the line in its new order, or undefined when no such job is waiting.
+   */
+  move(chatId: number, jobId: string, position: number): T[] | undefined;
 }
 
 export function createJobQueue<T extends QueuedJob>(options: JobQueueOptions<T>): JobQueue<T> {
   const running = new Map<number, Set<string>>();
+  const runningSpecs = new Map<string, T>();
   const lines = new Map<number, T[]>();
   const held = () => options.hold?.() ?? false;
 
@@ -43,8 +51,10 @@ export function createJobQueue<T extends QueuedJob>(options: JobQueueOptions<T>)
     const active = running.get(job.chatId) ?? new Set<string>();
     running.set(job.chatId, active);
     active.add(job.id);
+    runningSpecs.set(job.id, job);
     const done = () => {
       active.delete(job.id);
+      runningSpecs.delete(job.id);
       if (!active.size) running.delete(job.chatId);
       pump(job.chatId);
     };
@@ -107,6 +117,18 @@ export function createJobQueue<T extends QueuedJob>(options: JobQueueOptions<T>)
     },
     waiting(chatId) {
       return [...(lines.get(chatId) ?? [])];
+    },
+    runningJobs(chatId) {
+      return [...(running.get(chatId) ?? [])].map((id) => runningSpecs.get(id)).filter((job): job is T => job !== undefined);
+    },
+    move(chatId, jobId, position) {
+      const line = lines.get(chatId);
+      const from = line?.findIndex((job) => job.id === jobId) ?? -1;
+      if (!line || from < 0) return undefined;
+      const [job] = line.splice(from, 1);
+      const to = Math.min(Math.max(Math.trunc(position) - 1, 0), line.length);
+      line.splice(to, 0, job);
+      return [...line];
     },
   };
 }

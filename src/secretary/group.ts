@@ -141,6 +141,7 @@ export const GROUP_COMMANDS = [
   { command: 'hooks', description: 'List the scripts that react to messages (on/off <name>)' },
   { command: 'usage', description: 'Claude plan limits and who used how much (e.g. /usage 7)' },
   { command: 'stop', description: 'Stop the answer the secretary is working on' },
+  { command: 'queue', description: 'Background jobs in line; owner/managers: /queue top <id>, /queue <id> <place>' },
   { command: 'effort', description: 'Show or set how hard the secretary thinks per answer' },
   { command: 'model', description: 'Show or set which Claude model answers (owner)' },
   { command: 'answerhere', description: 'Post every answer in this topic (owner; /answerhere off)' },
@@ -978,6 +979,8 @@ async function answer(
           // A hook's message is not a person's request to route elsewhere.
           passOn: ask.viaHook ? undefined : passOn,
           handBack: handBackFor(api, me, group, steerTarget, ask.question),
+          // Rights (owner or manager) are checked by the tool itself.
+          moveJob: ask.viaHook ? undefined : (jobId, position) => moveWaitingJob(chatId, jobId, position),
           trace,
         },
         entry.controller,
@@ -1077,6 +1080,13 @@ interface JobSpec {
   limitRetries?: number;
   /** The instruction it was first given, when it now runs as a continuation. */
   originalInstruction?: string;
+  /** Its place in line (lower starts first), kept on disk so a reordered line survives a restart. */
+  rank?: number;
+}
+
+/** Where a waiting job stands in line after a restart: its rank, or for older files its arrival. */
+function rankOf(job: JobSpec): number {
+  return job.rank ?? Date.parse(job.queuedAt);
 }
 
 function jobsDir(): string {
@@ -1283,6 +1293,8 @@ function continueAfterLimit(job: JobSpec, didWork: boolean): JobSpec {
     state: 'queued',
     queuedAt: new Date().toISOString(),
     startedAt: undefined,
+    // Back in line at the end, like any new job.
+    rank: undefined,
     limitRetries: (job.limitRetries ?? 0) + 1,
     ...(didWork
       ? {
@@ -1337,6 +1349,9 @@ function jobStarter(api: Api, me: BotFullInfo, group: GroupState, origin: JobOri
 
 /** Saves a job and puts it in line (it starts at once when there is room). */
 function enqueueJob(job: JobSpec): StartedJob {
+  // Behind every job already waiting (a reordered line keeps ranks below the time of arrival).
+  const behind = jobQueue.waiting(job.chatId).map(rankOf);
+  job.rank ??= Math.max(Date.now(), ...behind.map((rank) => rank + 1));
   saveJob(job);
   // Before submitting: a job with room starts at once, and must be steerable from its first step.
   // Listed as waiting for the other runs to see (and pass things to); starting it unlists it.
@@ -1381,7 +1396,7 @@ export function resumeJobs(api: Api, me: BotFullInfo): void {
     }
     fs.rmSync(file, { force: true });
   }
-  for (const job of waiting.sort((x, y) => x.queuedAt.localeCompare(y.queuedAt))) {
+  for (const job of waiting.sort((x, y) => rankOf(x) - rankOf(y) || x.queuedAt.localeCompare(y.queuedAt))) {
     // Its request and the message announcing it still lead to it after the restart.
     const steerTarget = jobSteerFor(job);
     for (const messageId of [job.replyTo, ...(job.steerFrom ?? [])]) {
@@ -1394,6 +1409,41 @@ export function resumeJobs(api: Api, me: BotFullInfo): void {
       forgetJob(job.id);
     }
   }
+}
+
+/** The group's background jobs: running ones, then the waiting line in the order they will start. */
+export function describeJobQueue(chatId: number): string {
+  const runningNow = jobQueue.runningJobs(chatId);
+  const line = jobQueue.waiting(chatId);
+  if (!runningNow.length && !line.length) return 'No background jobs are running or waiting.';
+  const label = (job: JobSpec) => `${job.id} "${job.title}" (${job.askerName})`;
+  const parts: string[] = [];
+  if (runningNow.length) parts.push(`Running (${runningNow.length}/${MAX_JOBS_PER_GROUP}):\n${runningNow.map((job) => `• ${label(job)}`).join('\n')}`);
+  if (line.length) parts.push(`Waiting, in the order they start:\n${line.map((job, i) => `${i + 1}. ${label(job)}`).join('\n')}`);
+  else parts.push('Nothing is waiting.');
+  return parts.join('\n\n');
+}
+
+/**
+ * Moves a waiting job to another place in line (1 = next to start) and stores the new order, so
+ * it holds after a restart too. Rights are checked by the caller. Returns the queue afterwards.
+ */
+export function moveWaitingJob(chatId: number, jobRef: string, position: number): string {
+  const jobId = jobRef.trim().replace(/^\[?(job-)?/i, '').replace(/\]$/, '');
+  if (position <= 0 || !jobId) return describeJobQueue(chatId);
+  const line = jobQueue.move(chatId, jobId, position);
+  if (!line) {
+    const isRunning = jobQueue.runningJobs(chatId).some((job) => job.id === jobId);
+    throw new Error(isRunning ? `Job ${jobId} is already running; only waiting jobs can be moved.` : `No waiting job ${jobId}.\n\n${describeJobQueue(chatId)}`);
+  }
+  // New ranks in the new order, starting from the lowest one in line, so later arrivals stay behind.
+  const base = Math.min(...line.map(rankOf));
+  line.forEach((job, i) => {
+    job.rank = base + i;
+    saveJob(job);
+  });
+  console.log(`[Jobs] ${chatId}: moved ${jobId} to place ${Math.min(position, line.length)}; line now ${line.map((job) => job.id).join(', ')}`);
+  return `Moved ${jobId} to place ${line.findIndex((job) => job.id === jobId) + 1}.\n\n${describeJobQueue(chatId)}`;
 }
 
 /**
@@ -1968,6 +2018,7 @@ function helpText(me: BotFullInfo): string {
     '• /hooks — scripts that react to messages; /hooks off <name> switches one off',
     '• /usage [days] — Claude plan limits (5-hour and weekly) and who used how much',
     '• /stop — stop the answer I am working on',
+    '• /queue — background jobs in line; owner/managers move one with /queue top <id> or /queue <id> <place>',
     '• /status — what I am recording',
     '• /settings — where I answer, model, house rules, managers; the owner or a manager changes them by asking me',
     '',
@@ -2413,6 +2464,35 @@ async function handleGroupCommand(
         return;
       }
       for (const entry of mine) entry.controller.abort();
+      return;
+    }
+
+    case 'queue': {
+      const words = args.split(/\s+/).filter(Boolean);
+      if (!words.length) {
+        await say(describeJobQueue(chatId));
+        return;
+      }
+      if (!canManage(group, msg.from?.id)) {
+        await say('Only the owner or a manager can reorder the job queue. /queue alone shows it.');
+        return;
+      }
+      // /queue top <id> · /queue bottom <id> · /queue <id> <place> · /queue move <id> <place>
+      const [first, second, third] = words[0].toLowerCase() === 'move' ? words.slice(1) : words;
+      let jobRef: string | undefined;
+      let place: number | undefined;
+      if (/^(top|first|next)$/i.test(first ?? '')) [jobRef, place] = [second, 1];
+      else if (/^(bottom|last)$/i.test(first ?? '')) [jobRef, place] = [second, Number.MAX_SAFE_INTEGER];
+      else if (second !== undefined && /^\d+$/.test(second)) [jobRef, place] = [first, Number(second)];
+      if (!jobRef || !place || third !== undefined) {
+        await say('Use /queue top <id>, /queue bottom <id> or /queue <id> <place> (1 = next to start).');
+        return;
+      }
+      try {
+        await say(moveWaitingJob(chatId, jobRef, place));
+      } catch (error) {
+        await say((error as Error).message);
+      }
       return;
     }
 

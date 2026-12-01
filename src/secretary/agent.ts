@@ -162,6 +162,8 @@ export interface AskParams {
   passOn?: (workId: string, why: string) => Promise<string>;
   /** Hands a message that was passed to this run back, to be answered on its own. Throws if refused. */
   handBack?: (messageId: number, why: string) => string;
+  /** Moves a waiting background job to another place in line (owner/manager only); returns the new order. */
+  moveJob?: (jobId: string, position: number) => string;
 }
 
 export interface AskResult {
@@ -647,6 +649,29 @@ function secretaryTools(params: AskParams) {
         async ({ work, why }) => {
           try {
             return ok(await passOn(work, why));
+          } catch (error) {
+            return failed((error as Error).message);
+          }
+        },
+      ) as never,
+    );
+  }
+
+  if (params.moveJob) {
+    const moveJob = params.moveJob;
+    tools.push(
+      tool(
+        'reorder_jobs',
+        'Move a waiting background job to another place in this group\'s line (position 1 = the next to start), e.g. when the owner or a manager wants one job to run first. ' +
+          'Only the owner or a manager may do this; running jobs cannot be moved. Use position 0 just to see the line. Returns the line in its new order (kept across restarts).',
+        {
+          job: z.string().max(40).describe('The job id, e.g. "47c5" or "job-47c5". Empty with position 0 to only list the line.'),
+          position: z.number().int().min(0).max(1000).describe('Its new place in line: 1 = next to start, a large number = last, 0 = do not move, just list.'),
+        },
+        async ({ job, position }) => {
+          if (!canManage(group, params.askerId)) return failed('Only the owner or a manager can reorder the job queue.');
+          try {
+            return ok(moveJob(job, position));
           } catch (error) {
             return failed((error as Error).message);
           }
