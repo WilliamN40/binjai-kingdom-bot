@@ -194,6 +194,7 @@ test('host: failing pre-flight tests or dry boot leave the running bot untouched
 
   const boot = deploy(setup(auto(c2)).app, { FAKE_BOOT_FAIL: '1', FAKE_HEALTHY: `${base} ${c2}` });
   assert.equal(boot.result.stage, 'the dry boot');
+  assert.match(boot.result.message.trim().split('\n').pop() ?? '', /pre-flight failed: Error: boom/, 'the last line (all the chat shows) names the error');
   assert.equal(boot.head, base);
   assert.doesNotMatch(boot.calls, /compose up/);
   assert.equal(boot.settings.enabled, false);
@@ -211,6 +212,7 @@ test('host: a healthy self-deploy goes live and reports its PR', { skip }, () =>
   assert.equal(r.head, c2);
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'current.json'), 'utf8')).sha, c2);
   assert.match(r.calls, /--self-check/);
+  assert.match(r.calls, /--read-only .*-e HOME=\/tmp\/home|-e HOME=\/tmp\/home .*--read-only/, 'the dry boot gets a writable HOME (the image\'s is read-only there)');
   assert.ok(r.calls.indexOf('--self-check') < r.calls.indexOf('compose up'), 'the dry boot comes before the switch');
   assert.equal(r.settings.enabled, true, 'stays on');
   assert.equal(fs.readFileSync(path.join(dir, 'host-auto-history'), 'utf8').trim().split('\n').length, 1);
