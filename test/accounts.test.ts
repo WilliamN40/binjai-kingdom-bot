@@ -56,6 +56,11 @@ test('a Claude token can be set from chat: it replaces the .env one, starts fres
   assert.equal(accounts.claudeTokenSlot('CLAUDE_TOKEN_2'), 2);
   assert.equal(accounts.claudeTokenSlot('claude_token_3'), 3);
   assert.equal(accounts.claudeTokenSlot('CLAUDE_TOKEN_0'), undefined);
+  assert.equal(accounts.claudeTokenSlot('CLAUDE_TOKEN_10'), 10);
+  assert.equal(accounts.claudeTokenSlot('CLAUDE_TOKEN_99'), 99);
+  assert.equal(accounts.claudeTokenSlot('CLAUDE_TOKEN_100'), undefined);
+  assert.equal(accounts.claudeTokenSlot('CLAUDE_TOKEN_01'), undefined);
+  assert.equal(accounts.claudePlanSlot('CLAUDE_PLAN_10'), 10);
   assert.equal(accounts.claudeTokenSlot('OPENAI_KEY'), undefined);
   assert.throws(() => accounts.setAccountToken(2, 'sk-proj-abc', 'W'), /does not look like a Claude token/);
 

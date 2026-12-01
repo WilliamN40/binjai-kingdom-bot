@@ -47,9 +47,9 @@ function writeStore(store: Record<string, StoredToken>): void {
 /** What a Claude subscription token looks like (from `claude setup-token`). */
 const OAUTH_TOKEN = /^sk-ant-oat\d{2}-[A-Za-z0-9_-]{40,}$/;
 
-/** The secret names that set a Claude account from chat: CLAUDE_TOKEN_1 .. CLAUDE_TOKEN_9. */
+/** The secret names that set a Claude account from chat: CLAUDE_TOKEN_1 .. CLAUDE_TOKEN_99. */
 export function claudeTokenSlot(name: string): number | undefined {
-  const match = /^CLAUDE_TOKEN_([1-9])$/i.exec(name.trim());
+  const match = /^CLAUDE_TOKEN_([1-9]\d?)$/i.exec(name.trim());
   return match ? Number(match[1]) : undefined;
 }
 
@@ -102,9 +102,9 @@ export function accountPlans(): Record<number, string> {
   }
 }
 
-/** The secret names that label an account's plan from chat: CLAUDE_PLAN_1 .. CLAUDE_PLAN_9. */
+/** The secret names that label an account's plan from chat: CLAUDE_PLAN_1 .. CLAUDE_PLAN_99. */
 export function claudePlanSlot(name: string): number | undefined {
-  const match = /^CLAUDE_PLAN_([1-9])$/i.exec(name.trim());
+  const match = /^CLAUDE_PLAN_([1-9]\d?)$/i.exec(name.trim());
   return match ? Number(match[1]) : undefined;
 }
 
@@ -151,7 +151,7 @@ export interface ClaudeAccount {
   token?: string;
 }
 
-const EXTRA_TOKEN = /^CLAUDE_CODE_OAUTH_TOKEN_([2-9])$/;
+const EXTRA_TOKEN = /^CLAUDE_CODE_OAUTH_TOKEN_([2-9]|[1-9]\d)$/;
 
 export function claudeAccounts(env: NodeJS.ProcessEnv = process.env): ClaudeAccount[] {
   const tokens = new Map<number, string | undefined>([[1, env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || undefined]]);

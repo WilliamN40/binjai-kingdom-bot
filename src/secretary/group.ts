@@ -2619,12 +2619,23 @@ function applySecretCommand(group: GroupState, userId: number | undefined, who: 
     };
   }
   const [first, second, ...rest] = args.split(/\s+/);
-  const slot = claudeTokenSlot(first.toLowerCase() === 'unset' ? (second ?? '') : first);
-  if (slot !== undefined) return applyClaudeToken(canManage(group, userId), who, slot, first.toLowerCase() === 'unset' ? undefined : [second, ...rest].join(' '));
+  const slotName = first.toLowerCase() === 'unset' ? (second ?? '') : first;
+  const slot = claudeTokenSlot(slotName);
+  if (slot !== undefined) {
+    const reply = applyClaudeToken(canManage(group, userId), who, slot, first.toLowerCase() === 'unset' ? undefined : [second, ...rest].join(' '));
+    // A copy saved earlier as a plain workspace secret (before this slot number was accepted) must not linger there.
+    if (canManage(group, userId)) {
+      for (const s of listSecrets(group.chatId)) if (s.name.toUpperCase() === slotName.toUpperCase()) removeSecret(group.chatId, s.name);
+    }
+    return reply;
+  }
   const planSlot = claudePlanSlot(first.toLowerCase() === 'unset' ? (second ?? '') : first);
   if (planSlot !== undefined) return applyClaudePlan(canManage(group, userId), planSlot, first.toLowerCase() === 'unset' ? undefined : [second, ...rest].join(' '));
   if (!canManage(group, userId)) {
     return { text: "Only the bot's owner or a manager of this group can set secrets. If that was a real key, revoke it: I deleted the message, but people may have seen it." };
+  }
+  if (first.toLowerCase() !== 'unset' && /^CLAUDE_(TOKEN|PLAN)_\d+$/i.test(first)) {
+    return { text: 'Claude accounts are numbered 1 to 99, e.g. /secret CLAUDE_TOKEN_10 sk-ant-oat01-... I did not save it.' };
   }
   if (first.toLowerCase() === 'unset' && second) {
     return { text: removeSecret(group.chatId, second) ? `Removed ${second}.` : `There is no secret called ${second}.` };
