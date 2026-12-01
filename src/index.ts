@@ -11,6 +11,7 @@ import { startScheduler, stopScheduler } from './secretary/schedule.js';
 import { sandboxEnabled } from './secretary/sandbox.js';
 import { startDigests, stopDigests } from './secretary/digest.js';
 import { startBackups, stopBackups } from './secretary/backup.js';
+import { markStarted } from './secretary/deploy.js';
 
 // Telegram remembers the update types of whoever configured the bot last, so
 // ask for ours explicitly. edited_message is needed to record edits, and
@@ -32,6 +33,15 @@ async function main() {
 
   fs.mkdirSync(config.DATA_DIR, { recursive: true });
   fs.mkdirSync(config.WORKSPACE_DIR, { recursive: true });
+
+  // Dry boot for the host deploy script, before a new version replaces the running one: every
+  // module loads, the configuration is valid and the bot can be put together. Nothing connects
+  // to Telegram or Claude (the check runs without network) and nothing is started.
+  if (process.argv.includes('--self-check')) {
+    await createBot();
+    console.log('SELF-CHECK OK');
+    process.exit(0);
+  }
 
   // Prevent system sleep on macOS
   preventSleep();
@@ -91,6 +101,8 @@ async function main() {
   // with per-chat ordering enforced by the sequentialize middleware in bot.ts.
   // This lets /cancel bypass the per-chat queue and interrupt running queries.
   const runner = run(bot, { runner: { fetch: { allowed_updates: ALLOWED_UPDATES } } });
+  // Tells the host deploy script that this version came up (it waits for this after a switch).
+  markStarted({ username: bot.botInfo.username });
 
   // Graceful shutdown (guarded against duplicate signals)
   let shuttingDown = false;

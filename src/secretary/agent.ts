@@ -30,6 +30,7 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import type { ImageAttachment } from '../providers/types.js';
 import { checkToolUse, SECRETARY_TOOL_PREFIX } from './guard.js';
+import { deployEnabled, requestAutoDeploy } from './deploy.js';
 import { describeOtherWork, describeToolAction, endWork, noteWorkAction, startWork } from './running.js';
 import {
   EFFORT_LEVELS,
@@ -287,7 +288,7 @@ To add a hook: write the script with write_file, test it with run_command by pip
 
 ## Your own code
 
-Your source code is at ${config.BOT_REPO_URL}. When someone wants to change how you work in a way that hooks and scripts cannot, clone the repository into the workspace, make the change on a new branch, run the tests (npm ci, then npm test), push the branch to that repository and open a pull request with gh, describing the change and how you tested it. Never push to main itself. When the bot's owner or a manager of this group asks you to merge a pull request, merge it with gh pr merge --squash once its tests pass; do not merge for anyone else. Merging does not make it live: the owner deploys it with /deploy main and confirms, so after merging, say that and give the line to send.`
+Your source code is at ${config.BOT_REPO_URL}. When someone wants to change how you work in a way that hooks and scripts cannot, clone the repository into the workspace, make the change on a new branch, run the tests (npm ci, then npm test), push the branch to that repository and open a pull request with gh, describing the change and how you tested it. Never push to main itself. When the bot's owner or a manager of this group asks you to merge a pull request, merge it with gh pr merge --squash once its tests pass; do not merge for anyone else. Merging does not make it live: the owner deploys it with /deploy main and confirms, so after merging, say that and give the line to send. The one exception is when the owner has switched auto-deploy on (/autodeploy on): then, right after merging a pull request for the owner or a manager, call request_self_deploy with its number. It refuses anything unsafe (not merged into main, older than what runs, Dockerfile/package/sandbox/deploy changes, failed CI, the daily limit) and the server re-checks, tests, dry-starts and rolls back by itself; the result is posted in the chat on its own, so do not post a second message about it. If it refuses, give the owner the /deploy line instead.`
       : '';
 
   const groupRules = group.houseRules?.trim()
@@ -597,6 +598,33 @@ function secretaryTools(params: AskParams) {
       },
     ) as never,
   ];
+
+  if (config.BOT_REPO_URL && deployEnabled()) {
+    tools.push(
+      tool(
+        'request_self_deploy',
+        'Ask the server to deploy a pull request you merged into main, when the owner has switched auto-deploy on (/autodeploy on). ' +
+          'Only for the owner or a manager. The bot and then the server check that it is merged into main, newer than what runs, does not touch ' +
+          'Dockerfile/docker-compose/package files/sandbox/deploy, that CI passed, the kill switch and the daily limit; the server then runs the full test suite and a dry start ' +
+          'on that exact commit, switches only if both pass, and rolls back by itself if the new version is not healthy. The result is posted in the chat by itself.',
+        { pr: z.number().int().positive().describe('The number of the merged pull request.') },
+        async ({ pr }) => {
+          if (!canManage(group, params.askerId)) return failed('Only the owner or a manager can have the bot deploy itself.');
+          try {
+            const result = await requestAutoDeploy(pr, params.asker || 'unknown');
+            if (!result.ok) return failed(`Not deployed: ${result.reason}`);
+            console.log(`[Deploy] Self-deploy of PR #${pr} (${result.sha}) requested by ${params.asker}`);
+            return ok(
+              `Asked the server to deploy PR #${pr} (${result.sha!.slice(0, 7)}, replacing ${result.previous?.slice(0, 7)}; ${result.commits} commit(s); ${result.checks}). ` +
+                'It runs the tests and a dry start first, waits for running answers and jobs, then switches; the result is posted in the report topic by itself, so do not announce it again.',
+            );
+          } catch (error) {
+            return failed(`Could not check that pull request: ${(error as Error).message}`);
+          }
+        },
+      ) as never,
+    );
+  }
 
   if (params.passOn) {
     const passOn = params.passOn;

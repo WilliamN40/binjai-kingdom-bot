@@ -54,3 +54,9 @@ Before committing changes that handle external input:
 - [ ] Error sanitization using `sanitizeError()` before logging
 - [ ] File content validation using `isValidImageFile()` for images
 - [ ] No tokens or secrets in process arguments (use stdin for curl)
+
+## Deploy Script and Self-Deploy
+
+`deploy/deploy.sh` runs as root on the host. Keep it wrapped in its single `{ ... }` block (bash must have read all of it before a checkout replaces the file), and keep `test/deploy-script.test.ts` passing: it drives the script against a scratch repository with fake `docker`/`sudo`/`systemctl`.
+
+Self-deploys (`/autodeploy on`, the `request_self_deploy` tool) are checked twice: by the bot (`checkAutoDeploy` in `src/secretary/deploy.ts`, via GitHub) and again by the host script (kill switch, daily limit, main ancestry, forward-only, sensitive files, pre-flight tests + dry boot, health check with rollback). Never move a host-side check into the bot only. Keep the `BOT_HEALTH_V1` marker and `markStarted()` (health.json), and the `--self-check` mode in `src/index.ts`: the host relies on them. The sensitive-file lists in `deploy.ts` (`SENSITIVE`) and `deploy.sh` (`SENSITIVE_RE`) must stay the same.

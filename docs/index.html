@@ -1820,6 +1820,11 @@
             <h3>Deploy From Chat</h3>
             <p>The secretary can open pull requests on its own code; the owner reviews the commit list with /deploy and confirms, and the server waits until nothing is running, then rebuilds with automatic rollback.</p>
           </div>
+          <div class="feature-card" data-category="session">
+            <div class="feature-icon">🤖</div>
+            <h3>Safe Self-Deploy</h3>
+            <p>With the owner's /autodeploy on, the secretary can ship a pull request it merged into main. The server re-checks it (main only, forward only, no container/dependency/deploy changes, daily limit, kill switch), runs the full tests and a dry start of that exact commit with no network or secrets, switches only then, and rolls back and turns auto-deploy off if the new version is not healthy. Each one is one message in the chat.</p>
+          </div>
           <div class="feature-card" data-category="core">
             <div class="feature-icon">✍️</div>
             <h3>Steer a Running Answer</h3>
@@ -2074,6 +2079,10 @@
             <div class="command-row">
               <code class="command-code">/deploy [branch]</code>
               <span class="command-desc">Owner: review and confirm a new version of the bot; it waits for running answers and jobs to finish first (<code>/deploy confirm &lt;sha&gt; now</code> skips the wait)</span>
+            </div>
+            <div class="command-row">
+              <code class="command-code">/autodeploy [on|off]</code>
+              <span class="command-desc">Owner: let the bot deploy pull requests it merged, after the server's own tests, dry start and health check with automatic rollback (off by default; no argument shows the status)</span>
             </div>
             <div class="command-row">
               <code class="command-code">/version</code>

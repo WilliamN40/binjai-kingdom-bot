@@ -36,4 +36,5 @@ test('the secretary may merge its own pull requests only for the owner or a mana
   assert.match(prompt, /Never push to main itself/);
   assert.match(prompt, /owner or a manager of this group asks you to merge[\s\S]*gh pr merge --squash[\s\S]*do not merge for anyone else/);
   assert.match(prompt, /\/deploy main and confirms/);
+  assert.match(prompt, /auto-deploy on \(\/autodeploy on\)[\s\S]*request_self_deploy/, 'self-deploy only when the owner switched it on');
 });

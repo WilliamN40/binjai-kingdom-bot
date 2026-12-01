@@ -37,7 +37,22 @@ import {
 import { forgetMcpServers } from './mcp.js';
 import { callTelegram, methodLevel, prepareCall, sentMessages } from './telegram-api.js';
 import { describeResult, describeVote, findPoll, rememberPoll } from './polls.js';
-import { confirmDeploy, currentVersion, deployEnabled, deployPending, describePlan, planDeploy, takeDeployResult, takeDeployWaiting, writeActivity } from './deploy.js';
+import {
+  announceWaiting,
+  confirmDeploy,
+  currentVersion,
+  deployEnabled,
+  deployPending,
+  describeAutoDeploy,
+  describePlan,
+  finishAutoDeploy,
+  planDeploy,
+  setAutoDeploy,
+  takeDeployResult,
+  takeDeployWaiting,
+  writeActivity,
+  type AutoDeployResult,
+} from './deploy.js';
 import { createJobQueue } from './job-queue.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { busyPrivateChats } from '../claude/request-queue.js';
@@ -127,6 +142,7 @@ export const GROUP_COMMANDS = [
   { command: 'settings', description: "Show this group's settings (who can change them, and how)" },
   { command: 'manager', description: 'Owner: /manager add|remove @username (managers can change settings)' },
   { command: 'deploy', description: 'Owner: deploy a new version of the bot (/deploy [branch], then confirm)' },
+  { command: 'autodeploy', description: 'Owner: let the bot deploy its own merged PRs (/autodeploy on|off)' },
   { command: 'version', description: 'Which version of the bot is running' },
   { command: 'machine', description: "Status of this group's own machine; /machine reset rebuilds it" },
   { command: 'secret', description: 'List secrets, or add a key: /secret NAME value (owner/managers; best in DM)' },
@@ -1430,7 +1446,7 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
 
   const check = async () => {
     const waiting = takeDeployWaiting();
-    if (waiting) {
+    if (waiting && announceWaiting(waiting)) {
       const text =
         `⏳ Deploy of ${waiting.sha.slice(0, 7)} is waiting for ${waiting.waitingFor} to finish, so nothing gets cut off. ` +
         `It starts by itself once they are done` +
@@ -1442,9 +1458,11 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
         console.warn('[Deploy] Could not post the waiting notice:', (error as Error).message);
       }
     }
-    const result = takeDeployResult();
+    const result = takeDeployResult() as AutoDeployResult | undefined;
     if (!result) return;
-    const text = result.ok
+    const text = result.auto
+      ? finishAutoDeploy(result)
+      : result.ok
       ? `✅ Deployed ${result.sha.slice(0, 7)}${result.previous ? ` (was ${result.previous.slice(0, 7)})` : ''}. ${result.message}`.trim()
       : `❌ Deploy of ${result.sha.slice(0, 7)} failed, still running ${result.previous?.slice(0, 7) ?? 'the previous version'}.\n${result.message}`;
     try {
@@ -2270,6 +2288,29 @@ async function handleGroupCommand(
       } catch (error) {
         await say(`Could not look that up: ${(error as Error).message}`);
       }
+      return;
+    }
+
+    case 'autodeploy': {
+      if (!deployEnabled()) {
+        await say('Deploying from the chat is not set up on this server (DEPLOY_FROM_CHAT and the host deployer).');
+        return;
+      }
+      const wanted = args.trim().toLowerCase();
+      if (wanted === 'on' || wanted === 'off') {
+        if (!isOwner(msg.from?.id)) {
+          await say("Only the bot's owner can switch auto-deploy on or off.");
+          return;
+        }
+        setAutoDeploy(wanted === 'on', senderLabel(senderOf(msg)), chatId, threadIdOf(msg));
+        await say(
+          wanted === 'on'
+            ? "🟩 Auto-deploy is on. I may now deploy pull requests I merged into main, after the server's own checks (tests, dry start, health check with automatic rollback). Each one is reported here in one message. /autodeploy off stops it."
+            : '🟥 Auto-deploy is off. Deploys go through /deploy by the owner again.',
+        );
+        return;
+      }
+      await say(describeAutoDeploy());
       return;
     }
 
