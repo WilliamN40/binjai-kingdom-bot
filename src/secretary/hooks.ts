@@ -184,6 +184,19 @@ export function menuCommands(chatId: number, builtIn: HookCommand[]): HookComman
   return menu;
 }
 
+/**
+ * Built-in commands a hook may take over by listing the same command (e.g. a hook drawing /usage
+ * as a picture). Only read-only reports: anything that changes settings, secrets, hooks or
+ * deploys always stays with the bot.
+ */
+export const HOOK_OVERRIDABLE_COMMANDS: ReadonlySet<string> = new Set(['usage']);
+
+/** The enabled hook that has taken over this built-in command, if any. */
+export function hookTakingOverCommand(chatId: number, command: string): Hook | undefined {
+  if (!HOOK_OVERRIDABLE_COMMANDS.has(command)) return undefined;
+  return load(chatId).find((hook) => hook.enabled && (hook.commands ?? []).some((c) => c.command === command));
+}
+
 /** True when any enabled hook of the group adds a command to the menu. */
 export function hasHookCommands(chatId: number): boolean {
   return load(chatId).some((hook) => hook.enabled && (hook.commands?.length ?? 0) > 0);
