@@ -102,7 +102,7 @@ data/
 │   ├── hooks.json                 which hook scripts are registered and on
 │   ├── mcp.json                   the group's MCP servers
 │   ├── media.jsonl                file ids of pictures, by message number
-│   ├── usage.jsonl                one line per Claude run
+│   ├── usage.jsonl                one line per Claude run (cost, turns; also msg/thread/ref, skills, tools, failed/blocked, outcome, model, effort, account: names and counts only)
 │   ├── members.json               who has spoken, message counts
 │   └── topics.json                forum topic names
 └── sandbox/group_<id>/            the group's workspace files

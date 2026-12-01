@@ -1,0 +1,126 @@
+/**
+ * What one Claude run did, for the usage log: the skills it opened, the tools it called (with
+ * failed and blocked calls apart), the account, model and effort it ran on, and how it ended.
+ * Only names and counts: never a tool's input or output, a secret or the text of a message.
+ */
+
+export type RunOutcome = 'answered' | 'empty' | 'usage_limit' | 'error' | 'timeout' | 'stopped';
+
+/** The fields a run adds to its usage.jsonl line. All optional: older lines have none of them. */
+export interface RunTraceFields {
+  /** How the run ended. */
+  outcome?: RunOutcome;
+  /** Group skills it opened with the Skill tool, in the order first opened, without the plugin prefix. */
+  skills?: string[];
+  /** Allowed tool calls per tool name (the secretary's own tools without their mcp__secretary__ prefix). */
+  tools?: Record<string, number>;
+  /** Calls per tool name that ran but failed (is_error / a thrown tool). */
+  failed?: Record<string, number>;
+  /** Calls per tool name that the guard or the permission mode refused. */
+  blocked?: Record<string, number>;
+  model?: string;
+  effort?: string;
+  /** Index of the Claude account the run ended on (1, 2, ...), never a token. */
+  account?: number;
+}
+
+const SKILL_PREFIX = /^group-skills:/;
+const MAX_TOOL_NAME = 80;
+
+function bump(map: Map<string, number>, name: string): void {
+  const key = name.slice(0, MAX_TOOL_NAME);
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function record(map: Map<string, number>): Record<string, number> | undefined {
+  if (!map.size) return undefined;
+  return Object.fromEntries([...map.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])));
+}
+
+export class RunTrace {
+  private readonly skillNames: string[] = [];
+  private readonly toolCounts = new Map<string, number>();
+  private readonly failedCounts = new Map<string, number>();
+  private readonly blockedCounts = new Map<string, number>();
+  /** tool_use ids already counted as failed or blocked, so two hook events never count one call twice. */
+  private readonly settled = new Set<string>();
+  model?: string;
+  effort?: string;
+  account?: number;
+  /** Answers that actually went out with text in them (an empty final answer posts nothing). */
+  postedAnswers = 0;
+  /** Set by the run once it is known (collectAnswers), kept even when the run then fails. */
+  turns?: number;
+  costUsd?: number;
+
+  /** A tool call the guard let through. */
+  allowed(toolName: string, input?: Record<string, unknown>): void {
+    bump(this.toolCounts, toolName);
+    if (toolName === 'Skill' && input && typeof input.skill === 'string') {
+      const name = input.skill.replace(SKILL_PREFIX, '').slice(0, MAX_TOOL_NAME);
+      if (name && !this.skillNames.includes(name)) this.skillNames.push(name);
+    }
+  }
+
+  /** A tool call that was refused before it ran. */
+  blocked(toolName: string, toolUseId?: string): void {
+    if (toolUseId) {
+      if (this.settled.has(toolUseId)) return;
+      this.settled.add(toolUseId);
+    }
+    bump(this.blockedCounts, toolName);
+  }
+
+  /** A tool call that ran and came back as an error. */
+  failed(toolName: string, toolUseId?: string): void {
+    if (toolUseId) {
+      if (this.settled.has(toolUseId)) return;
+      this.settled.add(toolUseId);
+    }
+    bump(this.failedCounts, toolName);
+  }
+
+  get skills(): string[] {
+    return [...this.skillNames];
+  }
+
+  /** The usage-log fields for this run, leaving out whatever is empty. */
+  fields(outcome: RunOutcome): RunTraceFields {
+    const out: RunTraceFields = { outcome };
+    if (this.skillNames.length) out.skills = [...this.skillNames];
+    const tools = record(this.toolCounts);
+    if (tools) out.tools = tools;
+    const failed = record(this.failedCounts);
+    if (failed) out.failed = failed;
+    const blocked = record(this.blockedCounts);
+    if (blocked) out.blocked = blocked;
+    if (this.model) out.model = this.model;
+    if (this.effort) out.effort = this.effort;
+    if (this.account !== undefined) out.account = this.account;
+    return out;
+  }
+}
+
+/** True when a tool's response says it failed (an MCP CallToolResult with isError). */
+export function isErrorResponse(response: unknown): boolean {
+  return !!response && typeof response === 'object' && (response as { isError?: unknown }).isError === true;
+}
+
+/**
+ * How a run that threw ended, from its error and its abort signal. A /stop and the time limit
+ * both abort; the time limit's reason (or message) says "too long".
+ */
+export function failureOutcome(error: unknown, aborted: boolean): RunOutcome {
+  const name = (error as Error | undefined)?.name;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (name === 'PlanLimitError') return 'usage_limit';
+  if (/too long/i.test(message)) return 'timeout';
+  if (aborted) return 'stopped';
+  return 'error';
+}
+
+/** How a run that finished ended: with something posted, or with nothing to say. */
+export function successOutcome(trace: RunTrace | undefined, text?: string): RunOutcome {
+  if (trace && trace.postedAnswers > 0) return 'answered';
+  return text && text.trim() ? 'answered' : 'empty';
+}

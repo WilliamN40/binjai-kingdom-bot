@@ -57,7 +57,8 @@ import { createJobQueue } from './job-queue.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { busyPrivateChats } from '../claude/request-queue.js';
 import { clearSandbox, readSandboxFile, runInSandbox, sandboxEnabled, sandboxMachineAction, uploadToSandbox } from './sandbox.js';
-import { formatUsage, logUsage } from './usage.js';
+import { formatUsage, logUsage, usageOfFailure, usageOfRun, type UsageBase } from './usage.js';
+import { RunTrace } from './run-trace.js';
 import { forgetSecrets, listSecrets, migrateSecrets, removeSecret, setSecret } from './secrets.js';
 import { describeSchedule, forgetSchedules, listSchedules, type Schedule } from './schedule.js';
 import {
@@ -810,6 +811,16 @@ async function answer(
   const linkToRun = (messageId: number) => steering.link(chatId, messageId, steerTarget);
   // Jobs this answer starts: the message announcing them also leads to them.
   const startedJobs: string[] = [];
+  // What the run does, for its usage line, kept here so a failed run is logged too.
+  const trace = new RunTrace();
+  const runStarted = Date.now();
+  const usageBase: UsageBase = {
+    kind: ask.viaHook ? 'hook' : 'ask',
+    userId: msg.from?.id,
+    name: ask.viaHook ?? senderOf(msg).name,
+    msg: msg.message_id,
+    thread: msg.is_topic_message ? msg.message_thread_id : undefined,
+  };
   // Set when this run passes its question to another run, which then owns the ✍ mark on it.
   let passedOn = false;
 
@@ -917,6 +928,7 @@ async function answer(
           // A hook's message is not a person's request to route elsewhere.
           passOn: ask.viaHook ? undefined : passOn,
           handBack: handBackFor(api, me, group, steerTarget, ask.question),
+          trace,
         },
         entry.controller,
       ),
@@ -924,15 +936,7 @@ async function answer(
 
     stopTyping();
     noteAnswerOutcome(api, true);
-    logUsage(chatId, {
-      t: new Date().toISOString(),
-      kind: ask.viaHook ? 'hook' : 'ask',
-      userId: msg.from?.id,
-      name: ask.viaHook ?? senderOf(msg).name,
-      costUsd: result.costUsd ?? 0,
-      seconds: Math.round(result.durationMs / 1000),
-      turns: result.turns ?? 0,
-    });
+    logUsage(chatId, usageOfRun(usageBase, result));
 
     const cost = result.costUsd !== undefined ? ` $${result.costUsd.toFixed(4)}` : '';
     console.log(
@@ -940,6 +944,7 @@ async function answer(
     );
   } catch (error) {
     stopTyping();
+    logUsage(chatId, usageOfFailure(usageBase, trace, error, entry.controller.signal.aborted, runStarted));
     const reason = error instanceof Error ? error.message : 'unknown error';
     // Out of Claude usage: everyone is told why, so the owner gets no failure alert for it.
     const outOfUsage = (error as Error)?.name === 'PlanLimitError';
@@ -1135,6 +1140,9 @@ async function runJob(job: JobSpec): Promise<void> {
   // Set when it ran out of Claude usage and goes back in line (after the cleanup below).
   let requeue: JobSpec | undefined;
   console.log(`[Jobs] ${chatId}: started ${id} "${title}" for ${job.asker}`);
+  const trace = new RunTrace();
+  const runStarted = Date.now();
+  const usageBase: UsageBase = { kind: 'job', userId: job.askerId, name: job.askerName, msg: job.replyTo, thread: job.threadId, ref: id };
   try {
     const result = await askSecretary(
       {
@@ -1157,6 +1165,7 @@ async function runJob(job: JobSpec): Promise<void> {
         inbox,
         steer: steerTarget,
         handBack: handBackFor(api, me, group, steerTarget, title),
+        trace,
         onAnswer: async (answerText, index) => {
           // A further answer is for something sent just as the job finished.
           const text = `🧰 ${title}${index ? ' (follow-up)' : ''}\n${answerText}`;
@@ -1166,17 +1175,10 @@ async function runJob(job: JobSpec): Promise<void> {
       },
       entry.controller,
     );
-    logUsage(chatId, {
-      t: new Date().toISOString(),
-      kind: 'job',
-      userId: job.askerId,
-      name: job.askerName,
-      costUsd: result.costUsd ?? 0,
-      seconds: Math.round(result.durationMs / 1000),
-      turns: result.turns ?? 0,
-    });
+    logUsage(chatId, usageOfRun(usageBase, result));
     console.log(`[Jobs] ${chatId}: ${id} done (${Math.round(result.durationMs / 1000)}s, ${result.turns ?? '?'} turns)`);
   } catch (error) {
+    logUsage(chatId, usageOfFailure(usageBase, trace, error, entry.controller.signal.aborted, runStarted));
     const reason = (error as Error).message;
     const timedOut = /too long/.test(reason);
     const stopped = entry.controller.signal.aborted && !timedOut;
@@ -1851,6 +1853,9 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
 
     const stopTyping = startTyping(api, target);
     inFlight++;
+    const trace = new RunTrace();
+    const runStarted = Date.now();
+    const usageBase: UsageBase = { kind: 'task', name: schedule.text.slice(0, 40), thread: schedule.threadId, ref: schedule.id };
     try {
       const result = await answerSlots.run(() =>
         askSecretary({
@@ -1873,22 +1878,17 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
           viewImage: imageViewer(api, chatId),
           fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
           telegramCall: telegramCaller(api, me, chatId, target.threadId, schedule.topic, `scheduled task ${schedule.id}`),
+          trace,
         }),
       );
       stopTyping();
       const sent = result.text ? await post(result.text) : undefined;
       if (sent) recordBotMessage(me, sent, result.text, `scheduled task ${schedule.id} set by ${schedule.createdBy}`, schedule.topic);
-      logUsage(chatId, {
-        t: new Date().toISOString(),
-        kind: 'task',
-        name: schedule.text.slice(0, 40),
-        costUsd: result.costUsd ?? 0,
-        seconds: Math.round(result.durationMs / 1000),
-        turns: result.turns ?? 0,
-      });
+      logUsage(chatId, usageOfRun(usageBase, result));
       console.log(`[Schedule] Ran task ${schedule.id} in ${chatId} (${(result.durationMs / 1000).toFixed(1)}s)`);
     } catch (error) {
       stopTyping();
+      logUsage(chatId, usageOfFailure(usageBase, trace, error, false, runStarted));
       console.error(`[Schedule] Task ${schedule.id} in ${chatId} failed:`, (error as Error).message);
       const repeats = Boolean(schedule.cron || schedule.everySeconds);
       const next = repeats ? ' It runs again at its next time.' : ' It was a one-off: ask me to finish it.';

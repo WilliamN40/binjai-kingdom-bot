@@ -1835,6 +1835,11 @@
             <h3>Several Claude Accounts</h3>
             <p>Add more Claude tokens and each run starts on the account with the most room. One that hits its 5-hour or weekly limit is skipped until it resets, and background jobs wait or continue instead of failing. /usage shows every account.</p>
           </div>
+          <div class="feature-card" data-category="session">
+            <div class="feature-icon">🧾</div>
+            <h3>Run Log</h3>
+            <p>Every answer, scheduled task and background job leaves one line in the group's usage.jsonl: which skills it opened, how often it called each tool (failed and blocked calls apart), the account, model and effort, and how it ended (answered, empty, out of usage, timed out, stopped or failed). Names and counts only, never message text or secrets, so the workspace can see which skills help and which tools keep failing.</p>
+          </div>
           <div class="feature-card" data-category="core">
             <div class="feature-icon">🎯</div>
             <h3>Hook Filters</h3>

@@ -56,6 +56,7 @@ import { listSecrets } from './secrets.js';
 import { recordRateLimit } from './plan-limits.js';
 import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
+import { isErrorResponse, RunTrace } from './run-trace.js';
 import { RunInbox, userMessage, type SteerTarget } from './steering.js';
 import { accountEnv, allLimitedMessage, isLimitText, noteLimitHit, pickAccount, PlanLimitError } from './accounts.js';
 
@@ -129,6 +130,8 @@ export interface AskParams {
   background?: boolean;
   /** Overrides for longer runs (background jobs). */
   timeoutMs?: number;
+  /** Collects what the run does for the usage log; the caller keeps it, so it is there even when the run fails. */
+  trace?: RunTrace;
   maxTurns?: number;
   /** Calls any Telegram Bot API method for this group (chat forced to it); rights are checked by the tool. */
   telegramCall?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
@@ -164,6 +167,8 @@ export interface AskParams {
 export interface AskResult {
   text: string;
   toolsUsed: string[];
+  /** Skills, tool counts, account, model and effort of the run (see run-trace.ts). */
+  trace: RunTrace;
   costUsd?: number;
   turns?: number;
   durationMs: number;
@@ -1121,6 +1126,7 @@ export function buildSecretaryOptions(
   groupSkills?: GroupSkills,
 ): Options {
   const { group } = params;
+  const trace = params.trace ?? new RunTrace();
   // Claude starts in the group folder, so it has to exist even before anything was recorded.
   ensureGroupDir(group.chatId);
   const root = groupDir(group.chatId);
@@ -1148,10 +1154,13 @@ export function buildSecretaryOptions(
           mcpServers: groupMcpNames,
           skills: groupSkills?.names,
         });
+        const toolName = input.tool_name.replace(SECRETARY_TOOL_PREFIX, '');
         if (decision.allowed) {
-          toolsUsed.push(input.tool_name.replace(SECRETARY_TOOL_PREFIX, ''));
+          toolsUsed.push(toolName);
+          trace.allowed(toolName, (input.tool_input ?? {}) as Record<string, unknown>);
           return { continue: true };
         }
+        trace.blocked(toolName, input.tool_use_id);
         console.warn(`[Secretary] Blocked ${input.tool_name} in group ${group.chatId}: ${decision.reason}`);
         return {
           hookSpecificOutput: {
@@ -1160,6 +1169,22 @@ export function buildSecretaryOptions(
             permissionDecisionReason: decision.reason,
           },
         };
+      },
+    ],
+  };
+
+  // Failed and refused calls, by tool name, for the usage log (names and counts only).
+  const traceHook: HookCallbackMatcher = {
+    hooks: [
+      async (input) => {
+        if (input.hook_event_name === 'PostToolUse') {
+          if (isErrorResponse(input.tool_response)) trace.failed(input.tool_name.replace(SECRETARY_TOOL_PREFIX, ''), input.tool_use_id);
+        } else if (input.hook_event_name === 'PostToolUseFailure') {
+          if (!input.is_interrupt) trace.failed(input.tool_name.replace(SECRETARY_TOOL_PREFIX, ''), input.tool_use_id);
+        } else if (input.hook_event_name === 'PermissionDenied') {
+          trace.blocked(input.tool_name.replace(SECRETARY_TOOL_PREFIX, ''), input.tool_use_id);
+        }
+        return { continue: true };
       },
     ],
   };
@@ -1182,16 +1207,26 @@ export function buildSecretaryOptions(
     ],
   };
 
+  const model = params.model || group.model || config.SECRETARY_MODEL || config.CLAUDE_MODEL;
+  const effort = params.effort ?? group.effort ?? config.SECRETARY_EFFORT;
+  trace.model = model || undefined;
+  trace.effort = effort || undefined;
+
   return {
     cwd: root,
-    model: params.model || group.model || config.SECRETARY_MODEL || config.CLAUDE_MODEL,
-    effort: params.effort ?? group.effort ?? config.SECRETARY_EFFORT,
+    model,
+    effort,
     systemPrompt: buildSystemPrompt(group, params.botName),
     tools: builtinTools,
     allowedTools: [...builtinTools, ...ownToolNames, ...groupMcpNames.map((name) => `mcp__${name}`)],
     // Anything not explicitly allowed above is refused instead of prompting.
     permissionMode: 'dontAsk',
-    hooks: { PreToolUse: [guardHook], PostToolUse: [activityHook] },
+    hooks: {
+      PreToolUse: [guardHook],
+      PostToolUse: [activityHook, traceHook],
+      PostToolUseFailure: [traceHook],
+      PermissionDenied: [traceHook],
+    },
     mcpServers: { ...groupMcp, secretary: server },
     strictMcpConfig: true,
     // No CLAUDE.md, settings files or other plugins: the prompt above is the whole configuration.
@@ -1215,6 +1250,7 @@ export function buildSecretaryOptions(
 export async function askSecretary(params: AskParams, abortController = new AbortController()): Promise<AskResult> {
   const started = Date.now();
   const toolsUsed: string[] = [];
+  const trace = params.trace ?? new RunTrace();
   // Listed among the group's running work for as long as it runs, so the other runs can see it.
   const workId = startWork(params.group.chatId, {
     kind: params.background ? 'background job' : params.scheduled ? 'scheduled task' : 'answer',
@@ -1222,7 +1258,7 @@ export async function askSecretary(params: AskParams, abortController = new Abor
     request: params.question,
     steer: params.steer,
   });
-  params = { ...params, workId };
+  params = { ...params, workId, trace };
   try {
     return await runSecretary(params, abortController, started, toolsUsed);
   } finally {
@@ -1267,7 +1303,8 @@ async function runSecretary(
         priority: params.background || params.scheduled ? 'background' : 'interactive',
       })
     : undefined;
-  const options = buildSecretaryOptions(params, abortController, toolsUsed, groupSkills);
+  const trace = params.trace ?? new RunTrace();
+  const options = buildSecretaryOptions({ ...params, trace }, abortController, toolsUsed, groupSkills);
 
   const inbox = params.inbox ?? new RunInbox();
   const question = () => userMessage(buildPrompt(params), params.images ?? []);
@@ -1279,6 +1316,7 @@ async function runSecretary(
     // After posting through the telegram tool (a poll, buttons, a reaction) there may be nothing
     // left to say; a further answer with nothing in it is simply not posted.
     const final = text.trim() || (index === 0 && !toolsUsed.includes('telegram') ? 'I have nothing to say to that.' : '');
+    if (final) trace.postedAnswers++;
     if (params.onAnswer) {
       if (final) await params.onAnswer(final, index);
     } else if (final) {
@@ -1296,9 +1334,10 @@ async function runSecretary(
       if (tried.size === 0) inbox.start(question());
       else inbox.reopen(question());
       tried.add(account.index);
+      trace.account = account.index;
       try {
         const response = query({ prompt: inbox, options: { ...options, env: accountEnv(options.env ?? subprocessEnv(), account) } });
-        outcome = await collectAnswers(response, inbox, onAnswer, account.index);
+        outcome = await collectAnswers(response, inbox, onAnswer, account.index, trace);
         break;
       } catch (error) {
         if (abortController.signal.aborted || !(error instanceof PlanLimitError)) throw error;
@@ -1324,6 +1363,7 @@ async function runSecretary(
   return {
     text: answers.join('\n\n'),
     toolsUsed,
+    trace,
     costUsd: outcome.costUsd,
     turns: outcome.turns,
     durationMs: Date.now() - started,
@@ -1356,6 +1396,8 @@ export async function collectAnswers(
   onAnswer: (text: string, index: number) => Promise<void>,
   /** The Claude account the run is on, for its plan-limit readings. */
   account = 1,
+  /** Gets the turns and cost as they come, so a run that fails later still has them. */
+  trace?: RunTrace,
 ): Promise<CollectedRun> {
   let lastAssistantText = '';
   let answers = 0;
@@ -1385,6 +1427,10 @@ export async function collectAnswers(
         // The total is for the whole session on some versions and per turn on others.
         if (message.total_cost_usd !== undefined) {
           costUsd = message.total_cost_usd >= (costUsd ?? 0) ? message.total_cost_usd : (costUsd ?? 0) + message.total_cost_usd;
+        }
+        if (trace) {
+          trace.turns = turns;
+          trace.costUsd = costUsd;
         }
         // A "success" can carry an error (a reached plan limit arrives that way): never post it as an answer.
         const errorText =
