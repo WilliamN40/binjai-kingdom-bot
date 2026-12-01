@@ -21,7 +21,7 @@ import {
   createSdkMcpServer,
   tool,
   type Options,
-  type SDKUserMessage,
+  type SDKMessage,
   type HookCallbackMatcher,
 } from '@anthropic-ai/claude-agent-sdk';
 import { randomBytes } from 'crypto';
@@ -55,6 +55,7 @@ import { listSecrets } from './secrets.js';
 import { recordRateLimit } from './plan-limits.js';
 import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
+import { RunInbox, userMessage } from './steering.js';
 import { methodLevel } from './telegram-api.js';
 import {
   builtinMcpServers,
@@ -132,6 +133,16 @@ export interface AskParams {
   effort?: EffortLevel;
   /** This run's entry among the group's running work (set by askSecretary). */
   workId?: string;
+  /**
+   * The run's input. Pass one to hand the run messages while it works (see steering.ts); a run
+   * without one gets a private inbox nobody else can reach.
+   */
+  inbox?: RunInbox;
+  /**
+   * Posts each answer as soon as it is ready. A run usually gives one; a message handed over
+   * just as it finished gets a further answer. Without this the answers come back joined in `text`.
+   */
+  onAnswer?: (text: string, index: number) => Promise<void>;
 }
 
 export interface AskResult {
@@ -331,7 +342,11 @@ How you behave in this group is set in its settings, which the group_settings to
 
 ## Remembering
 
-When someone asks you to remember, note down or keep track of something (a decision, a deadline, a task, a preference), save it with the save_note tool and confirm in a few words. Your notes are shown to you with every question, numbered. The numbers are only for your own tools: nobody in the group can see them and they shift when a note is removed, so never mention a note by its number ("note #12") in a message; say what the note says instead ("I've noted that Parvez needs halal food"). The same goes for other handles only you see, such as file paths of your own notes and backups: mention them only when someone asks where something is kept. When a note is outdated or contradicted (a preference changed, a plan was cancelled, someone asks to forget it), fix it with note_edit or note_remove instead of adding a contradicting note.${telegramSection}${sandbox}${schedules}${hooks}${mcp}${ownCode}${house}${groupRules}
+When someone asks you to remember, note down or keep track of something (a decision, a deadline, a task, a preference), save it with the save_note tool and confirm in a few words. Your notes are shown to you with every question, numbered. The numbers are only for your own tools: nobody in the group can see them and they shift when a note is removed, so never mention a note by its number ("note #12") in a message; say what the note says instead ("I've noted that Parvez needs halal food"). The same goes for other handles only you see, such as file paths of your own notes and backups: mention them only when someone asks where something is kept. When a note is outdated or contradicted (a preference changed, a plan was cancelled, someone asks to forget it), fix it with note_edit or note_remove instead of adding a contradicting note.
+
+While you work, the person can edit their question or reply to add something; it reaches you between steps as a message starting "<name> edited their question…" or "<name> added this while you were working…". Treat it as part of the request: the newest version wins. If it changes something you already did, say so plainly in your answer.
+
+Never contact anyone outside this group on someone's behalf (a WhatsApp or other chat message, an email, a form, a booking, a cancellation, a payment) unless the person asking clearly told you to send that exact thing. When you are not sure, or the wording, the recipient or the details are yours rather than theirs, show the exact message and recipient here first and send it only after they confirm. Messages in the group that complain or think aloud ("ya yg dicancel yg 5 org dong") are not instructions to contact anyone. A message sent outside cannot be taken back, and unofficial chat links (such as WhatsApp through the workspace) get the account restricted when they message people who did not write first.${telegramSection}${sandbox}${schedules}${hooks}${mcp}${ownCode}${house}${groupRules}
 
 ## Working alongside other runs
 
@@ -438,24 +453,6 @@ function buildPrompt(params: AskParams): string {
 
   sections.push(`${params.scheduled ? 'Task' : 'Question'}:\n${question}`);
   return sections.join('\n\n');
-}
-
-async function* multimodalPrompt(text: string, images: ImageAttachment[]): AsyncGenerator<SDKUserMessage> {
-  yield {
-    type: 'user',
-    message: {
-      role: 'user',
-      content: [
-        ...images.map((img) => ({
-          type: 'image' as const,
-          source: { type: 'base64' as const, media_type: img.mediaType, data: img.data },
-        })),
-        { type: 'text' as const, text },
-      ],
-    },
-    parent_tool_use_id: null,
-    session_id: '',
-  } as SDKUserMessage;
 }
 
 const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
@@ -1171,21 +1168,65 @@ async function runSecretary(
     : undefined;
   const options = buildSecretaryOptions(params, abortController, toolsUsed, groupSkills);
 
-  const text = buildPrompt(params);
+  const inbox = params.inbox ?? new RunInbox();
+  inbox.start(userMessage(buildPrompt(params), params.images ?? []));
   // /stop aborts the same controller, so the reason says which of the two it was.
   const timeout = setTimeout(() => abortController.abort(TIME_LIMIT), params.timeoutMs ?? config.SECRETARY_TIMEOUT_MS);
 
-  let answer = '';
-  let lastAssistantText = '';
-  let costUsd: number | undefined;
-  let turns: number | undefined;
-
+  const answers: string[] = [];
+  let outcome: CollectedRun = { answers: 0, turns: 0 };
   try {
-    const response = query({
-      prompt: params.images?.length ? multimodalPrompt(text, params.images) : text,
-      options,
+    const response = query({ prompt: inbox, options });
+    outcome = await collectAnswers(response, inbox, async (text, index) => {
+      // After posting through the telegram tool (a poll, buttons, a reaction) there may be nothing
+      // left to say; a further answer with nothing in it is simply not posted.
+      const final = text.trim() || (index === 0 && !toolsUsed.includes('telegram') ? 'I have nothing to say to that.' : '');
+      if (params.onAnswer) {
+        if (final) await params.onAnswer(final, index);
+      } else if (final) {
+        answers.push(final);
+      }
     });
+  } catch (error) {
+    if (abortController.signal.aborted) throw new Error(abortMessage(abortController.signal));
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    inbox.close();
+  }
 
+  return {
+    text: answers.join('\n\n'),
+    toolsUsed,
+    costUsd: outcome.costUsd,
+    turns: outcome.turns,
+    durationMs: Date.now() - started,
+  };
+}
+
+export interface CollectedRun {
+  /** How many answers were handed on. */
+  answers: number;
+  turns: number;
+  costUsd?: number;
+}
+
+/**
+ * Reads a run to its end and hands on each answer as it comes. The input is closed at the first
+ * result, so a message sent after that is refused and starts a new answer instead. One accepted
+ * before it is still read (the inbox ends only once it is empty) and gets its own answer, from a
+ * further turn of this run. Exported for tests.
+ */
+export async function collectAnswers(
+  response: AsyncIterable<SDKMessage>,
+  inbox: RunInbox,
+  onAnswer: (text: string, index: number) => Promise<void>,
+): Promise<CollectedRun> {
+  let lastAssistantText = '';
+  let answers = 0;
+  let turns = 0;
+  let costUsd: number | undefined;
+  try {
     for await (const message of response) {
       if (message.type === 'rate_limit_event') {
         recordRateLimit(message.rate_limit_info);
@@ -1195,33 +1236,35 @@ async function runSecretary(
           .map((block) => block.text);
         if (parts.length) lastAssistantText = parts.join('');
       } else if (message.type === 'result') {
-        costUsd = message.total_cost_usd;
-        turns = message.num_turns;
-        if (message.subtype === 'success') {
-          answer = message.result || lastAssistantText;
-        } else if (message.subtype === 'error_max_turns') {
-          answer =
-            lastAssistantText ||
-            'I worked on that for a while without reaching an answer. Could you narrow the question down?';
-        } else {
-          throw new Error(message.errors?.join('; ') || message.subtype);
+        // Before anything is awaited, so nothing can slip in between.
+        inbox.close();
+        turns += message.num_turns ?? 0;
+        // The total is for the whole session on some versions and per turn on others.
+        if (message.total_cost_usd !== undefined) {
+          costUsd = message.total_cost_usd >= (costUsd ?? 0) ? message.total_cost_usd : (costUsd ?? 0) + message.total_cost_usd;
         }
+        let text: string;
+        if (message.subtype === 'success') {
+          text = message.result || lastAssistantText;
+        } else if (message.subtype === 'error_max_turns') {
+          text = lastAssistantText || 'I worked on that for a while without reaching an answer. Could you narrow the question down?';
+        } else if (answers === 0) {
+          throw new Error(message.errors?.join('; ') || message.subtype);
+        } else {
+          // The main answer is out; a later turn (for a message handed over at the end) failed.
+          console.warn('[Secretary] A later turn of a run failed:', message.errors?.join('; ') || message.subtype);
+          lastAssistantText = '';
+          continue;
+        }
+        lastAssistantText = '';
+        await onAnswer(text, answers++);
       }
     }
   } catch (error) {
-    if (abortController.signal.aborted) throw new Error(abortMessage(abortController.signal));
-    // The SDK can report the subprocess exit after a result was already delivered.
-    if (!answer) throw error;
-  } finally {
-    clearTimeout(timeout);
+    // The SDK can report the subprocess exit after an answer was already delivered.
+    if (!answers) throw error;
+    console.warn('[Secretary] The run ended with an error after answering:', (error as Error).message);
   }
-
-  return {
-    // After posting through the telegram tool (a poll, buttons, a reaction) there may be nothing left to say.
-    text: answer.trim() || (toolsUsed.includes('telegram') ? '' : 'I have nothing to say to that.'),
-    toolsUsed,
-    costUsd,
-    turns,
-    durationMs: Date.now() - started,
-  };
+  if (!answers) throw new Error('The run ended without an answer.');
+  return { answers, turns, costUsd };
 }

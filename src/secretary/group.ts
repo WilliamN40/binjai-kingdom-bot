@@ -86,6 +86,7 @@ import {
   transcriptStats,
 } from './transcript.js';
 import { detectTrigger } from './trigger.js';
+import { RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
 
 /** Messages older than this are still recorded (Telegram replays them after downtime) but not answered. */
 const ANSWER_MAX_AGE_SECONDS = 300;
@@ -165,6 +166,9 @@ interface RunningAnswer {
   controller: AbortController;
 }
 const running = new Map<number, Set<RunningAnswer>>();
+
+/** Which messages lead to which running answer or job, for edits and replies sent while it works (see steering.ts). */
+const steering = new SteerRegistry();
 
 function botLabel(me: BotFullInfo): string {
   return `${config.BOT_NAME} (@${me.username})`;
@@ -444,8 +448,11 @@ function recordBotMessage(me: BotFullInfo, sent: Message, text: string, context:
   appendTranscript(sent.chat.id, new Date(sent.date * 1000), body, topic);
 }
 
-/** Lets the secretary post a file from its workspace into the conversation it is answering. */
-function fileSender(api: Api, me: BotFullInfo, target: Target, topic: string | undefined) {
+/**
+ * Lets the secretary post a file from its workspace into the conversation it is answering.
+ * `onSent` hears of each message posted (so replies to it can reach the run).
+ */
+function fileSender(api: Api, me: BotFullInfo, target: Target, topic: string | undefined, onSent?: (messageId: number) => void) {
   return async (data: Buffer, fileName: string, caption?: string): Promise<void> => {
     const options = {
       caption,
@@ -460,6 +467,7 @@ function fileSender(api: Api, me: BotFullInfo, target: Target, topic: string | u
       try {
         const sent = await api.sendPhoto(target.chatId, new InputFile(data, fileName), options);
         recordBotMessage(me, sent, `[photo]${caption ? ` ${caption}` : ''}`, 'sent a photo', topic);
+        onSent?.(sent.message_id);
         return;
       } catch (error) {
         if (!(error instanceof GrammyError) || error.error_code !== 400) throw error;
@@ -467,6 +475,7 @@ function fileSender(api: Api, me: BotFullInfo, target: Target, topic: string | u
     }
     const sent = await api.sendDocument(target.chatId, new InputFile(data, fileName), options);
     recordBotMessage(me, sent, `[file: ${fileName}]${caption ? ` ${caption}` : ''}`, 'sent a file', topic);
+    onSent?.(sent.message_id);
   };
 }
 
@@ -502,7 +511,16 @@ export function takeChosenReaction(chatId: number, messageId: number): boolean {
   return chosenReactions.delete(`${chatId}:${messageId}`);
 }
 
-function telegramCaller(api: Api, me: BotFullInfo, chatId: number, threadId: number | undefined, topic: string | undefined, label: string) {
+function telegramCaller(
+  api: Api,
+  me: BotFullInfo,
+  chatId: number,
+  threadId: number | undefined,
+  topic: string | undefined,
+  label: string,
+  /** Hears of each message posted or edited in this group (so replies to it can reach the run). */
+  onSent?: (messageId: number) => void,
+) {
   return async (method: string, params: Record<string, unknown>): Promise<unknown> => {
     const payload = await prepareCall(method, params, { chatId, threadId }, (file) => readSandboxFile(chatId, sandboxUidFor(chatId), file));
     const result = await callTelegram(api, method, payload);
@@ -531,6 +549,7 @@ function telegramCaller(api: Api, me: BotFullInfo, chatId: number, threadId: num
       // Recorded under the topic it actually landed in, which may differ from the conversation's.
       if (sent.chat?.id === chatId && method !== 'forwardMessage') {
         recordBotMessage(me, sent as unknown as Message, body, `${label} via ${method}`, topicOf(sent as unknown as Message) ?? topic);
+        onSent?.(sent.message_id);
       }
     }
     console.log(`[Telegram] ${chatId} ${label}: ${method}`);
@@ -684,6 +703,31 @@ async function answer(
   running.set(chatId, active);
   active.add(entry);
 
+  // Edits of the question and replies to it or to the run's own posts reach the run while it
+  // works. What was added is also kept with the pending question, so a restart keeps it.
+  const inbox = new RunInbox();
+  const additions: string[] = [];
+  const steerTarget: SteerTarget = {
+    kind: 'answer',
+    // A hook-originated run answers to nobody in particular: only managers may steer it.
+    askerId: ask.viaHook ? undefined : msg.from?.id,
+    questionId: msg.message_id,
+    steered: [],
+    deliver: (compose, images) => {
+      const text = compose(false);
+      if (!inbox.push(text, images)) return false;
+      additions.push(text);
+      savePending(msg, topic, { ...ask, question: [ask.question, ...additions].join('\n\n') }, attempt);
+      return true;
+    },
+    isOpen: () => inbox.isOpen,
+    closedAt: () => inbox.closedAt,
+  };
+  steering.link(chatId, msg.message_id, steerTarget);
+  const linkToRun = (messageId: number) => steering.link(chatId, messageId, steerTarget);
+  // Jobs this answer starts: the message announcing them also leads to them.
+  const startedJobs: string[] = [];
+
   try {
     const replied =
       ask.ignoreReply || msg.reply_to_message?.forum_topic_created ? undefined : (msg.reply_to_message as Message | undefined);
@@ -700,6 +744,29 @@ async function answer(
     context.push(...attachments.notes);
     const question = context.length ? `${ask.question}\n\n(${context.join(' ')})` : ask.question;
 
+    // In another topic: a real reply if Telegram allows it, otherwise a line linking to the question.
+    const post = async (text: string): Promise<void> => {
+      let sent = moved ? await sendAcrossTopics(api, target, msg, text) : undefined;
+      if (!sent) {
+        const linkBase = messageLinkBase(group);
+        const origin = `${senderOf(msg).name}, #${topic ?? GENERAL_TOPIC}`;
+        sent = await sendFormatted(api, target, moved ? `↪️ ${linkBase ? `[${origin}](${linkBase}/${msg.message_id})` : origin}\n${text}` : text);
+      }
+      if (!sent) return;
+      recordBotMessage(me, sent, text, `reply to msg ${msg.message_id} by ${senderOf(msg).name}`, answerTopic);
+      for (const jobId of startedJobs) linkToJob(chatId, jobId, sent.message_id);
+    };
+    const startJob = ask.viaHook
+      ? undefined
+      : jobStarter(api, me, group, {
+          asker: senderLabel(senderOf(msg)),
+          askerName: senderOf(msg).name,
+          askerId: msg.from?.id,
+          threadId: target.threadId,
+          replyTo: msg.message_id,
+          topic: answerTopic,
+        });
+
     const result = await answerSlots.run(() =>
       askSecretary(
         {
@@ -713,41 +780,29 @@ async function answer(
           threadId: target.threadId,
           repliedTo: replied ? `[${localTime(new Date(replied.date * 1000)).stamp}] ${formatMessageBody(replied)}` : undefined,
           images: attachments.images.length ? attachments.images : undefined,
-          sendFile: fileSender(api, me, target, answerTopic),
+          sendFile: fileSender(api, me, target, answerTopic, linkToRun),
           viewImage: imageViewer(api, chatId),
           fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
-          telegramCall: telegramCaller(api, me, chatId, target.threadId, answerTopic, `asked by ${senderOf(msg).name}`),
+          telegramCall: telegramCaller(api, me, chatId, target.threadId, answerTopic, `asked by ${senderOf(msg).name}`, linkToRun),
           // A hook-originated run may not start jobs either.
-          startJob: ask.viaHook
-            ? undefined
-            : jobStarter(api, me, group, {
-                asker: senderLabel(senderOf(msg)),
-                askerName: senderOf(msg).name,
-                askerId: msg.from?.id,
-                threadId: target.threadId,
-                replyTo: msg.message_id,
-                topic: answerTopic,
-              }),
+          startJob: startJob
+            ? (instruction, title, effort) => {
+                const started = startJob(instruction, title, effort);
+                startedJobs.push(started.id);
+                return started;
+              }
+            : undefined,
+          inbox,
+          onAnswer: async (text) => {
+            stopTyping();
+            await post(text);
+          },
         },
         entry.controller,
       ),
     );
 
     stopTyping();
-    // In another topic: a real reply if Telegram allows it, otherwise a line linking to the question.
-    let sent = moved && result.text ? await sendAcrossTopics(api, target, msg, result.text) : undefined;
-    if (!sent && result.text) {
-      const linkBase = messageLinkBase(group);
-      const origin = `${senderOf(msg).name}, #${topic ?? GENERAL_TOPIC}`;
-      const text = moved
-        ? `↪️ ${linkBase ? `[${origin}](${linkBase}/${msg.message_id})` : origin}\n${result.text}`
-        : result.text;
-      sent = await sendFormatted(api, target, text);
-    }
-    if (sent) {
-      recordBotMessage(me, sent, result.text, `reply to msg ${msg.message_id} by ${senderOf(msg).name}`, answerTopic);
-    }
-
     noteAnswerOutcome(api, true);
     logUsage(chatId, {
       t: new Date().toISOString(),
@@ -780,20 +835,31 @@ async function answer(
         : 'Sorry, I could not answer that just now. Please try again in a moment.';
     await sendPlain(api, target, friendly).catch(() => {});
   } finally {
+    // From here a message meant for this run starts a new answer (see steerRun).
+    inbox.close();
     active.delete(entry);
     inFlight--;
     // Answered, failed or stopped: either way it is settled and must not be retried.
     clearPending(msg);
-    // Remove the 👀 mark, unless the bot reacted to this message on purpose meanwhile (its
-    // reaction replaced the 👀, and clearing would wipe it).
-    if (!takeChosenReaction(chatId, msg.message_id)) {
-      api.setMessageReaction(chatId, msg.message_id, []).catch((error) => {
-        // "REACTION_EMPTY" only means there was nothing to remove.
-        if (!/REACTION_EMPTY/.test((error as Error).message)) {
-          console.warn(`[Secretary] Could not clear the reaction on msg ${msg.message_id} in ${chatId}:`, (error as Error).message);
-        }
-      });
-    }
+    // Remove the 👀 mark and the ✍ marks on what was added while it worked (see clearMarks).
+    clearMarks(api, chatId, [msg.message_id, ...steerTarget.steered]);
+  }
+}
+
+/**
+ * Clears the bot's "working on it" reactions (👀 on a question, ✍ on what was passed to a run),
+ * except where the bot reacted on purpose meanwhile: that reaction replaced the mark, and
+ * clearing would wipe it.
+ */
+function clearMarks(api: Api, chatId: number, messageIds: number[]): void {
+  for (const messageId of new Set(messageIds)) {
+    if (takeChosenReaction(chatId, messageId)) continue;
+    api.setMessageReaction(chatId, messageId, []).catch((error) => {
+      // "REACTION_EMPTY" only means there was nothing to remove.
+      if (!/REACTION_EMPTY/.test((error as Error).message)) {
+        console.warn(`[Secretary] Could not clear the reaction on msg ${messageId} in ${chatId}:`, (error as Error).message);
+      }
+    });
   }
 }
 
@@ -821,6 +887,8 @@ interface JobSpec {
   state: 'queued' | 'running';
   queuedAt: string;
   startedAt?: string;
+  /** Messages that lead to the job besides its request (the one announcing it), kept for a restart. */
+  steerFrom?: number[];
 }
 
 function jobsDir(): string {
@@ -834,6 +902,62 @@ function saveJob(job: JobSpec): void {
 
 function forgetJob(id: string): void {
   fs.rmSync(path.join(jobsDir(), `${id}.json`), { force: true });
+  // Finished, failed, stopped or dropped: it takes no more messages.
+  const steer = jobSteers.get(id);
+  if (steer && steer.closedAt === undefined) steer.closedAt = Date.now();
+}
+
+/** The input of each running job, for messages sent while it works. */
+const jobInboxes = new Map<string, RunInbox>();
+/** Each job's steer target, from the moment it is accepted (waiting or running) until long after it ends. */
+const jobSteers = new Map<string, { target: SteerTarget; closedAt?: number }>();
+
+/**
+ * A job can be steered while it waits (what is sent is added to its instructions) and while it
+ * runs (it reaches the run at its next step), by its person or a manager.
+ */
+function jobSteerFor(job: JobSpec): SteerTarget {
+  const known = jobSteers.get(job.id);
+  if (known) return known.target;
+  const entry: { target: SteerTarget; closedAt?: number } = {
+    target: {
+      kind: 'job',
+      askerId: job.askerId,
+      questionId: job.replyTo,
+      steered: [],
+      deliver: (compose, images) => {
+        if (entry.closedAt !== undefined) return false;
+        const inbox = jobInboxes.get(job.id);
+        if (inbox) return inbox.push(compose(false), images);
+        const waiting = jobQueue.waiting(job.chatId).find((queued) => queued.id === job.id);
+        if (!waiting) return false;
+        const pictures = images.length ? `\n(${images.length === 1 ? 'A picture was' : 'Pictures were'} attached to that message; get it with fetch_file if you need it.)` : '';
+        waiting.instruction += `\n\n${compose(true)}${pictures}`;
+        saveJob(waiting);
+        return true;
+      },
+      isOpen: () => entry.closedAt === undefined,
+      closedAt: () => entry.closedAt,
+    },
+  };
+  jobSteers.set(job.id, entry);
+  // Ended jobs are dropped from the registry by its own sweep; this map is trimmed the same way.
+  for (const [id, other] of jobSteers) {
+    if (other.closedAt !== undefined && Date.now() - other.closedAt > 15 * 60_000) jobSteers.delete(id);
+  }
+  return entry.target;
+}
+
+/** Lets replies to (and edits of) a message reach a job; remembered on disk while the job waits. */
+function linkToJob(chatId: number, jobId: string, messageId: number): void {
+  const steer = jobSteers.get(jobId);
+  if (!steer || steer.closedAt !== undefined) return;
+  steering.link(chatId, messageId, steer.target);
+  const waiting = jobQueue.waiting(chatId).find((queued) => queued.id === jobId);
+  if (waiting && !waiting.steerFrom?.includes(messageId)) {
+    waiting.steerFrom = [...(waiting.steerFrom ?? []), messageId];
+    saveJob(waiting);
+  }
 }
 
 /** The bot's API handles, known from the first job started or resumed. */
@@ -865,6 +989,11 @@ async function runJob(job: JobSpec): Promise<void> {
   const runningHere = running.get(chatId) ?? new Set<RunningAnswer>();
   running.set(chatId, runningHere);
   runningHere.add(entry);
+  // From now on what is sent to the job reaches the run instead of its instructions.
+  const inbox = new RunInbox();
+  jobInboxes.set(id, inbox);
+  const steerTarget = jobSteerFor(job);
+  const linkHere = (messageId: number) => linkToJob(chatId, id, messageId);
   console.log(`[Jobs] ${chatId}: started ${id} "${title}" for ${job.asker}`);
   try {
     const result = await askSecretary(
@@ -880,18 +1009,20 @@ async function runJob(job: JobSpec): Promise<void> {
         effort: job.effort,
         timeoutMs: JOB_TIMEOUT_MS,
         maxTurns: JOB_MAX_TURNS,
-        sendFile: fileSender(api, me, replyTarget, topic),
+        sendFile: fileSender(api, me, replyTarget, topic, linkHere),
         viewImage: imageViewer(api, chatId),
         fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
-        telegramCall: telegramCaller(api, me, chatId, job.threadId, topic, `job ${id}`),
+        telegramCall: telegramCaller(api, me, chatId, job.threadId, topic, `job ${id}`, linkHere),
+        inbox,
+        onAnswer: async (answerText, index) => {
+          // A further answer is for something sent just as the job finished.
+          const text = `🧰 ${title}${index ? ' (follow-up)' : ''}\n${answerText}`;
+          const sent = await sendFormatted(api, replyTarget, text);
+          if (sent) recordBotMessage(me, sent, text, `background job ${id} for ${job.askerName}`, topic);
+        },
       },
       entry.controller,
     );
-    if (result.text) {
-      const text = `🧰 ${title}\n${result.text}`;
-      const sent = await sendFormatted(api, replyTarget, text);
-      if (sent) recordBotMessage(me, sent, text, `background job ${id} for ${job.askerName}`, topic);
-    }
     logUsage(chatId, {
       t: new Date().toISOString(),
       kind: 'job',
@@ -914,8 +1045,11 @@ async function runJob(job: JobSpec): Promise<void> {
         : `⚠️ The background job "${title}" did not finish: ${reason.slice(0, 300)}`;
     await sendPlain(api, replyTarget, text).catch(() => {});
   } finally {
+    inbox.close();
+    jobInboxes.delete(id);
     runningHere.delete(entry);
     forgetJob(id);
+    clearMarks(api, chatId, steerTarget.steered);
   }
 }
 
@@ -954,6 +1088,9 @@ function jobStarter(api: Api, me: BotFullInfo, group: GroupState, origin: JobOri
       queuedAt: new Date().toISOString(),
     };
     saveJob(job);
+    // Before submitting: a job with room starts at once, and must be steerable from its first step.
+    const steerTarget = jobSteerFor(job);
+    if (job.replyTo) steering.link(job.chatId, job.replyTo, steerTarget);
     try {
       const { state, ahead } = jobQueue.submit(job);
       return { id: job.id, ahead, started: state === 'started' };
@@ -994,12 +1131,71 @@ export function resumeJobs(api: Api, me: BotFullInfo): void {
     fs.rmSync(file, { force: true });
   }
   for (const job of waiting.sort((x, y) => x.queuedAt.localeCompare(y.queuedAt))) {
+    // Its request and the message announcing it still lead to it after the restart.
+    const steerTarget = jobSteerFor(job);
+    for (const messageId of [job.replyTo, ...(job.steerFrom ?? [])]) {
+      if (messageId !== undefined) steering.link(job.chatId, messageId, steerTarget);
+    }
     try {
       jobQueue.submit(job);
     } catch {
       forgetJob(job.id);
     }
   }
+}
+
+/**
+ * Passes a message to the answer or job it is about, while that is still working: an edit of the
+ * question (or of something already passed on), or a reply to the question or to the run's own
+ * posts. `aboutId` is the message it is about: the edited message itself, or the one replied to.
+ * Returns 'delivered' when a run took it, 'ended' when it was meant for a run that finished just
+ * now (answer it as a new question), and 'none' when it is not for any run (handle as usual).
+ */
+async function steerRun(
+  api: Api,
+  me: BotFullInfo,
+  group: GroupState,
+  msg: Message,
+  aboutId: number,
+  edited: boolean,
+): Promise<'delivered' | 'ended' | 'none'> {
+  const chatId = group.chatId;
+  const userId = msg.from?.id;
+  const sentAt = ((edited ? msg.edit_date : undefined) ?? msg.date) * 1000;
+  const found = steering.lookup(chatId, aboutId, userId, isOwner(userId) || canManage(group, userId), sentAt);
+  if (found.kind !== 'open') return found.kind;
+
+  const mention = new RegExp(`@${me.username}\\b`, 'gi');
+  let text = (msg.text ?? msg.caption ?? '').replace(mention, ' ').replace(/\s+/g, ' ').trim();
+  // Pictures go to the run itself; other files are saved in the workspace for it.
+  const attachments = msg.photo || msg.document || msg.video || msg.audio || msg.voice || msg.animation || msg.video_note
+    ? await gatherAttachments(api, group, [msg])
+    : { images: [], notes: [] };
+  if (!text) text = describeContent(msg);
+  if (attachments.notes.length) text += `\n(${attachments.notes.join(' ')})`;
+
+  const who = senderLabel(senderOf(msg));
+  let delivered = 0;
+  for (const target of found.targets) {
+    const took = target.deliver(
+      (waiting) => steerText({ who, messageId: msg.message_id, text, edited, isQuestion: target.questionId === msg.message_id, job: target.kind === 'job', waiting }),
+      attachments.images,
+    );
+    if (!took) continue;
+    delivered++;
+    target.steered.push(msg.message_id);
+    // A later edit of this message reaches the same run.
+    steering.link(chatId, msg.message_id, target);
+  }
+  // It finished while the attachments were being fetched.
+  if (!delivered) return 'ended';
+
+  // ✍ shows it reached the run (on an edited question it takes the place of the 👀 until the end).
+  api.setMessageReaction(chatId, msg.message_id, [{ type: 'emoji', emoji: '✍' }]).catch((error) => {
+    console.warn(`[Secretary] Could not mark msg ${msg.message_id} in ${chatId} as passed on:`, (error as Error).message);
+  });
+  console.log(`[Secretary] ${edited ? 'Edit' : 'Message'} ${msg.message_id} in ${chatId} passed to ${delivered} running ${delivered === 1 ? 'run' : 'runs'}`);
+  return 'delivered';
 }
 
 /** Start an answer without holding up the update queue: recording must keep flowing while Claude thinks. */
@@ -1902,7 +2098,10 @@ async function handleGroupCommand(
       const all = await isAdminOrOwner(ctx, msg);
       const mine = active.filter((entry) => all || entry.userId === msg.from?.id);
       const dequeued = jobQueue.cancelWaiting(chatId, (job) => all || job.askerId === msg.from?.id);
-      for (const job of dequeued) forgetJob(job.id);
+      for (const job of dequeued) {
+        forgetJob(job.id);
+        clearMarks(api, chatId, jobSteers.get(job.id)?.target.steered ?? []);
+      }
       if (dequeued.length) await say(`Removed ${dequeued.length} waiting background job(s): ${dequeued.map((job) => job.title).join(', ')}.`);
       if (!mine.length && !dequeued.length) {
         await say(active.length ? 'You can only stop your own question.' : 'Nothing is running.');
@@ -2352,6 +2551,11 @@ export async function secretaryMiddleware(ctx: Context, next: NextFunction): Pro
   const lastTouched = edited ? (msg.edit_date ?? msg.date) : msg.date;
   const fresh = Date.now() / 1000 - lastTouched <= ANSWER_MAX_AGE_SECONDS;
   if (edited) {
+    // An edit of a question that is still being answered (or of something already passed to a
+    // run) reaches that run. After it has finished, edits are left alone as before: most are typo fixes.
+    if (enabledGroup && fresh && !msg.from?.is_bot && !msg.sender_chat) {
+      if ((await steerRun(ctx.api, ctx.me, enabledGroup, msg, msg.message_id, true)) === 'delivered') return;
+    }
     const editTrigger = detectTrigger(msg, { id: ctx.me.id, username: ctx.me.username ?? '' });
     if (!enabledGroup || !fresh || editTrigger?.kind !== 'ask' || editTrigger.via !== 'mention' || !editTrigger.question) return;
     if (!markTakenUp(msg)) return;
@@ -2366,12 +2570,30 @@ export async function secretaryMiddleware(ctx: Context, next: NextFunction): Pro
   if (msg.from?.is_bot && !msg.sender_chat) return;
 
   const trigger = detectTrigger(msg, { id: ctx.me.id, username: ctx.me.username ?? '' });
-  if (!trigger) return;
-
-  if (trigger.kind === 'command') {
+  if (trigger?.kind === 'command') {
     await handleGroupCommand(ctx, msg, recorded, trigger.command, trigger.args);
     return;
   }
+
+  // A reply to a question being answered, or to a running answer's or job's own posts, reaches
+  // that run instead of starting another (when it comes from its person or a manager).
+  const repliedTo = msg.reply_to_message && !msg.reply_to_message.forum_topic_created ? msg.reply_to_message : undefined;
+  if (repliedTo && enabledGroup && fresh && !msg.sender_chat) {
+    const steered = await steerRun(ctx.api, ctx.me, enabledGroup, msg, repliedTo.message_id, false);
+    if (steered === 'delivered') {
+      // Taken up like a question, so a later edit (say, a typo fix) does not get it answered again.
+      markTakenUp(msg);
+      return;
+    }
+    if (steered === 'ended' && !trigger) {
+      // Written while the answer was finishing: answered as a question of its own, not dropped.
+      markTakenUp(msg);
+      const question = (msg.text ?? msg.caption ?? '').trim() || `They sent you this without a question: ${describeContent(msg)}`;
+      answerInBackground(ctx.api, ctx.me, enabledGroup, msg, recorded.topic, { question, previousMessageAt: recorded.previousMessageAt });
+      return;
+    }
+  }
+  if (!trigger) return;
 
   const group = getGroup(chat.id);
   if (!group?.enabled || !fresh) return;
