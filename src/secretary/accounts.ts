@@ -66,6 +66,8 @@ export function setAccountToken(index: number, token: string, setBy: string, now
   const before = store[index];
   writeStore({ ...store, [index]: { token: value, setBy, setAt: now.toISOString() } });
   forgetAccountReadings(index);
+  // A new token can be a different kind of account: its old plan label no longer holds.
+  if (accountPlans()[index] && store[index]?.token !== value) setAccountPlan(index, undefined);
   return before;
 }
 
@@ -82,6 +84,49 @@ export function restoreAccountToken(index: number, before: StoredToken | undefin
   writeStore(store);
   forgetAccountReadings(index);
   return true;
+}
+
+// ── Plan labels ("Pro", "Max 5x"): what kind of subscription each account is ────────────────
+
+function plansPath(): string {
+  return path.join(config.DATA_DIR, 'claude-account-plans.json');
+}
+
+/** The plan label of each account that has one (set with /secret CLAUDE_PLAN_<n> <plan>). */
+export function accountPlans(): Record<number, string> {
+  try {
+    const raw = JSON.parse(fs.readFileSync(plansPath(), 'utf8')) as Record<string, unknown>;
+    return Object.fromEntries(Object.entries(raw).filter(([, v]) => typeof v === 'string' && v).map(([k, v]) => [Number(k), v as string]));
+  } catch {
+    return {};
+  }
+}
+
+/** The secret names that label an account's plan from chat: CLAUDE_PLAN_1 .. CLAUDE_PLAN_9. */
+export function claudePlanSlot(name: string): number | undefined {
+  const match = /^CLAUDE_PLAN_([1-9])$/i.exec(name.trim());
+  return match ? Number(match[1]) : undefined;
+}
+
+/** "pro" → "Pro", "max 20x" / "max20x" → "Max 20x", "team" → "Team"; anything else is kept as typed. */
+export function normalizePlan(plan: string): string {
+  const text = plan.trim().replace(/\s+/g, ' ');
+  if (!text) throw new Error('Give the plan, e.g. /secret CLAUDE_PLAN_3 Pro (or Max 5x, Max 20x, Team).');
+  if (text.length > 24) throw new Error('Keep the plan label short (24 characters at most), e.g. Pro or Max 20x.');
+  const known = /^(pro|max|team|enterprise|ultra)\s*(\d+x)?$/i.exec(text);
+  if (known) return `${known[1][0].toUpperCase()}${known[1].slice(1).toLowerCase()}${known[2] ? ` ${known[2].toLowerCase()}` : ''}`;
+  return text;
+}
+
+/** Sets (or, with undefined, clears) account `index`'s plan label. Returns the label stored. */
+export function setAccountPlan(index: number, plan: string | undefined): string | undefined {
+  const plans: Record<number, string> = accountPlans();
+  const label = plan === undefined ? undefined : normalizePlan(plan);
+  if (label) plans[index] = label;
+  else delete plans[index];
+  fs.mkdirSync(config.DATA_DIR, { recursive: true });
+  atomicWriteFileSync(plansPath(), JSON.stringify(plans, null, 2), { mode: 0o600 });
+  return label;
 }
 
 /** Removes a token set from chat; the account falls back to its .env token, if any. */

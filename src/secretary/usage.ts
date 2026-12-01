@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { groupDir } from './transcript.js';
 import { describePlanLimits } from './plan-limits.js';
-import { claudeAccounts } from './accounts.js';
+import { accountPlans, claudeAccounts } from './accounts.js';
 import { failureOutcome, successOutcome, type RunOutcome, type RunTrace, type RunTraceFields } from './run-trace.js';
 
 /**
@@ -128,7 +128,7 @@ export function summarizeUsage(chatId: number, days: number, now = new Date()): 
 }
 
 export function formatUsage(chatId: number, days: number): string {
-  const limits = describePlanLimits(new Date(), claudeAccounts().length);
+  const limits = describePlanLimits(new Date(), claudeAccounts().length, accountPlans());
   const { rows, total } = summarizeUsage(chatId, days);
   if (!total.runs) return `${limits}\n\nNo Claude usage in this group in the last ${days} day(s).`;
   const line = (row: UsageRow) => `• ${row.name}: ${row.runs} run(s), about $${row.costUsd.toFixed(2)}, ${Math.round(row.seconds / 60)} min`;

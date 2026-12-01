@@ -198,3 +198,37 @@ test('a fresh token with no readings waits as the reserve', () => {
   limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization: 0.95, resetsAt: inHours(50), status: 'allowed' } } }, new Date(NOW), 2);
   assert.equal(accounts.pickAccount(new Set(), NOW, env)?.index, 1, 'of the unknown ones, the lower number; 3 stays fresh');
 });
+
+test('plan labels: /usage shows which account is Pro or Max; a new token clears the old label', () => {
+  fs.rmSync(path.join(dataDir, 'claude-account-plans.json'), { force: true });
+  fs.rmSync(path.join(dataDir, 'claude-accounts.json'), { force: true });
+  assert.equal(accounts.claudePlanSlot('CLAUDE_PLAN_3'), 3);
+  assert.equal(accounts.claudePlanSlot('claude_plan_0'), undefined);
+  assert.equal(accounts.normalizePlan(' pro '), 'Pro');
+  assert.equal(accounts.normalizePlan('MAX 20X'), 'Max 20x');
+  assert.equal(accounts.normalizePlan('max5x'), 'Max 5x');
+  assert.equal(accounts.normalizePlan('Team Premium'), 'Team Premium');
+  assert.throws(() => accounts.normalizePlan(' '), /Give the plan/);
+  assert.throws(() => accounts.normalizePlan('x'.repeat(30)), /short/);
+
+  accounts.setAccountPlan(1, 'max 20x');
+  accounts.setAccountPlan(3, 'pro');
+  assert.deepEqual(accounts.accountPlans(), { 1: 'Max 20x', 3: 'Pro' });
+  const text = limits.describePlanLimits(new Date(NOW), 3, accounts.accountPlans());
+  assert.match(text, /^Account 1 \(Max 20x\):$/m);
+  assert.match(text, /^Account 2:$/m);
+  assert.match(text, /^Account 3 \(Pro\):$/m);
+  assert.match(text, /Plan not set for account 2/);
+  assert.equal(limits.accountHeading(3, accounts.accountPlans()), 'Account 3 (Pro)');
+
+  const good = `sk-ant-oat01-${'B'.repeat(90)}`;
+  accounts.setAccountToken(3, good, 'W', new Date(NOW));
+  assert.equal(accounts.accountPlans()[3], undefined, 'a different token may be a different plan');
+  accounts.setAccountPlan(3, 'Pro');
+  accounts.setAccountToken(3, good, 'W', new Date(NOW));
+  assert.equal(accounts.accountPlans()[3], 'Pro', 'the same token again keeps its label');
+  accounts.setAccountPlan(3, undefined);
+  assert.equal(accounts.accountPlans()[3], undefined);
+  fs.rmSync(path.join(dataDir, 'claude-accounts.json'), { force: true });
+  fs.rmSync(path.join(dataDir, 'claude-account-plans.json'), { force: true });
+});
