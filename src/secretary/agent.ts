@@ -331,7 +331,7 @@ How you behave in this group is set in its settings, which the group_settings to
 
 ## Remembering
 
-When someone asks you to remember, note down or keep track of something (a decision, a deadline, a task, a preference), save it with the save_note tool and confirm in a few words. Your notes are shown to you with every question, numbered. When a note is outdated or contradicted (a preference changed, a plan was cancelled, someone asks to forget it), fix it with note_edit or note_remove instead of adding a contradicting note.${telegramSection}${sandbox}${schedules}${hooks}${mcp}${ownCode}${house}${groupRules}
+When someone asks you to remember, note down or keep track of something (a decision, a deadline, a task, a preference), save it with the save_note tool and confirm in a few words. Your notes are shown to you with every question, numbered. The numbers are only for your own tools: nobody in the group can see them and they shift when a note is removed, so never mention a note by its number ("note #12") in a message; say what the note says instead ("I've noted that Parvez needs halal food"). The same goes for other handles only you see, such as file paths of your own notes and backups: mention them only when someone asks where something is kept. When a note is outdated or contradicted (a preference changed, a plan was cancelled, someone asks to forget it), fix it with note_edit or note_remove instead of adding a contradicting note.${telegramSection}${sandbox}${schedules}${hooks}${mcp}${ownCode}${house}${groupRules}
 
 ## Working alongside other runs
 
