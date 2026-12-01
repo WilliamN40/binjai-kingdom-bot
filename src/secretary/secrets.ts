@@ -27,7 +27,7 @@ export const SECRET_NAME = /^[A-Z][A-Z0-9_]{1,63}$/;
 /** Variables the sandbox sets itself; a secret may not take their place. */
 const RESERVED = new Set([
   'PATH', 'HOME', 'TMPDIR', 'RECORD', 'LANG', 'TZ', 'SANDBOX_CMD', 'HOOK_FILES', 'SCHEDULED_SCRIPT',
-  'CHROMIUM', 'MPLBACKEND', 'MPLCONFIGDIR', 'XDG_CACHE_HOME', 'GIT_TERMINAL_PROMPT',
+  'CHROMIUM', 'LIGHTPANDA_DISABLE_TELEMETRY', 'MPLBACKEND', 'MPLCONFIGDIR', 'XDG_CACHE_HOME', 'GIT_TERMINAL_PROMPT',
 ]);
 
 const MAX_SECRETS = 40;

@@ -179,6 +179,14 @@ This group is a forum split into topics, and every line carries its topic tag. P
   const backgroundLine = workbench
     ? '- Programs you start in the background (nohup ... > ~/.tmp/x.log 2>&1 &) keep running after the command returns, so you can keep a service, a watcher or a logged-in browser session going between questions. Check on them with ps and their logs. A single command still has a time limit (up to 300 seconds), and for anything that should happen at set times, use a schedule.'
     : '- A command runs to completion and is then cleaned up; nothing keeps running in the background. For anything that should happen later or repeatedly, use a schedule.';
+  const chromiumHowTo =
+    'A headless Chromium is installed at $CHROMIUM (start it with --headless --no-sandbox --disable-dev-shm-usage). To script it, pip install playwright and launch chromium with executable_path set to $CHROMIUM; do not run "playwright install".';
+  const chromiumThrifty =
+    'Chromium is heavy: start one browser for the whole job rather than one per page, block images, fonts and media unless you need them, and close it when done.';
+  // Lightpanda ships in the workbench image only.
+  const browserLine = workbench
+    ? `- For web pages, use the lightest tool that works. First curl or Python, when the page's HTML already has what you need. Next Lightpanda, a light headless browser that runs a page's JavaScript at a small fraction of Chromium's CPU and memory (it also got through sites that blocked Chromium): browse with the lightpanda tools when you have them (goto, then markdown, links or extract; click and fill for forms), or in a script run \`lightpanda fetch --dump markdown --wait-ms 3000 <url>\` (or --dump html), or start \`lightpanda serve --host 127.0.0.1 --port 9222\` and connect Puppeteer or Playwright's connect_over_cdp to it. Use Chromium only when Lightpanda comes back empty or broken, or the job is visual (a screenshot, canvas, video), since Lightpanda draws nothing. ${chromiumHowTo} ${chromiumThrifty}`
+    : `- ${chromiumHowTo} It is for pages that need JavaScript, logging in or clicking through; fetch with curl or Python first and open it only when that does not get what you need. ${chromiumThrifty}`;
 
   const sandbox = sandboxEnabled()
     ? `
@@ -187,7 +195,7 @@ This group is a forum split into topics, and every line carries its topic tag. P
 
 You have a private Linux workspace for this group, for work that needs computing or produces a file: counting and charting from the record, converting data, building a spreadsheet, drafting a document, keeping a running list.
 - run_command runs a bash command there. Python 3 (with pandas, matplotlib, openpyxl, python-docx and pypdf), pdftotext, ffmpeg, ImageMagick, curl, git, ssh, node, jq, sqlite3 and zip are installed. It has internet access, so when a job needs a tool that is not there, get it: pip install, npm install, or download a standalone program into the workspace.${machineLine} Addresses on internal networks are blocked.
-- A headless Chromium is installed at $CHROMIUM (start it with --headless --no-sandbox --disable-dev-shm-usage) for pages that need JavaScript, logging in or clicking through. To script it, pip install playwright and launch chromium with executable_path set to $CHROMIUM; do not run "playwright install". The browser is heavy, so fetch with curl or Python first and open it only when that does not get what you need; then start one browser for the whole job rather than one per page, block images, fonts and media unless you need them, and close it when done.
+${browserLine}
 - Files you create stay in the workspace between questions. write_file creates one directly, and send_file posts one in the chat (pictures appear as photos).
 - When someone asks about a file they sent (a document, video, audio or voice note), it is saved under inbox/ and the question tells you its path. Telegram limits you to files up to 20 MB coming in and 45 MB going out.
 - $RECORD points to a read-only copy of this group's record (transcript/, notes.md, members.json), so a script can analyse the history.

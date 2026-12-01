@@ -9,10 +9,13 @@
 # Build (on the host that runs the bot):
 #   docker compose --profile image build workbench-image
 # Running workbenches pick up a new build the next time their group is idle.
-FROM node:24-bookworm-slim
+# Debian 13: Lightpanda's arm64 build needs glibc 2.38, which Debian 12 does not have.
+FROM node:24-trixie-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    LANG=C.UTF-8
+    LANG=C.UTF-8 \
+    LIGHTPANDA_DISABLE_TELEMETRY=true \
+    LIGHTPANDA_DISABLE_CORE_DUMP=1
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -30,6 +33,22 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o 
  && apt-get update \
  && apt-get install -y --no-install-recommends gh \
  && rm -rf /var/lib/apt/lists/*
+
+# Lightpanda: a light headless browser (runs JavaScript, no rendering) for most pages that need
+# one, at a fraction of Chromium's CPU and memory; Chromium stays for what it cannot do. A pinned
+# release, checked against its published SHA-256. Its usage telemetry is off (ENV above).
+ARG LIGHTPANDA_VERSION=1.0.6
+ARG TARGETARCH
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "$arch" in \
+      arm64) file=lightpanda-aarch64-linux; sum=26e0042a52f493d8cc1b04faef42aea9b46bef9ccfcc86170098bd330c19a890 ;; \
+      amd64) file=lightpanda-x86_64-linux;  sum=a9bff4c0b8498433cd16d8165a5e5b47181e5690d4c8e1f011d601f1f2e8a467 ;; \
+      *) echo "no Lightpanda build for $arch" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL -o /usr/local/bin/lightpanda "https://github.com/lightpanda-io/browser/releases/download/${LIGHTPANDA_VERSION}/${file}" \
+ && echo "${sum}  /usr/local/bin/lightpanda" | sha256sum -c - \
+ && chmod 755 /usr/local/bin/lightpanda \
+ && lightpanda version
 
 # ntubus: live NTU campus shuttle buses, as a command for scripts and hooks and as an MCP
 # server for the secretary (ntubus mcp). One file, no dependencies.

@@ -292,6 +292,8 @@ function commandEnv(request, { work, record, pathVar }) {
     PYTHONDONTWRITEBYTECODE: '1',
     // Debian's Chromium, for pages that need a real browser (see the Dockerfile).
     CHROMIUM: '/usr/bin/chromium',
+    // Lightpanda (workbench image) sends usage telemetry unless told not to.
+    LIGHTPANDA_DISABLE_TELEMETRY: 'true',
     SANDBOX_CMD: String(request.command ?? ''),
   };
 }
