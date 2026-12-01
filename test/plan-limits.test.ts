@@ -61,6 +61,15 @@ test('a window past its reset is not shown as still used, and nothing seen yet s
   limits.recordRateLimit({ unrelated: true }, NOW);
 });
 
+test('a background run is told the local time it will be stopped, and to wrap up before it', async () => {
+  const { deadlineNote } = await import('../src/secretary/agent.js');
+  const note = deadlineNote(new Date('2026-12-01T07:22:00Z'), 60 * 60_000); // 15:22 in Singapore
+  assert.match(note, /You will be stopped at 16:22 \(60 minutes after you started\)/);
+  assert.match(note, /5 minutes before that, start nothing new/);
+  assert.match(note, /what is done and what is left/);
+  assert.match(deadlineNote(new Date('2026-12-01T15:50:00Z'), 30 * 60_000), /stopped at 00:20/, 'past midnight in local time');
+});
+
 test('/usage starts with the plan limits', () => {
   // formatUsage reads the clock, so the window must still be open whenever the test runs.
   const inAnHour = Math.floor(Date.now() / 1000) + 3600;

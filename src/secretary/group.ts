@@ -855,7 +855,11 @@ function jobStarter(api: Api, me: BotFullInfo, group: GroupState, msg: Message, 
         const reason = (error as Error).message;
         const stopped = entry.controller.signal.aborted && !/too long/.test(reason);
         console.warn(`[Jobs] ${chatId}: ${id} ${stopped ? 'stopped' : `failed: ${reason}`}`);
-        const text = stopped ? `🧰 ${title}: stopped.` : `⚠️ The background job "${title}" did not finish: ${reason.slice(0, 300)}`;
+        const text = stopped
+          ? `🧰 ${title}: stopped.`
+          : /too long/.test(reason)
+            ? `⚠️ The background job "${title}" hit its ${Math.round(JOB_TIMEOUT_MS / 60_000)}-minute limit before finishing. What it saved in the workspace is kept; ask me to continue it as a new background job.`
+            : `⚠️ The background job "${title}" did not finish: ${reason.slice(0, 300)}`;
         await sendPlain(api, replyTarget, text).catch(() => {});
       } finally {
         active.delete(id);
@@ -1313,7 +1317,12 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
     } catch (error) {
       stopTyping();
       console.error(`[Schedule] Task ${schedule.id} in ${chatId} failed:`, (error as Error).message);
-      await post(`⚠️ The scheduled task "${schedule.text.slice(0, 80)}" (${schedule.id}) could not be completed this time.`).catch(() => {});
+      const repeats = Boolean(schedule.cron || schedule.everySeconds);
+      const next = repeats ? ' It runs again at its next time.' : ' It was a one-off: ask me to finish it.';
+      const why = /too long/.test((error as Error).message)
+        ? ` It hit the ${Math.round(config.SECRETARY_TIMEOUT_MS / 60_000)}-minute limit; what it saved in the workspace is kept.${next}`
+        : next;
+      await post(`⚠️ The scheduled task "${schedule.text.slice(0, 80)}" (${schedule.id}) could not be completed this time.${why}`).catch(() => {});
     } finally {
       inFlight--;
     }

@@ -351,6 +351,20 @@ export function describeSettings(group: GroupState): string {
   ].join('\n');
 }
 
+/**
+ * When a run will be stopped, in the group's time, and how to end well before that: a run that
+ * does not know its deadline is cut off mid-step and loses the summary of what it did.
+ */
+export function deadlineNote(now: Date, limitMs: number): string {
+  const minutes = Math.round(limitMs / 60_000);
+  const stopAt = localTime(new Date(now.getTime() + limitMs)).stamp.slice(11);
+  return (
+    `You will be stopped at ${stopAt} (${minutes} minutes after you started); check the time with date as you go. ` +
+    'From about 5 minutes before that, start nothing new: save what you have in the workspace and post the final message, ' +
+    'saying what is done and what is left, so a follow-up can pick it up.'
+  );
+}
+
 function role(params: AskParams): string {
   if (isOwner(params.askerId)) return " (the bot's owner)";
   return canManage(params.group, params.askerId) ? ' (a manager of this group)' : '';
@@ -386,13 +400,16 @@ function buildPrompt(params: AskParams): string {
   const facts = [`Now: ${weekday}, ${localTime(now).stamp} (${config.SECRETARY_TIMEZONE})`];
   if (topics.length) facts.push(`Known topics: ${['General', ...topics].map((t) => `#${t}`).join(', ')}`);
   if (topic) facts.push(`${params.scheduled ? 'Posting in' : 'Asked in'} topic: #${topic}`);
+  const limitMs = params.timeoutMs ?? config.SECRETARY_TIMEOUT_MS;
   if (params.background) {
     facts.push(
-      `This is a background job started by ${asker}${role(params)}. Nobody is waiting for a quick reply: take the time the work needs (up to an hour), check your results, and finish with the message to post, which is sent as a reply to the request. For long work, post a short progress update with the telegram tool (sendMessage) now and then.`,
+      `This is a background job started by ${asker}${role(params)}. Nobody is waiting for a quick reply: take the time the work needs, check your results, and finish with the message to post, which is sent as a reply to the request. For long work, post a short progress update with the telegram tool (sendMessage) now and then.`,
+      deadlineNote(now, limitMs),
     );
   } else if (params.scheduled) {
     facts.push(
       `This is a scheduled task set up by ${asker}. Nobody is waiting to reply, so carry it out and write the message to post in the group.`,
+      deadlineNote(now, limitMs),
     );
   } else {
     facts.push(`Asked by: ${asker}${role(params)}`);
