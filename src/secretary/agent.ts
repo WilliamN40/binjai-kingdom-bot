@@ -753,7 +753,7 @@ function secretaryTools(params: AskParams) {
         'background_job',
         'Hand work that takes more than a few minutes (a booking flow, a big scrape or analysis, a long build, research across many sites) ' +
           `to a background run of yourself with up to ${Math.round(config.SECRETARY_JOB_TIMEOUT_MS / 60_000)} minutes and many more steps. It posts its result as a reply to this request when done. ` +
-          'A group runs three jobs at a time; a further one waits in line and starts by itself. ' +
+          `A group runs ${config.SECRETARY_JOBS_MIN} to ${config.SECRETARY_JOBS_MAX} jobs at a time, more while the server and the Claude usage have room; a further one waits in line and starts by itself. ` +
           'Then tell the person it is running and roughly what to expect. /stop cancels it.',
         {
           title: z.string().min(1).max(80).describe('A few words naming the job, shown to the group.'),

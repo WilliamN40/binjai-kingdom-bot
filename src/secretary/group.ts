@@ -56,6 +56,7 @@ import {
   type AutoDeployResult,
 } from './deploy.js';
 import { createJobQueue } from './job-queue.js';
+import { jobGate, serverLoad, SoftSemaphore, type JobLimits } from './capacity.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { busyPrivateChats } from '../claude/request-queue.js';
 import { clearSandbox, readSandboxFile, runInSandbox, sandboxEnabled, sandboxMachineAction, uploadToSandbox } from './sandbox.js';
@@ -116,13 +117,14 @@ import {
   claudeTokenSlot,
   firstAccountBack,
   normalizePlan,
+  pickAccount,
   restoreAccountToken,
   setAccountPlan,
   setAccountToken,
   unsetAccountToken,
 } from './accounts.js';
 import { checkAccount } from './account-check.js';
-import { accountHeading, describePlanLimits, localWhen } from './plan-limits.js';
+import { accountHeading, describePlanLimits, localWhen, openWindow } from './plan-limits.js';
 
 /** Messages older than this are still recorded (Telegram replays them after downtime) but not answered. */
 const ANSWER_MAX_AGE_SECONDS = 300;
@@ -175,28 +177,21 @@ interface Target {
 /** Groups where Telegram would not take a reply across topics; answers there link back instead. */
 const crossTopicReplyFails = new Set<number>();
 
-/** Runs at most `limit` answers at once; the rest wait their turn. */
-class Semaphore {
-  private active = 0;
-  private waiting: Array<() => void> = [];
+/**
+ * Direct answers (mentions, replies, /ask): SECRETARY_MAX_CONCURRENT at once for sure, and more,
+ * up to SECRETARY_MAX_CONCURRENT_HARD, while the container has memory for another Claude process.
+ * Only answers use these slots: scheduled tasks have their own (taskSlots) and background jobs
+ * their own line (jobQueue), so neither can make a question wait. A question that does wait still
+ * shows "typing" (answer() starts it before taking a slot).
+ */
+const answerSoft = Math.max(1, config.SECRETARY_MAX_CONCURRENT);
+const answerSlots = new SoftSemaphore(answerSoft, Math.max(answerSoft, config.SECRETARY_MAX_CONCURRENT_HARD), () => {
+  const free = serverLoad().freeMb;
+  return free !== undefined && free >= config.SECRETARY_ANSWER_MIN_FREE_MB;
+});
 
-  constructor(private readonly limit: number) {}
-
-  async run<T>(task: () => Promise<T>): Promise<T> {
-    if (this.active >= this.limit) {
-      await new Promise<void>((resolve) => this.waiting.push(resolve));
-    }
-    this.active++;
-    try {
-      return await task();
-    } finally {
-      this.active--;
-      this.waiting.shift()?.();
-    }
-  }
-}
-
-const answerSlots = new Semaphore(Math.max(1, config.SECRETARY_MAX_CONCURRENT));
+/** Scheduled tasks (kind "task") take turns in a small pool of their own. */
+const taskSlots = new SoftSemaphore(Math.max(1, config.SECRETARY_MAX_TASKS));
 
 /** Answers in progress, so /stop can cancel them. */
 interface RunningAnswer {
@@ -1054,8 +1049,15 @@ function clearMarks(api: Api, chatId: number, messageIds: number[]): void {
 
 const JOB_TIMEOUT_MS = config.SECRETARY_JOB_TIMEOUT_MS;
 const JOB_MAX_TURNS = 400;
-const MAX_JOBS_PER_GROUP = 3;
 const MAX_JOBS_WAITING = 10;
+const JOB_LIMITS: JobLimits = {
+  min: Math.max(1, config.SECRETARY_JOBS_MIN),
+  max: Math.max(1, config.SECRETARY_JOBS_MIN, config.SECRETARY_JOBS_MAX),
+  minFreeMb: config.SECRETARY_JOBS_MIN_FREE_MB,
+  maxCpuPct: config.SECRETARY_JOBS_MAX_CPU,
+  claudeGateFrom: config.SECRETARY_JOBS_CLAUDE_GATE_FROM,
+  claudeMaxUsed: config.SECRETARY_JOBS_CLAUDE_MAX_USED,
+};
 
 /** Everything a background job needs to run, kept on disk while it waits or runs. */
 interface JobSpec {
@@ -1164,13 +1166,33 @@ function linkToJob(chatId: number, jobId: string, messageId: number): void {
 /** The bot's API handles, known from the first job started or resumed. */
 let jobBot: { api: Api; me: BotFullInfo } | undefined;
 
+/** Why the last job waiting for room was held, logged once per change. */
+let lastJobGateWhy: string | undefined;
+
 /**
- * A group runs up to three background jobs at once; further ones wait in line (see job-queue.ts)
- * instead of being refused. Nothing new starts while a deploy is waiting for the bot to go quiet:
- * waiting jobs stay on disk and start after the restart.
+ * Whether one more background job may start beyond the minimum: the server's memory and CPU, and
+ * (from a few jobs on) how full the Claude account a run would start on is. See capacity.ts.
+ */
+function jobRoom(total: number): boolean {
+  const account = pickAccount();
+  const claudeUsed = account ? openWindow(account.index, 'five_hour').used : undefined;
+  const gate = jobGate(total, JOB_LIMITS, serverLoad(), claudeUsed);
+  if (!gate.ok && gate.why !== lastJobGateWhy) console.log(`[Jobs] Holding further jobs: ${gate.why}`);
+  lastJobGateWhy = gate.ok ? undefined : gate.why;
+  return gate.ok;
+}
+
+/**
+ * A group runs SECRETARY_JOBS_MIN background jobs at once for sure, and more (up to
+ * SECRETARY_JOBS_MAX) while the server and the Claude account have room (jobRoom); further ones
+ * wait in line (see job-queue.ts) instead of being refused, and the line is pumped every 10
+ * seconds. Nothing new starts while a deploy is waiting for the bot to go quiet: waiting jobs
+ * stay on disk and start after the restart.
  */
 const jobQueue = createJobQueue<JobSpec>({
-  maxRunning: MAX_JOBS_PER_GROUP,
+  minRunning: JOB_LIMITS.min,
+  maxRunning: JOB_LIMITS.max,
+  mayStartMore: (_chatId, _running, total) => jobRoom(total),
   maxWaiting: MAX_JOBS_WAITING,
   // Also while every Claude account is at its limit: waiting jobs start once one has room again
   // (the deploy watcher pumps the line every 10 seconds).
@@ -1369,12 +1391,19 @@ function enqueueJob(job: JobSpec): StartedJob {
   }
 }
 
+let jobPumpStarted = false;
+
 /**
  * At startup: jobs that were still waiting go back in line and start by themselves; jobs that
  * were running were cut off by the restart, and that is said where they were asked for.
  */
 export function resumeJobs(api: Api, me: BotFullInfo): void {
   jobBot = { api, me };
+  // Jobs waiting for room start once there is some (the server frees up, an account resets).
+  if (!jobPumpStarted) {
+    jobPumpStarted = true;
+    setInterval(() => jobQueue.pump(), 10_000).unref();
+  }
   let files: string[];
   try {
     files = fs.readdirSync(jobsDir()).filter((name) => name.endsWith('.json'));
@@ -1420,8 +1449,12 @@ export function describeJobQueue(chatId: number): string {
   if (!runningNow.length && !line.length) return 'No background jobs are running or waiting.';
   const label = (job: JobSpec) => `${job.id} "${job.title}" (${job.askerName})`;
   const parts: string[] = [];
-  if (runningNow.length) parts.push(`Running (${runningNow.length}/${MAX_JOBS_PER_GROUP}):\n${runningNow.map((job) => `• ${label(job)}`).join('\n')}`);
-  if (line.length) parts.push(`Waiting, in the order they start:\n${line.map((job, i) => `${i + 1}. ${label(job)}`).join('\n')}`);
+  const limit = `${JOB_LIMITS.min} always, up to ${JOB_LIMITS.max} while the server and Claude usage have room`;
+  if (runningNow.length) parts.push(`Running (${runningNow.length}; ${limit}):\n${runningNow.map((job) => `• ${label(job)}`).join('\n')}`);
+  if (line.length) {
+    const why = deployPending() ? 'a deploy is waiting' : !anyAccountAvailable() ? 'every Claude account is at its limit' : lastJobGateWhy;
+    parts.push(`Waiting, in the order they start${why ? ` (held: ${why})` : ''}:\n${line.map((job, i) => `${i + 1}. ${label(job)}`).join('\n')}`);
+  }
   else parts.push('Nothing is waiting.');
   return parts.join('\n\n');
 }
@@ -1959,7 +1992,7 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
     const runStarted = Date.now();
     const usageBase: UsageBase = { kind: 'task', name: schedule.text.replace(/\s+/g, ' ').trim().slice(0, 200), thread: schedule.threadId, ref: schedule.id };
     try {
-      const result = await answerSlots.run(() =>
+      const result = await taskSlots.run(() =>
         askSecretary({
           group,
           botName: config.BOT_NAME,
