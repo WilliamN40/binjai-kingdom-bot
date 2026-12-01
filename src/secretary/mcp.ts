@@ -17,7 +17,7 @@ import { fileURLToPath } from 'url';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { config } from '../config.js';
 import { runInSandbox } from './sandbox.js';
-import { secretEnv } from './secrets.js';
+import { secretsFilePath } from './secrets.js';
 import { groupDir } from './transcript.js';
 
 export interface McpServer {
@@ -205,8 +205,11 @@ export function sdkMcpServers(
         MCP_BRIDGE_GROUP: path.basename(groupDir(chatId)),
         MCP_BRIDGE_UID: String(uid),
         MCP_BRIDGE_COMMAND: wrappedCommand(server),
-        // The group's own secrets, for the server's environment (never the bot's).
-        MCP_BRIDGE_ENV: JSON.stringify(secretEnv(chatId)),
+        // Where the bridge finds the group's own secrets (never the bot's). Only the path and the
+        // chat id go here: this config reaches Claude's command line, which anyone on the host
+        // can read with ps, so the values themselves must not.
+        MCP_BRIDGE_SECRETS: secretsFilePath(),
+        MCP_BRIDGE_CHAT: String(chatId),
       },
     };
   }

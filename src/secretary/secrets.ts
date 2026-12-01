@@ -35,9 +35,11 @@ const MAX_VALUE_LENGTH = 8000;
 
 let cache: SecretFile | null = null;
 
-function filePath(): string {
+/** Where the secrets live. The MCP bridge reads its group's entry from here itself. */
+export function secretsFilePath(): string {
   return path.join(config.DATA_DIR, 'secrets.json');
 }
+const filePath = secretsFilePath;
 
 function load(): SecretFile {
   if (cache) return cache;

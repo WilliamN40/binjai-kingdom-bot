@@ -7,21 +7,37 @@
  * stdin to the socket and the socket to stdout.
  *
  * Environment: SANDBOX_SOCKET, MCP_BRIDGE_GROUP, MCP_BRIDGE_UID, MCP_BRIDGE_COMMAND,
- * MCP_BRIDGE_ENV (JSON object of the group's own variables).
+ * MCP_BRIDGE_SECRETS (path of the bot's secrets file) and MCP_BRIDGE_CHAT (the group's chat id).
+ *
+ * The group's secrets are read from the file here rather than handed over in the environment:
+ * the environment comes from the MCP config, which Claude receives on its command line, and a
+ * command line is visible to every user on the host.
  */
 
+import * as fs from 'fs';
 import * as net from 'net';
 
 const socketPath = process.env.SANDBOX_SOCKET ?? '';
 const group = process.env.MCP_BRIDGE_GROUP ?? '';
 const uid = Number(process.env.MCP_BRIDGE_UID);
 const command = process.env.MCP_BRIDGE_COMMAND ?? '';
-let env: Record<string, string> = {};
-try {
-  env = JSON.parse(process.env.MCP_BRIDGE_ENV || '{}') as Record<string, string>;
-} catch {
-  env = {};
+
+/** The group's secrets as NAME -> value; nothing if the file or the group's entry is missing. */
+function groupSecrets(file: string, chat: string): Record<string, string> {
+  if (!file || !chat) return {};
+  try {
+    const all = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, Record<string, { value?: unknown }>>;
+    const env: Record<string, string> = {};
+    for (const [name, secret] of Object.entries(all[chat] ?? {})) {
+      if (typeof secret?.value === 'string') env[name] = secret.value;
+    }
+    return env;
+  } catch {
+    return {};
+  }
 }
+
+const env = groupSecrets(process.env.MCP_BRIDGE_SECRETS ?? '', process.env.MCP_BRIDGE_CHAT ?? '');
 
 if (!socketPath || !group || !Number.isInteger(uid) || !command) {
   process.stderr.write('mcp-bridge: missing configuration\n');

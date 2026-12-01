@@ -30,6 +30,42 @@ const ALICE = { id: 111, is_bot: false, first_name: 'Alice', last_name: 'Tan', u
 const BOB = { id: 222, is_bot: false, first_name: 'Bob' };
 const BOT = { id: 999, username: 'binjai_kingdom_bot' };
 
+/**
+ * Start the MCP bridge (from source) with a server config's environment, pointed at a fake
+ * runner socket, and return the request line it sends.
+ */
+async function bridgeRequest(server: { env: Record<string, string> }): Promise<Record<string, any>> {
+  const { createServer } = await import('node:net');
+  const { spawn } = await import('node:child_process');
+  const socketPath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\bridge-test-${process.pid}-${Date.now()}`
+    : path.join(dataDir, `bridge-${Date.now()}.sock`);
+  return new Promise((resolve, reject) => {
+    let buffer = '';
+    const fake = createServer((socket) => {
+      socket.on('data', (chunk) => {
+        buffer += chunk;
+        const end = buffer.indexOf('\n');
+        if (end < 0) return;
+        socket.end();
+        fake.close();
+        resolve(JSON.parse(buffer.slice(0, end)));
+      });
+    });
+    fake.listen(socketPath, () => {
+      const bridge = path.join(import.meta.dirname, '..', 'src', 'secretary', 'mcp-bridge.ts');
+      const child = spawn(process.execPath, ['--import', 'tsx', bridge], {
+        env: { ...process.env, ...server.env, SANDBOX_SOCKET: socketPath },
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+      let stderr = '';
+      child.stderr.on('data', (chunk) => (stderr += chunk));
+      child.on('exit', (code) => { if (code) reject(new Error(`bridge exited ${code}: ${stderr}`)); });
+      setTimeout(() => { child.kill(); reject(new Error('bridge sent nothing')); }, 15_000).unref();
+    });
+  });
+}
+
 function message(fields: Record<string, unknown>): Message {
   return { message_id: 1, date: 1795700000, chat: CHAT, from: ALICE, ...fields } as unknown as Message;
 }
@@ -589,6 +625,20 @@ test('MCP servers are registered per group, validated, and their tools pass the 
   const config = mcp.sdkMcpServers(chatId, 20001).agentmail;
   assert.equal(config.env.MCP_BRIDGE_GROUP, 'group_1009990070');
   assert.match(config.env.MCP_BRIDGE_COMMAND, /npx -y agentmail-mcp.*mcp-agentmail\.log/);
+
+  // The config ends up on Claude's command line (readable with ps), so it names where the
+  // secrets are, never what they are; the bridge reads them and hands them to the runner.
+  const secrets = await import('../src/secretary/secrets.js');
+  secrets.setSecret(chatId, 'AGENTMAIL_API_KEY', 'am_us_secret_value', 'William');
+  secrets.setSecret(-1009990071, 'OTHER_KEY', 'other_group_value', 'William');
+  const withSecret = mcp.sdkMcpServers(chatId, 20001).agentmail;
+  assert.doesNotMatch(JSON.stringify(withSecret), /am_us_secret_value/);
+  assert.equal(withSecret.env.MCP_BRIDGE_CHAT, String(chatId));
+  const request = await bridgeRequest(withSecret);
+  assert.deepEqual(request.env, { AGENTMAIL_API_KEY: 'am_us_secret_value' }, 'only this group, straight from the file');
+  assert.equal(request.group, 'group_1009990070');
+  secrets.forgetSecrets(chatId);
+  secrets.forgetSecrets(-1009990071);
 
   const root = path.join(dataDir, 'groups', 'group_1009990070');
   const options = { webSearch: true, ownTools: [], mcpServers: ['agentmail'] };
