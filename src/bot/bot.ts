@@ -6,6 +6,8 @@ import { config } from '../config.js';
 import { buildSessionKey } from '../utils/session-key.js';
 import { authMiddleware } from './middleware/auth.middleware.js';
 import { secretaryMiddleware, GROUP_COMMANDS } from '../secretary/group.js';
+import { shouldSilence } from '../secretary/silent-hours.js';
+import { getGroup } from '../secretary/state.js';
 import {
   handleStart,
   handleClear,
@@ -92,6 +94,16 @@ export async function createBot(): Promise<Bot> {
     maxDelaySeconds: 60, // Cap retry delay at 60 seconds (will retry sooner rather than wait 900s)
     rethrowInternalServerErrors: false, // Retry on 5xx errors
   }));
+
+  // Silent hours: inside a group's daily window, everything the bot posts there goes out
+  // without a notification (nothing is paused). Registered after autoRetry so retries keep it.
+  bot.api.config.use((prev, method, payload, signal) => {
+    const p = payload as Record<string, unknown> | undefined;
+    if (shouldSilence(method, p, (id) => getGroup(id)?.silentHours, new Date(), config.SECRETARY_TIMEZONE)) {
+      return prev(method, { ...(p as object), disable_notification: true } as typeof payload, signal);
+    }
+    return prev(method, payload, signal);
+  });
 
   // Register command menu for autocomplete (non-blocking)
   const commandList = [

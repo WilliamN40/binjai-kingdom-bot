@@ -88,6 +88,7 @@ import {
   setMcpManagersOnly,
 } from './mcp.js';
 import { HOOK_EVENTS, describeHook, listHooks, madeHook, removeHook, saveHook, setHookEnabled, setHookWhen } from './hooks.js';
+import { formatSilentHours, parseSilentHours } from './silent-hours.js';
 import {
   appendNote,
   editNote,
@@ -413,6 +414,7 @@ export function describeSettings(group: GroupState): string {
     `Model: ${describeModelSetting(group)}`,
     `Effort: ${group.effort ?? `default (${config.SECRETARY_EFFORT})`}`,
     `House rules: ${group.houseRules?.trim() ? group.houseRules.trim() : 'none'}`,
+    `Silent hours: ${group.silentHours ? `${group.silentHours} daily (${config.SECRETARY_TIMEZONE}); everything the bot posts then arrives without a notification sound; answers, tasks, jobs and hooks run as usual` : 'none'}`,
     `Repeats: reminders and scripts at most every ${repeatLimits(group.chatId).seconds} s, tasks at most every ${repeatLimits(group.chatId).taskMinutes} min`,
     `Owner: ${owners.join(', ') || 'none'}; managers: ${managers.join(', ') || 'none'} (they can change these settings)`,
     `Secrets (environment variables in the workspace): ${listSecrets(group.chatId).map((s) => s.name).join(', ') || 'none'}`,
@@ -587,13 +589,18 @@ function secretaryTools(params: AskParams) {
         effort: z.union([z.enum(EFFORT_LEVELS), z.literal('default')]).optional(),
         min_repeat_seconds: z.number().int().min(5).max(86400).optional().describe('Shortest gap between repeats of reminder messages and scripts.'),
         task_min_repeat_minutes: z.number().int().min(1).max(1440).optional().describe('Shortest gap between repeats of tasks (each runs Claude, so each costs).'),
+        silent_hours: z
+          .string()
+          .max(40)
+          .optional()
+          .describe('Daily window (local time, e.g. "03:30-06:00") in which everything the bot posts in this group is sent silently (no notification sound or vibration); nothing is paused. "off" removes it.'),
         house_rules: z
           .string()
           .max(3000)
           .optional()
           .describe('The complete new house rules for every answer (replaces the old ones; keep what should stay). Empty string clears them.'),
       },
-      async ({ answer_topic, model, effort, house_rules, min_repeat_seconds, task_min_repeat_minutes }) => {
+      async ({ answer_topic, model, effort, house_rules, min_repeat_seconds, task_min_repeat_minutes, silent_hours }) => {
         if (!canManage(group, params.askerId)) {
           return failed("Only the bot's owner or a manager of this group can change its settings. Tell the person that, and who those are (see <settings>).");
         }
@@ -621,6 +628,14 @@ function secretaryTools(params: AskParams) {
         if (house_rules !== undefined) change.houseRules = house_rules.trim() ? house_rules.trim() : null;
         if (min_repeat_seconds !== undefined) change.minRepeatSeconds = min_repeat_seconds;
         if (task_min_repeat_minutes !== undefined) change.minTaskRepeatMinutes = task_min_repeat_minutes;
+        if (silent_hours !== undefined) {
+          if (['off', 'none', ''].includes(silent_hours.trim().toLowerCase())) change.silentHours = null;
+          else {
+            const window = parseSilentHours(silent_hours);
+            if (!window) return failed(`"${silent_hours}" is not a time window. Use "HH:MM-HH:MM", e.g. "03:30-06:00", or "off".`);
+            change.silentHours = formatSilentHours(window);
+          }
+        }
         const updated = updateGroupSettings(chatId, change);
         if (!updated) return failed('This group is not set up.');
         Object.assign(group, updated);
