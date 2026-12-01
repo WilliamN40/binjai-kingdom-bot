@@ -393,6 +393,12 @@ function buildPrompt(params: AskParams): string {
     );
   } else {
     facts.push(`Asked by: ${asker}${role(params)}`);
+    if (params.startJob) {
+      const minutes = Math.round((params.timeoutMs ?? config.SECRETARY_TIMEOUT_MS) / 60_000);
+      facts.push(
+        `This answer is cut off after ${minutes} minutes, and the machine may be slower than usual when other work is running. If the job will clearly take more than about 10 minutes (downloading many files, scraping many pages, a long build), hand it to background_job at the start rather than partway through, and say so.`,
+      );
+    }
   }
   if (repliedTo) facts.push(`They are replying to this message:\n${repliedTo}`);
   if (params.images?.length) facts.push('The image they are asking about is attached.');

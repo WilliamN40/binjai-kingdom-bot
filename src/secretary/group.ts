@@ -751,9 +751,12 @@ async function answer(
       console.error(`[Secretary] Failed to answer in ${chatId}:`, reason);
       noteAnswerOutcome(api, false, reason);
     }
-    const friendly = entry.controller.signal.aborted
-      ? 'Stopped.'
-      : 'Sorry, I could not answer that just now. Please try again in a moment.';
+    const minutes = Math.round(config.SECRETARY_TIMEOUT_MS / 60_000);
+    const friendly = /too long/.test(reason)
+      ? `Stopped: this hit the ${minutes}-minute limit for one answer. What it finished so far is kept; reply "continue" to pick up from there, or ask for it as a background job.`
+      : entry.controller.signal.aborted
+        ? 'Stopped.'
+        : 'Sorry, I could not answer that just now. Please try again in a moment.';
     await sendPlain(api, target, friendly).catch(() => {});
   } finally {
     active.delete(entry);
