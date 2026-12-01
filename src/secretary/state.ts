@@ -36,6 +36,8 @@ export interface GroupState {
   minRepeatSeconds?: number;
   /** Shortest gap between repeats of a task, which runs Claude each time (minutes). */
   minTaskRepeatMinutes?: number;
+  /** Daily window "HH:MM-HH:MM" (local time) in which no new answers start for people's questions. */
+  quietHours?: string;
 }
 
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -217,6 +219,7 @@ export function enableGroup(
     managers: existing?.managers,
     minRepeatSeconds: existing?.minRepeatSeconds,
     minTaskRepeatMinutes: existing?.minTaskRepeatMinutes,
+    quietHours: existing?.quietHours,
   };
   s.groups[String(chatId)] = group;
   save();
@@ -287,6 +290,7 @@ export interface GroupSettingsChange {
   managers?: number[];
   minRepeatSeconds?: number | null;
   minTaskRepeatMinutes?: number | null;
+  quietHours?: string | null;
 }
 
 /** Apply a change to the group's settings; null clears a setting back to its default. */
@@ -306,6 +310,7 @@ export function updateGroupSettings(chatId: number, change: GroupSettingsChange)
   set('houseRules');
   set('minRepeatSeconds');
   set('minTaskRepeatMinutes');
+  set('quietHours');
   if (change.managers) {
     if (change.managers.length) group.managers = [...new Set(change.managers)];
     else delete group.managers;

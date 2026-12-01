@@ -104,6 +104,7 @@ import {
   transcriptStats,
 } from './transcript.js';
 import { detectTrigger } from './trigger.js';
+import { parseQuietHours, quietNow, quietReply } from './quiet-hours.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
 import { endWorkById, findWork, noteWaitingJob } from './running.js';
 import {
@@ -1516,6 +1517,29 @@ async function steerRun(
   return 'delivered';
 }
 
+/** "<chat>:<user>:<window>" for people already told about this night's quiet hours. */
+const toldQuiet = new Set<string>();
+
+/**
+ * Inside the group's quiet hours, a new question is not answered: the first one from each person
+ * in a window gets a short note, later ones a 😴 reaction. Returns true when it was held back.
+ */
+function holdForQuietHours(api: Api, group: GroupState, msg: Message): boolean {
+  const window = parseQuietHours(group.quietHours);
+  const key = quietNow(window, new Date(), config.SECRETARY_TIMEZONE);
+  if (!window || !key) return false;
+  const told = `${msg.chat.id}:${msg.from?.id ?? 0}:${key}`;
+  console.log(`[Secretary] msg ${msg.message_id} in ${msg.chat.id} not answered: quiet hours ${group.quietHours}`);
+  if (toldQuiet.has(told)) {
+    api.setMessageReaction(msg.chat.id, msg.message_id, [{ type: 'emoji', emoji: '😴' }]).catch(() => {});
+  } else {
+    if (toldQuiet.size > 5000) toldQuiet.clear();
+    toldQuiet.add(told);
+    void sendPlain(api, targetOf(msg), quietReply(window)).catch(() => {});
+  }
+  return true;
+}
+
 /** Start an answer without holding up the update queue: recording must keep flowing while Claude thinks. */
 function answerInBackground(
   api: Api,
@@ -1526,6 +1550,8 @@ function answerInBackground(
   ask: Ask,
   attempt = 1,
 ): void {
+  // Quiet hours hold back new questions only; a resumed answer (attempt > 1) was started before.
+  if (attempt === 1 && holdForQuietHours(api, group, msg)) return;
   void answer(api, me, group, msg, topic, ask, attempt).catch((error) => {
     console.error('[Secretary] Unexpected error:', error);
   });
@@ -2444,6 +2470,7 @@ async function handleGroupCommand(
           ` · ${listHooks(chatId).filter((h) => h.enabled).length} hook(s) on` +
           ` · effort ${group.effort ?? config.SECRETARY_EFFORT}` +
           ` · model ${group.model ?? 'default'}` +
+          (group.quietHours ? ` · quiet hours ${group.quietHours}` : '') +
           (group.answerTopic !== undefined ? ` · answers go to #${topicNameOf(chatId, group.answerTopic || undefined)}` : '') +
           (await privacyWarning(ctx, chatId)),
       );
