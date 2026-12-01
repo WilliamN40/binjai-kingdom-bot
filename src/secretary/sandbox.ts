@@ -130,8 +130,14 @@ export async function clearSandbox(chatId: number, uid: number): Promise<void> {
 }
 
 /** Read a file out of the group's workspace (to post it in the chat). */
-export async function readSandboxFile(chatId: number, uid: number, filePath: string): Promise<Buffer> {
+export async function readSandboxFile(
+  chatId: number,
+  uid: number,
+  filePath: string,
+  lane: 'main' | 'hook' = 'main',
+): Promise<Buffer> {
   const result = await request(chatId, uid, {
+    lane,
     command:
       `test -f "$SANDBOX_FILE" || { echo "no such file" >&2; exit 2; }; ` +
       `test "$(stat -c %s -- "$SANDBOX_FILE")" -le ${MAX_SEND_FILE_BYTES} || { echo "file is larger than 45 MB" >&2; exit 3; }; ` +
