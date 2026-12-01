@@ -13,12 +13,56 @@ export function convertToTelegramMarkdown(text: string): string {
     // handle these and leaves *** intact, which Telegram then misinterprets as an
     // unterminated bold/italic entity.
     const preprocessed = replaceThematicBreaksOutsideCode(text);
-    return convert(preprocessed, 'escape');
+    return convertWithBlockquotes(preprocessed);
   } catch (error) {
     console.error('Markdown conversion error:', error);
     // Fallback: escape special characters manually
     return escapeMarkdownV2(text);
   }
+}
+
+/**
+ * telegram-markdown-v2 escapes "> " lines instead of making Telegram quote blocks.
+ * Turn runs of "> " lines (outside fenced code) into MarkdownV2 blockquotes, so
+ * answers can use callouts (Telegram draws them with a coloured bar). A run whose
+ * first line starts with ">!" becomes an expandable (collapsed) blockquote.
+ */
+export function convertWithBlockquotes(text: string): string {
+  const lines = text.split('\n');
+  const blocks: { quote: boolean; expandable?: boolean; lines: string[] }[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) inFence = !inFence;
+    const m = !inFence && /^>(!)?(?: |$)(.*)$/.exec(line);
+    const last = blocks[blocks.length - 1];
+    if (m) {
+      if (last && last.quote) last.lines.push(m[2]);
+      else blocks.push({ quote: true, expandable: !!m[1], lines: [m[2]] });
+    } else if (last && !last.quote) {
+      last.lines.push(line);
+    } else {
+      blocks.push({ quote: false, lines: [line] });
+    }
+  }
+  if (!blocks.some(b => b.quote)) return convert(text, 'escape');
+  const out: string[] = [];
+  for (const b of blocks) {
+    const body = convert(b.lines.join('\n'), 'escape').replace(/\n+$/, '');
+    if (!b.quote) {
+      // keep the blank line(s) that separated this text from a quote above it
+      const lead = b.lines.length - b.lines.findIndex(l => l.trim() !== '');
+      const blanks = lead > b.lines.length ? 0 : b.lines.length - lead;
+      out.push('\n'.repeat(Math.min(blanks, 1)) + body);
+      continue;
+    }
+    const qLines = body.split('\n').map(l => '>' + l);
+    if (b.expandable) {
+      qLines[0] = '**' + qLines[0];
+      qLines[qLines.length - 1] += '||';
+    }
+    out.push(qLines.join('\n'));
+  }
+  return out.join('\n') + '\n';
 }
 
 /**
