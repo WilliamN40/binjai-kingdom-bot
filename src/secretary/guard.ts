@@ -25,6 +25,8 @@ export interface GuardOptions {
   ownTools: string[];
   /** MCP servers the group added; all their tools run inside the group's sandbox. */
   mcpServers?: string[];
+  /** The group's own skills loaded for this run (names as in their SKILL.md). */
+  skills?: string[];
 }
 
 const deny = (reason: string): GuardDecision => ({ allowed: false, reason });
@@ -72,6 +74,12 @@ export function checkToolUse(
 
     case 'WebSearch':
       return options.webSearch ? allow : deny('Web search is turned off for this bot.');
+
+    case 'Skill': {
+      // Only the group's own skills, never Claude Code's built-in ones (which can change settings).
+      const wanted = typeof input.skill === 'string' ? input.skill.replace(/^group-skills:/, '') : '';
+      return options.skills?.includes(wanted) ? allow : deny(`"${String(input.skill)}" is not one of this group's skills.`);
+    }
 
     default:
       return deny(`The ${toolName} tool is not available to the group secretary.`);

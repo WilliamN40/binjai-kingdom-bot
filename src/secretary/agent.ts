@@ -25,6 +25,7 @@ import {
   type HookCallbackMatcher,
 } from '@anthropic-ai/claude-agent-sdk';
 import { randomBytes } from 'crypto';
+import * as path from 'path';
 import { z } from 'zod';
 import { config } from '../config.js';
 import type { ImageAttachment } from '../providers/types.js';
@@ -52,6 +53,7 @@ import {
 import { cancelSchedule, createSchedule, describeSchedule, listSchedules, repeatLimits } from './schedule.js';
 import { listSecrets } from './secrets.js';
 import { recordRateLimit } from './plan-limits.js';
+import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { methodLevel } from './telegram-api.js';
 import {
   builtinMcpServers,
@@ -199,6 +201,7 @@ This group is a forum split into topics, and every line carries its topic tag. P
 You have a private Linux workspace for this group, for work that needs computing or produces a file: counting and charting from the record, converting data, building a spreadsheet, drafting a document, keeping a running list.
 - run_command runs a bash command there. Python 3 (with pandas, matplotlib, openpyxl, python-docx and pypdf), pdftotext, ffmpeg, ImageMagick, curl, git, ssh, node, jq, sqlite3 and zip are installed. It has internet access, so when a job needs a tool that is not there, get it: pip install, npm install, or download a standalone program into the workspace.${machineLine} Addresses on internal networks are blocked.
 ${browserLine}
+- Your own skills: reusable know-how for this group lives in skills/<name>/SKILL.md in the workspace (name: lowercase letters, digits and "-"). Start each with front matter: ---, then "name: <name>" (the same as the folder), then "description: Use when ..." saying when it applies, then ---, then the instructions. From the next question on they are loaded as skills: you see each one's description and open it with the Skill tool when it applies. Only the SKILL.md text is loaded, so refer to helper scripts by their workspace path. Keep each skill to one job and short (at most 32 KB), never put secrets in one (anyone here can read them), and update a skill when you learn something that would have helped.
 - Files you create stay in the workspace between questions. write_file creates one directly, and send_file posts one in the chat (pictures appear as photos).
 - When someone asks about a file they sent (a document, video, audio or voice note), it is saved under inbox/ and the question tells you its path. Telegram limits you to files up to 20 MB coming in and 45 MB going out.
 - $RECORD points to a read-only copy of this group's record (transcript/, notes.md, members.json), so a script can analyse the history.
@@ -240,7 +243,7 @@ The script gets one JSON object on stdin and may print one JSON object on stdout
 - Output: {"actions": [...]}, or nothing at all. The actions are {"do":"reply","text":"..."}, {"do":"send","text":"..."}, {"do":"react","emoji":"👍"}, {"do":"photo","url":"https://..."} or {"do":"photo","file":"path/in/workspace.jpg"} (posts a picture as a real photo, as a reply unless "reply":false, with an optional "caption"), {"do":"delete"} (this message) or {"do":"delete","message_id":123} (an earlier message, up to 48 hours old), {"do":"pin"}, {"do":"note","text":"..."} and {"do":"ask","prompt":"..."}. "ask" hands the message to you with that instruction; it is the only action that uses Claude, so reserve it for messages that need thought.
 - A script has 5 seconds per message and runs for every message, so keep it fast and have it print nothing in the usual case. Python (.py), Node (.js, .mjs) and bash (.sh) work.
 
-To add a hook: write the script with write_file, test it with run_command by piping a sample JSON object into it, then register it with hook_save. hook_enable switches one off or on, and hook_remove unregisters it. The group's hooks are listed with each question. When you add one, say what it will do and that /hooks off <name> turns it off. Only the person who made a hook, a group admin or the owner can switch it off or remove it.`
+To add a hook: write the script with write_file, test it with run_command by piping a sample JSON object into it, then register it with hook_save. When a hook answers a slash command (like /leaderboard), give it in hook_save "commands" so it shows in the group's "/" menu. hook_enable switches one off or on, and hook_remove unregisters it. The group's hooks are listed with each question. When you add one, say what it will do and that /hooks off <name> turns it off. Only the person who made a hook, a group admin or the owner can switch it off or remove it.`
       : '';
 
   const ownCode =
@@ -739,10 +742,15 @@ function secretaryTools(params: AskParams) {
             .array(z.enum(HOOK_EVENTS))
             .optional()
             .describe('Events it runs on. Default ["message","edit"]; add "callback", "reaction" or "poll_answer" for button presses, reactions and poll votes.'),
+          commands: z
+            .array(z.object({ command: z.string().min(1).max(33), description: z.string().min(1).max(256) }))
+            .max(10)
+            .optional()
+            .describe('Slash commands the hook answers (e.g. [{"command":"mon","description":"Machine status"}]), shown in this group\'s "/" menu while the hook is on. Omit to keep the current ones; [] removes them.'),
         },
-        async ({ name, file, description, events }) => {
+        async ({ name, file, description, events, commands }) => {
           try {
-            return ok(`Registered and switched on. ${describeHook(saveHook(chatId, { name, file, description, events, createdBy: params.asker }))}`);
+            return ok(`Registered and switched on. ${describeHook(saveHook(chatId, { name, file, description, events, commands, createdBy: params.asker }))}`);
           } catch (error) {
             return failed((error as Error).message);
           }
@@ -925,6 +933,7 @@ export function buildSecretaryOptions(
   params: AskParams,
   abortController: AbortController,
   toolsUsed: string[],
+  groupSkills?: GroupSkills,
 ): Options {
   const { group } = params;
   // Claude starts in the group folder, so it has to exist even before anything was recorded.
@@ -941,7 +950,7 @@ export function buildSecretaryOptions(
     : {};
   const groupMcpNames = Object.keys(groupMcp);
 
-  const builtinTools = ['Read', 'Grep', 'Glob', ...(config.SECRETARY_WEB_SEARCH ? ['WebSearch'] : [])];
+  const builtinTools = ['Read', 'Grep', 'Glob', ...(config.SECRETARY_WEB_SEARCH ? ['WebSearch'] : []), ...(groupSkills ? ['Skill'] : [])];
 
   // Runs before every tool call, whatever the permission mode says.
   const guardHook: HookCallbackMatcher = {
@@ -952,6 +961,7 @@ export function buildSecretaryOptions(
           webSearch: config.SECRETARY_WEB_SEARCH,
           ownTools: ownToolNames,
           mcpServers: groupMcpNames,
+          skills: groupSkills?.names,
         });
         if (decision.allowed) {
           toolsUsed.push(input.tool_name.replace(SECRETARY_TOOL_PREFIX, ''));
@@ -999,9 +1009,13 @@ export function buildSecretaryOptions(
     hooks: { PreToolUse: [guardHook], PostToolUse: [activityHook] },
     mcpServers: { ...groupMcp, secretary: server },
     strictMcpConfig: true,
-    // No CLAUDE.md, user settings, skills or plugins: the prompt above is the whole configuration.
+    // No CLAUDE.md, settings files or other plugins: the prompt above is the whole configuration.
+    // The group's own skills come as a plugin folder the bot wrote itself, holding only their
+    // SKILL.md text (see skills.ts), so no hooks or settings from the workspace can get in.
     settingSources: [],
-    skills: [],
+    ...(groupSkills
+      ? { plugins: [{ type: 'local' as const, path: groupSkills.pluginDir, skipMcpDiscovery: true }], skills: groupSkills.names.map((name) => `${SKILLS_PLUGIN}:${name}`) }
+      : { skills: [] }),
     persistSession: false,
     maxTurns: params.maxTurns ?? config.SECRETARY_MAX_TURNS,
     abortController,
@@ -1036,7 +1050,12 @@ async function runSecretary(
   started: number,
   toolsUsed: string[],
 ): Promise<AskResult> {
-  const options = buildSecretaryOptions(params, abortController, toolsUsed);
+  const groupSkills = sandboxEnabled()
+    ? await loadGroupSkills(params.group.chatId, sandboxUidFor(params.group.chatId), path.basename(groupDir(params.group.chatId)), {
+        priority: params.background || params.scheduled ? 'background' : 'interactive',
+      })
+    : undefined;
+  const options = buildSecretaryOptions(params, abortController, toolsUsed, groupSkills);
 
   const text = buildPrompt(params);
   const timeout = setTimeout(() => abortController.abort(), params.timeoutMs ?? config.SECRETARY_TIMEOUT_MS);
