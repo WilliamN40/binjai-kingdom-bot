@@ -721,7 +721,7 @@ async function answer(
   const additions: string[] = [];
   const steerTarget: SteerTarget = {
     kind: 'answer',
-    // A hook-originated run answers to nobody in particular: only managers may steer it.
+    // A hook-originated run answers to nobody in particular: whoever steers it is "not the asker".
     askerId: ask.viaHook ? undefined : msg.from?.id,
     questionId: msg.message_id,
     steered: [],
@@ -1175,7 +1175,7 @@ async function steerRun(
   const chatId = group.chatId;
   const userId = msg.from?.id;
   const sentAt = ((edited ? msg.edit_date : undefined) ?? msg.date) * 1000;
-  const found = steering.lookup(chatId, aboutId, userId, isOwner(userId) || canManage(group, userId), sentAt);
+  const found = steering.lookup(chatId, aboutId, sentAt);
   if (found.kind !== 'open') return found.kind;
   // An "edit" that left the text as it was (Telegram sends some) changes nothing for the run.
   if (edited && steerSeenText.get(`${chatId}:${msg.message_id}`) === (msg.text ?? msg.caption ?? '')) return 'none';
@@ -1193,7 +1193,17 @@ async function steerRun(
   let delivered = 0;
   for (const target of found.targets) {
     const took = target.deliver(
-      (waiting) => steerText({ who, messageId: msg.message_id, text, edited, isQuestion: target.questionId === msg.message_id, job: target.kind === 'job', waiting }),
+      (waiting) =>
+        steerText({
+          who,
+          messageId: msg.message_id,
+          text,
+          edited,
+          isQuestion: target.questionId === msg.message_id,
+          job: target.kind === 'job',
+          waiting,
+          fromAsker: userId !== undefined && target.askerId === userId,
+        }),
       attachments.images,
     );
     if (!took) continue;

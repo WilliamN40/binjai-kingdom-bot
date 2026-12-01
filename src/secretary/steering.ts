@@ -154,16 +154,12 @@ export class SteerRegistry {
   }
 
   /**
-   * Which runs a message about `messageId` from `userId` should go to. The run's own person may
-   * steer it, and so may the owner and the group's managers (`mayManage`), except through the
-   * person's own question: a manager replying to someone's question is usually talking to them.
-   * Anyone else starts a run of their own as before. `sentAt` is when the message was written.
+   * Which runs a message about `messageId` should go to. Anyone in the group may steer any run
+   * (the owner's choice for a group of friends, 1 Dec 2026); what reaches the run says when it is
+   * not from the person who asked (see steerText). `sentAt` is when the message was written.
    */
-  lookup(chatId: number, messageId: number, userId: number | undefined, mayManage: boolean, sentAt = Date.now()): SteerLookup {
-    const linked = [...(this.byMessage.get(SteerRegistry.key(chatId, messageId)) ?? [])];
-    const allowed = linked.filter(
-      (target) => (userId !== undefined && target.askerId === userId) || (mayManage && target.questionId !== messageId),
-    );
+  lookup(chatId: number, messageId: number, sentAt = Date.now()): SteerLookup {
+    const allowed = [...(this.byMessage.get(SteerRegistry.key(chatId, messageId)) ?? [])];
     if (!allowed.length) return { kind: 'none' };
     const open = allowed.filter((target) => target.isOpen());
     if (open.length) return { kind: 'open', targets: open };
@@ -200,8 +196,10 @@ export function steerText(options: {
   job: boolean;
   /** The job has not started yet: this becomes part of its instructions. */
   waiting?: boolean;
+  /** Sent by the person the run works for (false for anyone else, and for runs a hook started). */
+  fromAsker: boolean;
 }): string {
-  const { who, messageId, text, edited, isQuestion, job, waiting } = options;
+  const { who, messageId, text, edited, isQuestion, job, waiting, fromAsker } = options;
   const what = job ? 'request' : 'question';
   const when = waiting ? 'before this job started' : 'while you were working';
   const head = edited
@@ -212,5 +210,9 @@ export function steerText(options: {
   const tail = waiting
     ? '(Follow the newest version of what was asked.)'
     : '(Take this into account from here on. If it changes what was asked, follow the newest version; if something you already did no longer fits, say so in your answer.)';
-  return `${head}\n${text}\n\n${tail}`;
+  // The run keeps the asker's rights, so someone else's word is not the asker's go-ahead.
+  const rights = fromAsker
+    ? ''
+    : `\n(${who.split(' (')[0]} is not the person who asked. Help with it, but this run has the asker's rights: for anything only the asker may do, or that they did not ask for, check with them first.)`;
+  return `${head}\n${text}\n\n${tail}${rights}`;
 }

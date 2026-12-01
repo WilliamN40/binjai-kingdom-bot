@@ -229,32 +229,19 @@ function fakeTarget(askerId: number | undefined, questionId: number | undefined,
   return { target, got, close: (at = Date.now()) => (closedAt = at) };
 }
 
-test('the asker steers through the question and the run\'s posts; others start their own run', () => {
+test("anyone in the group steers through the question and the run's posts", () => {
   const reg = new SteerRegistry();
   const run = fakeTarget(111, 500);
   reg.link(-1, 500, run.target); // the question
   reg.link(-1, 501, run.target); // a progress post
-
-  assert.equal(reg.lookup(-1, 500, 111, false).kind, 'open');
-  assert.equal(reg.lookup(-1, 501, 111, false).kind, 'open');
-  assert.equal(reg.lookup(-1, 501, 222, false).kind, 'none', 'someone else replying to the post');
-  assert.equal(reg.lookup(-1, 500, undefined, false).kind, 'none');
-  assert.equal(reg.lookup(-1, 999, 111, false).kind, 'none', 'an unrelated message');
-  assert.equal(reg.lookup(-2, 500, 111, false).kind, 'none', 'same number in another group');
-});
-
-test('a manager steers through the run\'s posts but not through the person\'s own question', () => {
-  const reg = new SteerRegistry();
-  const run = fakeTarget(111, 500);
-  reg.link(-1, 500, run.target);
-  reg.link(-1, 501, run.target);
-  assert.equal(reg.lookup(-1, 501, 999, true).kind, 'open');
-  assert.equal(reg.lookup(-1, 500, 999, true).kind, 'none', 'a manager replying to the question is talking to the person');
+  assert.equal(reg.lookup(-1, 500).kind, 'open');
+  assert.equal(reg.lookup(-1, 501).kind, 'open');
+  assert.equal(reg.lookup(-1, 999).kind, 'none', 'an unrelated message');
+  assert.equal(reg.lookup(-2, 500).kind, 'none', 'same number in another group');
 
   const hookRun = fakeTarget(undefined, 600);
   reg.link(-1, 601, hookRun.target);
-  assert.equal(reg.lookup(-1, 601, 111, false).kind, 'none', 'a hook-started run answers to nobody in particular');
-  assert.equal(reg.lookup(-1, 601, 999, true).kind, 'open');
+  assert.equal(reg.lookup(-1, 601).kind, 'open', 'a hook-started run too');
 });
 
 test('a message written as its run finished is a new question; one written later is not special', () => {
@@ -263,9 +250,8 @@ test('a message written as its run finished is a new question; one written later
   reg.link(-1, 500, run.target);
   const now = Date.now();
   run.close(now);
-  assert.equal(reg.lookup(-1, 500, 111, false, now + 1000).kind, 'ended');
-  assert.equal(reg.lookup(-1, 500, 111, false, now + ENDED_GRACE_MS + 1).kind, 'none');
-  assert.equal(reg.lookup(-1, 500, 222, false, now + 1000).kind, 'none', 'not for someone else either');
+  assert.equal(reg.lookup(-1, 500, now + 1000).kind, 'ended');
+  assert.equal(reg.lookup(-1, 500, now + ENDED_GRACE_MS + 1).kind, 'none');
   reg.sweep(now + 11 * 60_000);
   assert.equal(reg.size(), 0, 'forgotten after a while');
 });
@@ -277,20 +263,24 @@ test('a message linked to an answer and the job it started reaches whichever is 
   reg.link(-1, 500, answer.target);
   reg.link(-1, 500, job.target);
   answer.close();
-  const found = reg.lookup(-1, 500, 111, false);
+  const found = reg.lookup(-1, 500);
   assert.equal(found.kind, 'open');
   assert.deepEqual(found.kind === 'open' ? found.targets.map((t) => t.kind) : [], ['job']);
 });
 
 test('what reaches the run says who sent it and whether it replaces the question', () => {
-  const add = steerText({ who: 'William N (@WilliamN40)', messageId: 7, text: 'also check Gojek', edited: false, isQuestion: false, job: false });
+  const add = steerText({ who: 'William N (@WilliamN40)', messageId: 7, text: 'also check Gojek', edited: false, isQuestion: false, job: false, fromAsker: true });
   assert.match(add, /^William N \(@WilliamN40\) added this while you were working \(msg 7\):\nalso check Gojek/);
-  const edit = steerText({ who: 'W', messageId: 5, text: 'cancel the 5-person one', edited: true, isQuestion: true, job: false });
+  const edit = steerText({ who: 'W', messageId: 5, text: 'cancel the 5-person one', edited: true, isQuestion: true, job: false, fromAsker: true });
   assert.match(edit, /^W edited their question \(msg 5\) while you were working\. It now reads:\ncancel the 5-person one/);
   assert.match(edit, /newest version/);
-  const waiting = steerText({ who: 'W', messageId: 9, text: 'only 2025 photos', edited: false, isQuestion: false, job: true, waiting: true });
+  const waiting = steerText({ who: 'W', messageId: 9, text: 'only 2025 photos', edited: false, isQuestion: false, job: true, waiting: true, fromAsker: true });
   assert.match(waiting, /added this before this job started/);
   assert.doesNotMatch(waiting, /while you were working/);
-  const jobEdit = steerText({ who: 'W', messageId: 3, text: 'x', edited: true, isQuestion: true, job: true });
+  const jobEdit = steerText({ who: 'W', messageId: 3, text: 'x', edited: true, isQuestion: true, job: true, fromAsker: true });
   assert.match(jobEdit, /edited their request/);
+  assert.doesNotMatch(add, /not the person who asked/, 'nothing extra for the asker');
+  const friend = steerText({ who: 'sean (@seanwinst)', messageId: 8, text: 'make it 4, I am not coming', edited: false, isQuestion: false, job: false, fromAsker: false });
+  assert.match(friend, /sean is not the person who asked/);
+  assert.match(friend, /check with them first/);
 });
