@@ -191,28 +191,43 @@ export interface HookScriptResult {
   stderr: string;
 }
 
-const HOOK_TIMEOUT_SECONDS = 5;
+export const HOOK_TIMEOUT_SECONDS = 5;
 
-// Runs every hook file named in $HOOK_FILES with the event JSON on stdin, each with its own
-// time limit, and prints one tab-separated line per hook: file, exit code, stdout, stderr
-// (the last two base64 encoded so anything a script prints survives the trip).
-const HOOK_DISPATCHER = `
+// Runs every hook file named in $HOOK_FILES with the event JSON on stdin, all at the same time
+// (each in its own background subshell with its own time limit), and prints one tab-separated line
+// per hook in the order given: file, exit code, stdout, stderr (the last two base64 encoded so
+// anything a script prints survives the trip). Running them side by side means a message that
+// concerns 8 hooks waits for the slowest one (~0.1-0.3 s) instead of the sum of all of them.
+// Hooks must therefore not share state files with each other (none do; each keeps its own).
+export const HOOK_DISPATCHER = `
 input=$(cat)
+dir=$(mktemp -d "\${TMPDIR:-/tmp}/hooks.XXXXXX")
+n=0
 while IFS= read -r file; do
   [ -n "$file" ] || continue
-  case "$file" in
-    *.py) runner="python3" ;;
-    *.js|*.mjs) runner="node" ;;
-    *) runner="bash" ;;
-  esac
-  if [ -f "hooks/$file" ]; then
-    out=$(printf '%s' "$input" | timeout ${HOOK_TIMEOUT_SECONDS} $runner "hooks/$file" 2>"$TMPDIR/hook.err")
-    code=$?
-  else
-    out=""; code=127; echo "hooks/$file does not exist" > "$TMPDIR/hook.err"
-  fi
-  printf '%s\t%s\t%s\t%s\n' "$file" "$code" "$(printf '%s' "$out" | head -c 20000 | base64 -w0)" "$(head -c 600 "$TMPDIR/hook.err" 2>/dev/null | base64 -w0)"
+  n=$((n + 1))
+  (
+    case "$file" in
+      *.py) runner="python3" ;;
+      *.js|*.mjs) runner="node" ;;
+      *) runner="bash" ;;
+    esac
+    if [ -f "hooks/$file" ]; then
+      out=$(printf '%s' "$input" | timeout ${HOOK_TIMEOUT_SECONDS} $runner "hooks/$file" 2>"$dir/$n.err")
+      code=$?
+    else
+      out=""; code=127; echo "hooks/$file does not exist" > "$dir/$n.err"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$file" "$code" "$(printf '%s' "$out" | head -c 20000 | base64 -w0)" "$(head -c 600 "$dir/$n.err" 2>/dev/null | base64 -w0)" > "$dir/$n.line"
+  ) </dev/null &
 done <<< "$HOOK_FILES"
+wait
+i=1
+while [ "$i" -le "$n" ]; do
+  cat "$dir/$i.line" 2>/dev/null
+  i=$((i + 1))
+done
+rm -rf "$dir"
 `;
 
 /** Run a group's hook scripts against one message. Returns each script's exit code and output. */
@@ -226,7 +241,8 @@ export async function runHookScripts(
     command: HOOK_DISPATCHER,
     env: { HOOK_FILES: files.join('\n') },
     stdin: eventJson,
-    timeoutMs: (HOOK_TIMEOUT_SECONDS * files.length + 10) * 1000,
+    // Hooks run side by side, so the whole batch needs one hook's limit plus slack.
+    timeoutMs: (HOOK_TIMEOUT_SECONDS + 10) * 1000,
     lane: 'hook',
   });
 
