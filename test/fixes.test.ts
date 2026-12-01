@@ -131,3 +131,16 @@ test('a filter can be set on an existing hook without changing who made it', () 
   assert.equal(hooks.setHookWhen(chatId, 'char_pic', null)!.when, undefined);
   assert.equal(hooks.setHookWhen(chatId, 'nope', null), undefined);
 });
+
+test('a script output meant as actions is never posted raw, even when no action is usable', () => {
+  // As the BOMBANANA progress script printed it on 1 Dec: a photo from a hidden folder.
+  const printed = '{"actions": [{"do": "photo", "file": ".tmp/bn_progress_sheet.jpg", "caption": "progress", "reply": false}]}';
+  assert.equal(hooks.looksLikeActions(printed), true);
+  assert.deepEqual(hooks.parseActions(printed), [], 'the .tmp file is refused (it holds things like cookies)');
+  assert.equal(hooks.parseActions('{"actions": [{"do": "photo", "file": "bn_progress/sheet.jpg"}]}').length, 1, 'outside hidden folders it is fine');
+  assert.equal(hooks.looksLikeActions('[{"do":"react","emoji":"👍"}]'), true);
+  assert.equal(hooks.looksLikeActions('{"do":"pin"}'), true);
+  assert.equal(hooks.looksLikeActions('Good morning! 3 tasks today.'), false, 'plain text is a message');
+  assert.equal(hooks.looksLikeActions('{"temperature": 31}'), false, 'other JSON is posted as it is, as before');
+  assert.equal(hooks.looksLikeActions('{"actions": broken'), false);
+});

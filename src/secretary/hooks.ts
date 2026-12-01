@@ -409,6 +409,19 @@ export function buildHookEvent(msg: Message, topic: string | undefined, edited: 
 /** A workspace path a hook may post: relative, no "..", no hidden folders. */
 const WORKSPACE_FILE = /^(?!\/)(?!.*(?:^|\/)\.)[\w./-]{1,300}$/;
 
+/**
+ * True when output is meant as actions (a JSON list, an object with "actions", or one with "do"),
+ * whether or not any of them turn out usable: such output is never posted as a message.
+ */
+export function looksLikeActions(stdout: string): boolean {
+  try {
+    const parsed = JSON.parse(stdout.trim()) as unknown;
+    return Array.isArray(parsed) || (!!parsed && typeof parsed === 'object' && ('actions' in parsed || 'do' in parsed));
+  } catch {
+    return false;
+  }
+}
+
 export function parseActions(stdout: string): HookAction[] {
   const text = stdout.trim();
   if (!text) return [];

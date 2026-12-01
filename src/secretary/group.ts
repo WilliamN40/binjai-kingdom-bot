@@ -24,6 +24,7 @@ import {
   madeHook,
   menuCommands,
   onHooksChanged,
+  looksLikeActions,
   parseActions,
   runHooks,
   runHooksForEvent,
@@ -1800,7 +1801,8 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
       }
       // A script may print actions instead of a message.
       let actions: HookAction[] = [];
-      if (/^[[{]/.test(output)) {
+      const meantAsActions = /^[[{]/.test(output) && looksLikeActions(output);
+      if (meantAsActions) {
         try {
           actions = parseActions(output);
         } catch {
@@ -1809,6 +1811,17 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
       }
       if (actions.length) {
         await applyEventActions(api, me, chatId, target, schedule.topic, `scheduled script ${schedule.id}`, actions, () => scheduleMayModerate(group, schedule));
+      } else if (meantAsActions) {
+        // Never post the script's raw JSON (seen 1 Dec: a photo from .tmp/ was refused and the JSON
+        // went out as a message). Say once what was wrong; the script can then be fixed.
+        console.warn(`[Schedule] Script ${schedule.id} in ${chatId} printed actions, none usable: ${output.slice(0, 300)}`);
+        if (!unusableActionWarned.has(schedule.id)) {
+          unusableActionWarned.add(schedule.id);
+          await post(
+            `⚠️ The scheduled script ${file} (${schedule.id}) asked me to post or do something I could not use, so nothing was posted. ` +
+              'A file to post must be a path in the workspace outside folders starting with a dot (not .tmp/...), and each action needs its fields (see the hook rules).',
+          ).catch(() => {});
+        }
       } else if (output) {
         const text = output.slice(0, 12_000);
         const sent = await post(text);
@@ -2483,6 +2496,9 @@ function applyClaudeToken(allowed: boolean, who: string, slot: number, value: st
     return { text: (error as Error).message };
   }
 }
+
+/** Scheduled scripts already told (once per run of the bot) that their actions could not be used. */
+const unusableActionWarned = new Set<string>();
 
 /** Tests a Claude token just set from chat: reports its usage, or puts the previous one back. */
 async function reportAccountCheck(api: Api, where: Target, check: NonNullable<SecretReply['check']>): Promise<void> {
