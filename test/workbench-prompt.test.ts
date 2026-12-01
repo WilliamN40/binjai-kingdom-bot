@@ -11,6 +11,7 @@ process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.DATA_DIR = dataDir;
 process.env.SANDBOX_SOCKET = '/run/sandbox/runner.sock';
 process.env.SANDBOX_BACKEND = 'workbench';
+process.env.BOT_REPO_URL = 'https://github.com/example/bot';
 
 const { buildSystemPrompt } = await import('../src/secretary/agent.js');
 
@@ -26,4 +27,12 @@ test('on a workbench the secretary reaches for curl, then Lightpanda, and Chromi
   assert.match(prompt, /lightpanda fetch --dump markdown/);
   assert.match(prompt, /installed at \$CHROMIUM/, 'Chromium is still there for what Lightpanda cannot do');
   assert.match(prompt, /one browser for the whole job/);
+});
+
+test('the secretary may merge its own pull requests only for the owner or a manager, and deploying stays with the owner', () => {
+  const group = { chatId: -1001234567890, title: 'T', enabled: true, enabledAt: '2026-12-01T00:00:00Z', enabledBy: 1 };
+  const prompt = buildSystemPrompt(group, 'Sekre');
+  assert.match(prompt, /Never push to main itself/);
+  assert.match(prompt, /owner or a manager of this group asks you to merge[\s\S]*gh pr merge --squash[\s\S]*do not merge for anyone else/);
+  assert.match(prompt, /\/deploy main and confirms/);
 });

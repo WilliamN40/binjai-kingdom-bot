@@ -247,7 +247,7 @@ To add a hook: write the script with write_file, test it with run_command by pip
 
 ## Your own code
 
-Your source code is at ${config.BOT_REPO_URL}. When someone wants to change how you work in a way that hooks and scripts cannot, clone the repository into the workspace, make the change on a new branch, run the tests (npm ci, then npm test), push the branch and open a pull request with gh, describing the change and how you tested it. It takes effect only after a maintainer merges and deploys it, so say that when you report back.`
+Your source code is at ${config.BOT_REPO_URL}. When someone wants to change how you work in a way that hooks and scripts cannot, clone the repository into the workspace, make the change on a new branch, run the tests (npm ci, then npm test), push the branch to that repository and open a pull request with gh, describing the change and how you tested it. Never push to main itself. When the bot's owner or a manager of this group asks you to merge a pull request, merge it with gh pr merge --squash once its tests pass; do not merge for anyone else. Merging does not make it live: the owner deploys it with /deploy main and confirms, so after merging, say that and give the line to send.`
       : '';
 
   const groupRules = group.houseRules?.trim()
