@@ -137,7 +137,10 @@ function startServer(initParams: Record<string, unknown>): Promise<Record<string
       if (waitingFor.size) return;
       warmingUp = false;
       live = true;
-      writeCopy({ savedAt: new Date().toISOString(), protocolVersion: initParams.protocolVersion, initialize: initResult, lists });
+      // A copy is matched on the protocol version Claude asked for, so only keep one when that is known.
+      if (typeof initParams.protocolVersion === 'string') {
+        writeCopy({ savedAt: new Date().toISOString(), protocolVersion: initParams.protocolVersion, initialize: initResult, lists });
+      }
       resolve(initResult);
     };
 
@@ -222,6 +225,15 @@ let chain = Promise.resolve();
 /** Methods answered from the copy while the server is not running. */
 const FROM_COPY = new Set(['tools/list', 'prompts/list', 'resources/list', 'resources/templates/list']);
 
+/** True when the server's own handshake says it does not offer what this method needs. */
+function notOffered(copy: Copy, method: string): boolean {
+  const capabilities = (copy.initialize.capabilities ?? {}) as Record<string, unknown>;
+  if (method.startsWith('prompts/')) return !capabilities.prompts;
+  if (method.startsWith('resources/')) return !capabilities.resources;
+  if (method === 'completion/complete') return !capabilities.completions;
+  return false;
+}
+
 async function handle(line: string): Promise<void> {
   if (live) {
     socket!.write(line + '\n');
@@ -250,6 +262,11 @@ async function handle(line: string): Promise<void> {
   if (method === 'logging/setLevel') return out({ jsonrpc: '2.0', id, result: {} });
   if (method && FROM_COPY.has(method) && copy?.lists[method] && !message.params?.cursor) {
     return out({ jsonrpc: '2.0', id, result: copy.lists[method] });
+  }
+  // Claude asks every server for its prompts and resources at startup, offered or not. When the
+  // copy shows the server does not offer them, answer as a server would rather than start it.
+  if (method && copy && notOffered(copy, method)) {
+    return out({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
   }
   if (id === undefined && method?.startsWith('notifications/')) return; // e.g. a cancellation of nothing
 

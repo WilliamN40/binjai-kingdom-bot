@@ -149,6 +149,19 @@ test('later runs answer the handshake from the copy and start the server only on
   runner.close();
 });
 
+test("Claude's startup questions about prompts and resources a server does not offer never start it", async () => {
+  const runner = await fakeRunner();
+  const b = bridge(runner, 'fake-server --one');
+  await b.handshake();
+  b.send({ jsonrpc: '2.0', id: 11, method: 'prompts/list', params: {} });
+  b.send({ jsonrpc: '2.0', id: 12, method: 'resources/list', params: {} });
+  b.send({ jsonrpc: '2.0', id: 13, method: 'resources/templates/list', params: {} });
+  for (const id of [11, 12, 13]) assert.equal((await b.reply(id)).error.code, -32601, 'answered as a server without them would');
+  assert.equal(runner.connections.length, 0, 'still no server started');
+  await b.stop();
+  runner.close();
+});
+
 test('a different command, or a copy older than a day, starts the server at once again', async () => {
   const runner = await fakeRunner();
   const changed = bridge(runner, 'fake-server --two');
