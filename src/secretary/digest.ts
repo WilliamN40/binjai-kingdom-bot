@@ -17,6 +17,7 @@ import * as path from 'path';
 import { query, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { config } from '../config.js';
 import { subprocessEnv } from './agent.js';
+import { accountEnv, claudeAccounts, pickAccount } from './accounts.js';
 import { listGroups, type GroupState } from './state.js';
 import {
   digestPath,
@@ -75,7 +76,8 @@ async function generate(group: GroupState, day: string, transcript: string, mode
     skills: [],
     persistSession: false,
     maxTurns: 2,
-    env: subprocessEnv(),
+    // The account with the most room (the first one if all are at a limit: the digest then fails as before).
+    env: accountEnv(subprocessEnv(), pickAccount() ?? claudeAccounts()[0]),
     ...(config.CLAUDE_USE_BUNDLED_EXECUTABLE ? {} : { pathToClaudeCodeExecutable: config.CLAUDE_EXECUTABLE_PATH }),
     stderr: () => {},
   };

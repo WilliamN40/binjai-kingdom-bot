@@ -43,10 +43,14 @@ export function userMessage(text: string, images: ImageAttachment[] = []): SDKUs
  * caller handles the message another way.
  */
 export class RunInbox {
-  private readonly queue: SDKUserMessage[] = [];
+  private queue: SDKUserMessage[] = [];
+  /** Everything pushed, so a retry (see reopen) gets it all again. */
+  private readonly pushed: SDKUserMessage[] = [];
   private wake: (() => void) | undefined;
   private started = false;
   private iterating = false;
+  /** Bumped by reopen: a reader from before stops instead of taking the new attempt's messages. */
+  private epoch = 0;
   private closedAtMs: number | undefined;
 
   get isOpen(): boolean {
@@ -66,10 +70,25 @@ export class RunInbox {
     this.notify();
   }
 
+  /**
+   * Starts over for a new attempt of the same run (on another Claude account): the question
+   * again, then everything pushed so far, open for more. Whoever read the old attempt stops.
+   */
+  reopen(first: SDKUserMessage): void {
+    this.epoch++;
+    this.queue = [first, ...this.pushed];
+    this.started = true;
+    this.iterating = false;
+    this.closedAtMs = undefined;
+    this.notify();
+  }
+
   /** Hands a message to the run. False when the run no longer takes messages. */
   push(text: string, images: ImageAttachment[] = []): boolean {
     if (!this.isOpen) return false;
-    this.queue.push(userMessage(text, images));
+    const message = userMessage(text, images);
+    this.queue.push(message);
+    this.pushed.push(message);
     this.notify();
     return true;
   }
@@ -89,7 +108,9 @@ export class RunInbox {
   async *[Symbol.asyncIterator](): AsyncGenerator<SDKUserMessage> {
     if (this.iterating) throw new Error('A run inbox can only be read once.');
     this.iterating = true;
+    const epoch = this.epoch;
     for (;;) {
+      if (epoch !== this.epoch) return;
       if (this.started && this.queue.length) {
         yield this.queue.shift()!;
         continue;

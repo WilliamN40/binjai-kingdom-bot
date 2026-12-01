@@ -56,6 +56,10 @@ import { recordRateLimit } from './plan-limits.js';
 import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { RunInbox, userMessage, type SteerTarget } from './steering.js';
+import { accountEnv, allLimitedMessage, isLimitText, noteLimitHit, pickAccount, PlanLimitError } from './accounts.js';
+
+/** The extra Claude account tokens (CLAUDE_CODE_OAUTH_TOKEN_2 ...): a run only gets the one it uses. */
+const EXTRA_CLAUDE_TOKEN = /^CLAUDE_CODE_OAUTH_TOKEN_\d+$/;
 import { methodLevel } from './telegram-api.js';
 import {
   builtinMcpServers,
@@ -168,7 +172,7 @@ const SECRET_ENV = /TELEGRAM|REDDIT|OWNER_CLAIM|GITHUB/i;
 export function subprocessEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (!SECRET_ENV.test(key)) env[key] = value;
+    if (!SECRET_ENV.test(key) && !EXTRA_CLAUDE_TOKEN.test(key)) env[key] = value;
   }
   env.CLAUDE_AGENT_SDK_CLIENT_APP = 'claudegram-secretary/2.0';
   // A group's MCP server that will not start must not hold up every answer for long.
@@ -1225,24 +1229,49 @@ async function runSecretary(
   const options = buildSecretaryOptions(params, abortController, toolsUsed, groupSkills);
 
   const inbox = params.inbox ?? new RunInbox();
-  inbox.start(userMessage(buildPrompt(params), params.images ?? []));
+  const question = () => userMessage(buildPrompt(params), params.images ?? []);
   // /stop aborts the same controller, so the reason says which of the two it was.
   const timeout = setTimeout(() => abortController.abort(TIME_LIMIT), params.timeoutMs ?? config.SECRETARY_TIMEOUT_MS);
 
   const answers: string[] = [];
+  const onAnswer = async (text: string, index: number) => {
+    // After posting through the telegram tool (a poll, buttons, a reaction) there may be nothing
+    // left to say; a further answer with nothing in it is simply not posted.
+    const final = text.trim() || (index === 0 && !toolsUsed.includes('telegram') ? 'I have nothing to say to that.' : '');
+    if (params.onAnswer) {
+      if (final) await params.onAnswer(final, index);
+    } else if (final) {
+      answers.push(final);
+    }
+  };
   let outcome: CollectedRun = { answers: 0, turns: 0 };
+  // Accounts tried for this run: one that hits its plan limit before the run has done anything
+  // is swapped for another with room, and the run starts over there.
+  const tried = new Set<number>();
   try {
-    const response = query({ prompt: inbox, options });
-    outcome = await collectAnswers(response, inbox, async (text, index) => {
-      // After posting through the telegram tool (a poll, buttons, a reaction) there may be nothing
-      // left to say; a further answer with nothing in it is simply not posted.
-      const final = text.trim() || (index === 0 && !toolsUsed.includes('telegram') ? 'I have nothing to say to that.' : '');
-      if (params.onAnswer) {
-        if (final) await params.onAnswer(final, index);
-      } else if (final) {
-        answers.push(final);
+    for (;;) {
+      const account = pickAccount(tried);
+      if (!account) throw new PlanLimitError(allLimitedMessage(), 0, toolsUsed.length > 0);
+      if (tried.size === 0) inbox.start(question());
+      else inbox.reopen(question());
+      tried.add(account.index);
+      try {
+        const response = query({ prompt: inbox, options: { ...options, env: accountEnv(options.env ?? subprocessEnv(), account) } });
+        outcome = await collectAnswers(response, inbox, onAnswer, account.index);
+        break;
+      } catch (error) {
+        if (abortController.signal.aborted || !(error instanceof PlanLimitError)) throw error;
+        console.warn(`[Secretary] Claude account ${account.index} is at its limit: ${error.message}`);
+        if (toolsUsed.length === 0) continue;
+        // Starting over could do things twice: stop here, saying how to carry on.
+        throw new PlanLimitError(
+          `The bot's Claude usage ran out partway through this (account ${account.index}). ` +
+            (pickAccount() ? 'Another account has room: reply "continue" to pick up from there.' : allLimitedMessage()),
+          account.index,
+          true,
+        );
       }
-    });
+    }
   } catch (error) {
     if (abortController.signal.aborted) throw new Error(abortMessage(abortController.signal));
     throw error;
@@ -1284,15 +1313,25 @@ export async function collectAnswers(
   response: AsyncIterable<SDKMessage>,
   inbox: RunInbox,
   onAnswer: (text: string, index: number) => Promise<void>,
+  /** The Claude account the run is on, for its plan-limit readings. */
+  account = 1,
 ): Promise<CollectedRun> {
   let lastAssistantText = '';
   let answers = 0;
   let turns = 0;
   let costUsd: number | undefined;
+  // The account said it is at a limit: an error from here on is that, whatever its wording.
+  let limitSeen = false;
+  const failure = (text: string): Error => {
+    if (!limitSeen && !isLimitText(text)) return new Error(text);
+    if (!limitSeen) noteLimitHit(account);
+    return new PlanLimitError(text, account);
+  };
   try {
     for await (const message of response) {
       if (message.type === 'rate_limit_event') {
-        recordRateLimit(message.rate_limit_info);
+        recordRateLimit(message.rate_limit_info, new Date(), account);
+        if (message.rate_limit_info?.status === 'rejected') limitSeen = true;
       } else if (message.type === 'assistant') {
         const parts = message.message.content
           .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
@@ -1306,19 +1345,26 @@ export async function collectAnswers(
         if (message.total_cost_usd !== undefined) {
           costUsd = message.total_cost_usd >= (costUsd ?? 0) ? message.total_cost_usd : (costUsd ?? 0) + message.total_cost_usd;
         }
-        let text: string;
-        if (message.subtype === 'success') {
-          text = message.result || lastAssistantText;
-        } else if (message.subtype === 'error_max_turns') {
-          text = lastAssistantText || 'I worked on that for a while without reaching an answer. Could you narrow the question down?';
-        } else if (answers === 0) {
-          throw new Error(message.errors?.join('; ') || message.subtype);
-        } else {
+        // A "success" can carry an error (a reached plan limit arrives that way): never post it as an answer.
+        const errorText =
+          message.subtype === 'success'
+            ? message.is_error
+              ? message.result || 'Claude returned an error.'
+              : undefined
+            : message.subtype === 'error_max_turns'
+              ? undefined
+              : message.errors?.join('; ') || message.subtype;
+        if (errorText !== undefined) {
+          if (answers === 0) throw failure(errorText);
           // The main answer is out; a later turn (for a message handed over at the end) failed.
-          console.warn('[Secretary] A later turn of a run failed:', message.errors?.join('; ') || message.subtype);
+          console.warn('[Secretary] A later turn of a run failed:', errorText);
           lastAssistantText = '';
           continue;
         }
+        const text =
+          message.subtype === 'success'
+            ? message.result || lastAssistantText
+            : lastAssistantText || 'I worked on that for a while without reaching an answer. Could you narrow the question down?';
         lastAssistantText = '';
         try {
           await onAnswer(text, answers);
@@ -1333,7 +1379,7 @@ export async function collectAnswers(
   } catch (error) {
     if (error instanceof AnswerNotPosted) throw error.cause;
     // The SDK can report the subprocess exit after an answer was already delivered.
-    if (!answers) throw error;
+    if (!answers) throw error instanceof PlanLimitError ? error : failure((error as Error).message);
     console.warn('[Secretary] The run ended with an error after answering:', (error as Error).message);
   }
   if (!answers) throw new Error('The run ended without an answer.');

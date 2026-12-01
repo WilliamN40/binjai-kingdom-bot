@@ -88,6 +88,8 @@ import {
 import { detectTrigger } from './trigger.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
 import { endWorkById, findWork, noteWaitingJob } from './running.js';
+import { anyAccountAvailable, firstAccountBack } from './accounts.js';
+import { localWhen } from './plan-limits.js';
 
 /** Messages older than this are still recorded (Telegram replays them after downtime) but not answered. */
 const ANSWER_MAX_AGE_SECONDS = 300;
@@ -912,8 +914,12 @@ async function answer(
   } catch (error) {
     stopTyping();
     const reason = error instanceof Error ? error.message : 'unknown error';
+    // Out of Claude usage: everyone is told why, so the owner gets no failure alert for it.
+    const outOfUsage = (error as Error)?.name === 'PlanLimitError';
     if (entry.controller.signal.aborted && !/too long/.test(reason)) {
       console.log(`[Secretary] Answer in ${chatId} was stopped`);
+    } else if (outOfUsage) {
+      console.warn(`[Secretary] No Claude usage left to answer in ${chatId}: ${reason}`);
     } else {
       console.error(`[Secretary] Failed to answer in ${chatId}:`, reason);
       noteAnswerOutcome(api, false, reason);
@@ -923,7 +929,9 @@ async function answer(
       ? `Stopped: this hit the ${minutes}-minute limit for one answer. What it finished so far is kept; reply "continue" to pick up from there, or ask for it as a background job.`
       : entry.controller.signal.aborted
         ? 'Stopped.'
-        : 'Sorry, I could not answer that just now. Please try again in a moment.';
+        : outOfUsage
+          ? reason
+          : 'Sorry, I could not answer that just now. Please try again in a moment.';
     await sendPlain(api, target, friendly).catch(() => {});
   } finally {
     // From here a message meant for this run starts a new answer (see steerRun).
@@ -981,6 +989,10 @@ interface JobSpec {
   startedAt?: string;
   /** Messages that lead to the job besides its request (the one announcing it), kept for a restart. */
   steerFrom?: number[];
+  /** Times it was put back in line because the bot's Claude usage ran out (see runJob). */
+  limitRetries?: number;
+  /** The instruction it was first given, when it now runs as a continuation. */
+  originalInstruction?: string;
 }
 
 function jobsDir(): string {
@@ -1064,7 +1076,9 @@ let jobBot: { api: Api; me: BotFullInfo } | undefined;
 const jobQueue = createJobQueue<JobSpec>({
   maxRunning: MAX_JOBS_PER_GROUP,
   maxWaiting: MAX_JOBS_WAITING,
-  hold: deployPending,
+  // Also while every Claude account is at its limit: waiting jobs start once one has room again
+  // (the deploy watcher pumps the line every 10 seconds).
+  hold: () => deployPending() || !anyAccountAvailable(),
   run: runJob,
 });
 
@@ -1089,6 +1103,8 @@ async function runJob(job: JobSpec): Promise<void> {
   endWorkById(`job-${id}`);
   const steerTarget = jobSteerFor(job);
   const linkHere = (messageId: number) => linkToJob(chatId, id, messageId);
+  // Set when it ran out of Claude usage and goes back in line (after the cleanup below).
+  let requeue: JobSpec | undefined;
   console.log(`[Jobs] ${chatId}: started ${id} "${title}" for ${job.asker}`);
   try {
     const result = await askSecretary(
@@ -1134,6 +1150,17 @@ async function runJob(job: JobSpec): Promise<void> {
     const reason = (error as Error).message;
     const timedOut = /too long/.test(reason);
     const stopped = entry.controller.signal.aborted && !timedOut;
+    if (!stopped && (error as Error)?.name === 'PlanLimitError' && (job.limitRetries ?? 0) < MAX_LIMIT_RETRIES) {
+      // Out of Claude usage: back in line, to start again (from the top if it had done nothing,
+      // else as a continuation) on an account with room, or once the usage is back.
+      requeue = continueAfterLimit(job, (error as { didWork?: boolean }).didWork === true);
+      console.warn(`[Jobs] ${chatId}: ${id} ran out of Claude usage; back in line as ${requeue.id}`);
+      if (requeue.instruction !== job.instruction) {
+        const back = anyAccountAvailable() ? 'on another Claude account now' : `when the Claude usage is back${firstAccountBack() ? ` (${localWhen(firstAccountBack()!)})` : ''}`;
+        await sendPlain(api, replyTarget, `⏸ ${title}: the bot's Claude usage ran out partway. It carries on by itself ${back}, from where it stopped.`).catch(() => {});
+      }
+      return;
+    }
     console.warn(`[Jobs] ${chatId}: ${id} ${stopped ? 'stopped' : `failed: ${reason}`}`);
     const text = stopped
       ? `🧰 ${title}: stopped.`
@@ -1147,7 +1174,44 @@ async function runJob(job: JobSpec): Promise<void> {
     runningHere.delete(entry);
     forgetJob(id);
     clearMarks(api, chatId, steerTarget.steered);
+    if (requeue) {
+      try {
+        enqueueJob(requeue);
+      } catch (error) {
+        console.warn(`[Jobs] ${chatId}: could not put ${id} back in line:`, (error as Error).message);
+        await sendPlain(api, replyTarget, `⚠️ The background job "${title}" ran out of Claude usage and could not be put back in line: ${(error as Error).message}`).catch(() => {});
+      }
+    }
   }
+}
+
+/** How often a job is put back in line for running out of Claude usage before it gives up. */
+const MAX_LIMIT_RETRIES = 3;
+
+/**
+ * The job to run instead of one that ran out of Claude usage: the same job again when it had done
+ * nothing yet, else a continuation told to look at what was done and finish the rest.
+ */
+function continueAfterLimit(job: JobSpec, didWork: boolean): JobSpec {
+  const original = job.originalInstruction ?? job.instruction;
+  const at = localTime(new Date()).stamp;
+  return {
+    ...job,
+    id: Math.random().toString(16).slice(2, 6),
+    state: 'queued',
+    queuedAt: new Date().toISOString(),
+    startedAt: undefined,
+    limitRetries: (job.limitRetries ?? 0) + 1,
+    ...(didWork
+      ? {
+          originalInstruction: original,
+          instruction:
+            `Continue the background job "${job.title}". Its run was cut off at ${at} because the bot's Claude account ran out of usage. ` +
+            'First look at what it already did (files in the workspace, its progress message, the group record), then do only what is left. ' +
+            `Do not repeat anything that sends or changes something outside the workspace.\n\nThe original instruction:\n${original}`,
+        }
+      : {}),
+  };
 }
 
 /** Who a background job runs for and where its result goes. */
@@ -1184,20 +1248,25 @@ function jobStarter(api: Api, me: BotFullInfo, group: GroupState, origin: JobOri
       state: 'queued',
       queuedAt: new Date().toISOString(),
     };
-    saveJob(job);
-    // Before submitting: a job with room starts at once, and must be steerable from its first step.
-    // Listed as waiting for the other runs to see (and pass things to); starting it unlists it.
-    const steerTarget = jobSteerFor(job);
-    if (job.replyTo) steering.link(job.chatId, job.replyTo, steerTarget);
-    noteWaitingJob(job.chatId, job.id, { asker: job.asker, request: `${title}: ${instruction}`, steer: steerTarget });
-    try {
-      const { state, ahead } = jobQueue.submit(job);
-      return { id: job.id, ahead, started: state === 'started' };
-    } catch (error) {
-      forgetJob(job.id);
-      throw error;
-    }
+    return enqueueJob(job);
   };
+}
+
+/** Saves a job and puts it in line (it starts at once when there is room). */
+function enqueueJob(job: JobSpec): StartedJob {
+  saveJob(job);
+  // Before submitting: a job with room starts at once, and must be steerable from its first step.
+  // Listed as waiting for the other runs to see (and pass things to); starting it unlists it.
+  const steerTarget = jobSteerFor(job);
+  if (job.replyTo) steering.link(job.chatId, job.replyTo, steerTarget);
+  noteWaitingJob(job.chatId, job.id, { asker: job.asker, request: `${job.title}: ${job.instruction}`, steer: steerTarget });
+  try {
+    const { state, ahead } = jobQueue.submit(job);
+    return { id: job.id, ahead, started: state === 'started' };
+  } catch (error) {
+    forgetJob(job.id);
+    throw error;
+  }
 }
 
 /**
@@ -1779,7 +1848,9 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
       const next = repeats ? ' It runs again at its next time.' : ' It was a one-off: ask me to finish it.';
       const why = /too long/.test((error as Error).message)
         ? ` It hit the ${Math.round(config.SECRETARY_TIMEOUT_MS / 60_000)}-minute limit; what it saved in the workspace is kept.${next}`
-        : next;
+        : (error as Error)?.name === 'PlanLimitError'
+          ? ` ${(error as Error).message}${next}`
+          : next;
       await post(`⚠️ The scheduled task "${schedule.text.slice(0, 80)}" (${schedule.id}) could not be completed this time.${why}`).catch(() => {});
     } finally {
       inFlight--;

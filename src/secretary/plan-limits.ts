@@ -1,7 +1,8 @@
 /**
  * The Claude subscription's usage windows (the 5-hour session limit and the weekly limit), as
  * the Claude Agent SDK reports them in `rate_limit_event` messages during runs. Nothing is
- * fetched: the latest reading is kept in DATA_DIR/plan-limits.json and shown by /usage.
+ * fetched: the latest reading per Claude account is kept in DATA_DIR/plan-limits.json, shown by
+ * /usage, and used to pick the account a run starts on (see accounts.ts).
  *
  * The documented part of the event is status / resetsAt / utilization for one window. The CLI
  * also sends `unifiedWindows` with both windows (seen with Claude Code 2.1.332); that part is
@@ -26,23 +27,33 @@ export interface PlanWindow {
 }
 
 type PlanLimits = Partial<Record<WindowName, PlanWindow>>;
+/** Readings per Claude account, by its number (1 = CLAUDE_CODE_OAUTH_TOKEN, 2 = CLAUDE_CODE_OAUTH_TOKEN_2, ...). */
+type AllLimits = Record<string, PlanLimits>;
 
 const WINDOWS: Record<WindowName, string> = { five_hour: '5-hour', seven_day: 'Weekly' };
 
-let cache: PlanLimits | null = null;
+let cache: AllLimits | null = null;
 
 function filePath(): string {
   return path.join(config.DATA_DIR, 'plan-limits.json');
 }
 
-function load(): PlanLimits {
+function load(): AllLimits {
   if (cache) return cache;
   try {
-    cache = JSON.parse(fs.readFileSync(filePath(), 'utf8')) as PlanLimits;
+    const raw = JSON.parse(fs.readFileSync(filePath(), 'utf8')) as Record<string, unknown>;
+    // Before there were several accounts the file held one account's windows at the top level.
+    cache = 'five_hour' in raw || 'seven_day' in raw ? { 1: raw as PlanLimits } : (raw as AllLimits);
   } catch {
     cache = {};
   }
   return cache;
+}
+
+function save(all: AllLimits): void {
+  cache = all;
+  fs.mkdirSync(config.DATA_DIR, { recursive: true });
+  atomicWriteFileSync(filePath(), JSON.stringify(all, null, 2));
 }
 
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
@@ -55,8 +66,8 @@ function readWindow(raw: unknown, seenAt: string): PlanWindow | undefined {
   return reading.utilization === undefined && reading.resetsAt === undefined && reading.status === undefined ? undefined : reading;
 }
 
-/** Keep the windows from one rate_limit_event's rate_limit_info. Never throws. */
-export function recordRateLimit(info: unknown, now = new Date()): void {
+/** Keep the windows from one rate_limit_event's rate_limit_info, for `account`. Never throws. */
+export function recordRateLimit(info: unknown, now = new Date(), account = 1): void {
   try {
     if (!info || typeof info !== 'object') return;
     const i = info as Record<string, unknown>;
@@ -74,12 +85,52 @@ export function recordRateLimit(info: unknown, now = new Date()): void {
       if (w) update[type as WindowName] = w;
     }
     if (!Object.keys(update).length) return;
-    cache = { ...load(), ...update };
-    fs.mkdirSync(config.DATA_DIR, { recursive: true });
-    atomicWriteFileSync(filePath(), JSON.stringify(cache, null, 2));
+    const all = load();
+    save({ ...all, [account]: { ...all[account], ...update } });
   } catch (error) {
     console.warn('[PlanLimits] Could not record the rate limit reading:', (error as Error).message);
   }
+}
+
+/**
+ * Notes that `account` hit a limit when no reading said when it ends (the error text alone):
+ * it is treated as reached until `untilMs`, then tried again.
+ */
+export function recordLimitReached(account: number, untilMs: number, now = new Date()): void {
+  try {
+    const all = load();
+    const current = all[account]?.five_hour;
+    // A reading from the event itself is better: keep it when it already says "rejected".
+    if (current?.status === 'rejected' && (current.resetsAt ?? 0) * 1000 > now.getTime()) return;
+    save({
+      ...all,
+      [account]: { ...all[account], five_hour: { ...current, status: 'rejected', resetsAt: Math.ceil(untilMs / 1000), seenAt: now.toISOString() } },
+    });
+  } catch (error) {
+    console.warn('[PlanLimits] Could not record a reached limit:', (error as Error).message);
+  }
+}
+
+/** Until when (ms) `account` is at one of its limits, or undefined when it can be used. */
+export function limitedUntil(account: number, now = Date.now()): number | undefined {
+  let until: number | undefined;
+  for (const w of Object.values(load()[account] ?? {})) {
+    if (w?.status !== 'rejected' || w.resetsAt === undefined) continue;
+    const resets = w.resetsAt * 1000;
+    if (resets > now) until = Math.max(until ?? 0, resets);
+  }
+  return until;
+}
+
+/** How full `account` is, 0..1: the fuller of its open windows (0 when nothing is known yet). */
+export function accountLoad(account: number, now = Date.now()): number {
+  let load_ = 0;
+  for (const w of Object.values(load()[account] ?? {})) {
+    if (!w || w.utilization === undefined) continue;
+    if (w.resetsAt !== undefined && w.resetsAt * 1000 <= now) continue; // that window has started over
+    load_ = Math.max(load_, w.utilization);
+  }
+  return load_;
 }
 
 function when(unixSeconds: number, now: Date): string {
@@ -92,9 +143,12 @@ function when(unixSeconds: number, now: Date): string {
   return `${at.toLocaleDateString('en-GB', { timeZone: zone, weekday: 'short', day: 'numeric', month: 'short' })} ${time}`;
 }
 
-/** Lines for /usage: how much of each subscription window is used and when it resets. */
-export function describePlanLimits(now = new Date()): string {
-  const limits = load();
+/** A local time for messages ("today 23:00"). */
+export function localWhen(ms: number, now = new Date()): string {
+  return when(Math.floor(ms / 1000), now);
+}
+
+function windowLines(limits: PlanLimits, now: Date): string[] {
   const lines: string[] = [];
   for (const name of Object.keys(WINDOWS) as WindowName[]) {
     const w = limits[name];
@@ -109,9 +163,29 @@ export function describePlanLimits(now = new Date()): string {
     const resets = w.resetsAt !== undefined ? `, resets ${when(w.resetsAt, now)}` : '';
     lines.push(`• ${label}: ${used}${state}${resets}`);
   }
-  if (!lines.length) return 'Claude plan limits: no reading yet (one arrives with the next answer).';
-  const seen = Math.max(...Object.values(limits).map((w) => Date.parse(w!.seenAt)));
-  return [`Claude plan limits (whole bot account, as of ${when(Math.floor(seen / 1000), now)}):`, ...lines].join('\n');
+  return lines;
+}
+
+/**
+ * Lines for /usage: how much of each subscription window is used and when it resets, for each of
+ * the bot's `accounts` Claude accounts.
+ */
+export function describePlanLimits(now = new Date(), accounts = 1): string {
+  const all = load();
+  const seenTimes = Object.values(all).flatMap((limits) => Object.values(limits ?? {}).map((w) => Date.parse(w!.seenAt)));
+  if (accounts <= 1) {
+    const lines = windowLines(all[1] ?? {}, now);
+    if (!lines.length) return 'Claude plan limits: no reading yet (one arrives with the next answer).';
+    const seen = Math.max(...Object.values(all[1] ?? {}).map((w) => Date.parse(w!.seenAt)));
+    return [`Claude plan limits (whole bot account, as of ${when(Math.floor(seen / 1000), now)}):`, ...lines].join('\n');
+  }
+  const parts: string[] = [];
+  for (let account = 1; account <= accounts; account++) {
+    const lines = windowLines(all[account] ?? {}, now);
+    parts.push(`Account ${account}:`, ...(lines.length ? lines : ['• no reading yet (one arrives with its next answer)']));
+  }
+  const asOf = seenTimes.length ? ` as of ${when(Math.floor(Math.max(...seenTimes) / 1000), now)}` : '';
+  return [`Claude plan limits (${accounts} accounts, the bot uses the one with the most room${asOf}):`, ...parts].join('\n');
 }
 
 /** For tests: forget the in-memory copy. */
