@@ -6,11 +6,17 @@
  * it is information for the runs to act on.
  */
 
+import type { SteerTarget } from './steering.js';
+
 export type WorkKind = 'answer' | 'background job' | 'scheduled task';
 
 export interface RunningWork {
   id: string;
   kind: WorkKind;
+  /** A background job still waiting in line to start. */
+  waiting?: boolean;
+  /** How to pass it a message (answers and jobs; not scheduled tasks). */
+  steer?: SteerTarget;
   /** Who asked, as the transcript shows them. */
   asker: string;
   /** The request, shortened. */
@@ -23,20 +29,48 @@ const MAX_ACTIONS = 12;
 const byGroup = new Map<number, Map<string, RunningWork>>();
 let counter = 0;
 
-export function startWork(chatId: number, input: { kind: WorkKind; asker: string; request: string }, now = Date.now()): string {
-  const id = `w${++counter}`;
+interface WorkInput {
+  kind: WorkKind;
+  asker: string;
+  request: string;
+  steer?: SteerTarget;
+}
+
+function addWork(chatId: number, id: string, input: WorkInput, waiting: boolean, now: number): void {
   const request = input.request.replace(/\s+/g, ' ').trim();
   const group = byGroup.get(chatId) ?? new Map<string, RunningWork>();
   byGroup.set(chatId, group);
   group.set(id, {
     id,
     kind: input.kind,
+    ...(waiting ? { waiting: true } : {}),
+    ...(input.steer ? { steer: input.steer } : {}),
     asker: input.asker,
     request: request.length > 160 ? `${request.slice(0, 157)}…` : request,
     startedAt: now,
     actions: [],
   });
+}
+
+export function startWork(chatId: number, input: WorkInput, now = Date.now()): string {
+  const id = `w${++counter}`;
+  addWork(chatId, id, input, false, now);
   return id;
+}
+
+/** Lists a background job waiting in line (as `job-<id>`) until it starts or is dropped (endWorkById). */
+export function noteWaitingJob(chatId: number, jobId: string, input: Omit<WorkInput, 'kind'>, now = Date.now()): void {
+  addWork(chatId, `job-${jobId}`, { ...input, kind: 'background job' }, true, now);
+}
+
+/** The entry with this id in the group, running or waiting. */
+export function findWork(chatId: number, id: string): RunningWork | undefined {
+  return byGroup.get(chatId)?.get(id.trim().replace(/^\[|\]$/g, ''));
+}
+
+/** Removes an entry whichever group it is in (for waiting jobs, which are dropped by id). */
+export function endWorkById(id: string): void {
+  for (const chatId of [...byGroup.keys()]) endWork(chatId, id);
 }
 
 export function noteWorkAction(chatId: number, id: string, text: string, now = Date.now()): void {
@@ -53,7 +87,7 @@ export function endWork(chatId: number, id: string): void {
   if (group.size === 0) byGroup.delete(chatId);
 }
 
-/** Everything else running in the group, oldest first. */
+/** Everything else running or waiting in the group, oldest first. */
 export function otherWork(chatId: number, exceptId?: string): RunningWork[] {
   return [...(byGroup.get(chatId)?.values() ?? [])].filter((w) => w.id !== exceptId).sort((a, b) => a.startedAt - b.startedAt);
 }
@@ -67,10 +101,13 @@ function ago(ms: number): string {
 export function describeOtherWork(chatId: number, exceptId?: string, now = Date.now()): string {
   return otherWork(chatId, exceptId)
     .map((w) => {
+      // The id is how steer_running_work names it; only runs that take messages get one.
+      const id = w.steer ? `[${w.id}] ` : '';
+      if (w.waiting) return `- ${id}${w.kind} for ${w.asker}, waiting in line since ${ago(now - w.startedAt)}: "${w.request}"`;
       const done = w.actions.length
         ? `done so far: ${w.actions.map((a) => `${a.text} (${ago(now - a.at)})`).join('; ')}`
         : 'no actions yet';
-      return `- ${w.kind} for ${w.asker}, started ${ago(now - w.startedAt)}: "${w.request}" (${done})`;
+      return `- ${id}${w.kind} for ${w.asker}, started ${ago(now - w.startedAt)}: "${w.request}" (${done})`;
     })
     .join('\n');
 }

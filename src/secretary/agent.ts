@@ -55,7 +55,7 @@ import { listSecrets } from './secrets.js';
 import { recordRateLimit } from './plan-limits.js';
 import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
-import { RunInbox, userMessage } from './steering.js';
+import { RunInbox, userMessage, type SteerTarget } from './steering.js';
 import { methodLevel } from './telegram-api.js';
 import {
   builtinMcpServers,
@@ -143,6 +143,15 @@ export interface AskParams {
    * just as it finished gets a further answer. Without this the answers come back joined in `text`.
    */
   onAnswer?: (text: string, index: number) => Promise<void>;
+  /** How other runs pass this run a message; it is listed with an id among the group's running work. */
+  steer?: SteerTarget;
+  /**
+   * Passes the message this run is answering to another running answer or job (by its id in
+   * <running>), when it belongs to that task. Resolves to what to tell the model; throws if refused.
+   */
+  passOn?: (workId: string, why: string) => Promise<string>;
+  /** Hands a message that was passed to this run back, to be answered on its own. Throws if refused. */
+  handBack?: (messageId: number, why: string) => string;
 }
 
 export interface AskResult {
@@ -344,7 +353,7 @@ How you behave in this group is set in its settings, which the group_settings to
 
 When someone asks you to remember, note down or keep track of something (a decision, a deadline, a task, a preference), save it with the save_note tool and confirm in a few words. Your notes are shown to you with every question, numbered. The numbers are only for your own tools: nobody in the group can see them and they shift when a note is removed, so never mention a note by its number ("note #12") in a message; say what the note says instead ("I've noted that Parvez needs halal food"). The same goes for other handles only you see, such as file paths of your own notes and backups: mention them only when someone asks where something is kept. When a note is outdated or contradicted (a preference changed, a plan was cancelled, someone asks to forget it), fix it with note_edit or note_remove instead of adding a contradicting note.
 
-While you work, the person can edit their question or reply to add something; it reaches you between steps as a message starting "<name> edited their question…" or "<name> added this while you were working…". Treat it as part of the request: the newest version wins. If it changes something you already did, say so plainly in your answer.
+While you work, the person can edit their question or reply to add something; it reaches you between steps as a message starting "<name> edited their question…" or "<name> added this while you were working…". Treat it as part of the request: the newest version wins. If it changes something you already did, say so plainly in your answer. If such a message is not about your task at all, hand it back with answer_separately so it gets its own answer. The other way round: if what you were just asked clearly belongs to another answer or job listed in <running> (a correction, addition or follow-up to it), pass it there with steer_running_work instead of doing the same work twice, and just say where it went.
 
 Never contact anyone outside this group on someone's behalf (a WhatsApp or other chat message, an email, a form, a booking, a cancellation, a payment) unless the person asking clearly told you to send that exact thing. When you are not sure, or the wording, the recipient or the details are yours rather than theirs, show the exact message and recipient here first and send it only after they confirm. Messages in the group that complain or think aloud ("ya yg dicancel yg 5 org dong") are not instructions to contact anyone. A message sent outside cannot be taken back, and unofficial chat links (such as WhatsApp through the workspace) get the account restricted when they message people who did not write first.${telegramSection}${sandbox}${schedules}${hooks}${mcp}${ownCode}${house}${groupRules}
 
@@ -582,6 +591,52 @@ function secretaryTools(params: AskParams) {
       },
     ) as never,
   ];
+
+  if (params.passOn) {
+    const passOn = params.passOn;
+    tools.push(
+      tool(
+        'steer_running_work',
+        'Pass what you were asked to another answer or background job that is already running or waiting (listed in <running> with an id like [w12] or [job-1a2b]), ' +
+          'when it clearly belongs to that task: a correction, an addition or a follow-up to it (e.g. "make it 4 people" while another run is booking). ' +
+          'The person\'s own words go to it as they wrote them, with your reason. Then do not do the work yourself: finish with one short line saying where it went. ' +
+          'Only when it is clearly the same task; when unsure, answer it yourself.',
+        {
+          work: z.string().min(1).max(40).describe('The id from <running>, e.g. "w12" or "job-1a2b".'),
+          why: z.string().min(1).max(300).describe('One line: why this belongs to that task.'),
+        },
+        async ({ work, why }) => {
+          try {
+            return ok(await passOn(work, why));
+          } catch (error) {
+            return failed((error as Error).message);
+          }
+        },
+      ) as never,
+    );
+  }
+
+  if (params.handBack) {
+    const handBack = params.handBack;
+    tools.push(
+      tool(
+        'answer_separately',
+        'Hand back a message that was passed to you while you work (by a reply, an edit or another run) when it is not about your task at all, ' +
+          'so it gets an answer of its own from a new run instead of being mixed into yours. Each message can be handed back once. Then leave it alone.',
+        {
+          message: z.number().int().describe('Its msg number, as shown where it reached you.'),
+          why: z.string().min(1).max(300).describe('One line: why it is not part of your task.'),
+        },
+        async ({ message, why }) => {
+          try {
+            return ok(handBack(message, why));
+          } catch (error) {
+            return failed((error as Error).message);
+          }
+        },
+      ) as never,
+    );
+  }
 
   if (params.startJob) {
     const startJob = params.startJob;
@@ -1120,6 +1175,7 @@ export async function askSecretary(params: AskParams, abortController = new Abor
     kind: params.background ? 'background job' : params.scheduled ? 'scheduled task' : 'answer',
     asker: params.asker,
     request: params.question,
+    steer: params.steer,
   });
   params = { ...params, workId };
   try {

@@ -48,3 +48,28 @@ test('long requests are shortened and only the latest actions are kept', () => {
   assert.equal(work.actions[0].text, 'step 8');
   running.endWork(chat, id);
 });
+
+test('runs that take messages are listed with an id, waiting jobs too, and can be found by it', () => {
+  const chat = -1001234500001;
+  const t0 = 1_800_000_000_000;
+  const target = { kind: 'answer', steered: [], deliver: () => true, isOpen: () => true, closedAt: () => undefined } as never;
+  const booking = running.startWork(chat, { kind: 'answer', asker: 'Steven', request: 'book SALAI for 5', steer: target }, t0);
+  const task = running.startWork(chat, { kind: 'scheduled task', asker: 'William', request: 'lunch link' }, t0);
+  running.noteWaitingJob(chat, '1a2b', { asker: 'sean', request: 'ian pics: download the rest', steer: target }, t0);
+  const me = running.startWork(chat, { kind: 'answer', asker: 'sean', request: 'make it 4' }, t0 + 1000);
+
+  const seen = running.describeOtherWork(chat, me, t0 + 10_000);
+  assert.ok(seen.includes(`- [${booking}] answer for Steven`), seen);
+  assert.match(seen, /- scheduled task for William/, 'no id: a scheduled task takes no messages');
+  assert.ok(!seen.includes(`[${task}]`));
+  assert.match(seen, /- \[job-1a2b\] background job for sean, waiting in line since 10 s ago: "ian pics: download the rest"/);
+
+  assert.equal(running.findWork(chat, booking)?.steer, target);
+  assert.equal(running.findWork(chat, `[${booking}]`)?.id, booking, 'brackets as shown are fine');
+  assert.equal(running.findWork(chat, 'job-1a2b')?.waiting, true);
+  assert.equal(running.findWork(-1, booking), undefined, 'not across groups');
+
+  running.endWorkById('job-1a2b');
+  assert.equal(running.findWork(chat, 'job-1a2b'), undefined);
+  for (const id of [booking, task, me]) running.endWork(chat, id);
+});

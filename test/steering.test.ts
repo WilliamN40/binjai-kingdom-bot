@@ -10,7 +10,7 @@ process.env.TELEGRAM_BOT_TOKEN = 'test-token';
 process.env.DATA_DIR = dataDir;
 process.env.SECRETARY_TIMEZONE = 'Asia/Singapore';
 
-const { RunInbox, SteerRegistry, steerText, userMessage, ENDED_GRACE_MS } = await import('../src/secretary/steering.js');
+const { RunInbox, SteerRegistry, steerText, passOnText, userMessage, ENDED_GRACE_MS } = await import('../src/secretary/steering.js');
 const { collectAnswers } = await import('../src/secretary/agent.js');
 type SteerTarget = import('../src/secretary/steering.js').SteerTarget;
 
@@ -283,4 +283,29 @@ test('what reaches the run says who sent it and whether it replaces the question
   const friend = steerText({ who: 'sean (@seanwinst)', messageId: 8, text: 'make it 4, I am not coming', edited: false, isQuestion: false, job: false, fromAsker: false });
   assert.match(friend, /sean is not the person who asked/);
   assert.match(friend, /check with them first/);
+});
+
+test('a message handed back no longer leads to the run that handed it back', () => {
+  const reg = new SteerRegistry();
+  const run = fakeTarget(111, 500);
+  reg.link(-1, 500, run.target);
+  reg.link(-1, 777, run.target); // a reply passed to it
+  reg.unlink(-1, 777, run.target);
+  assert.equal(reg.lookup(-1, 777).kind, 'none');
+  assert.equal(reg.lookup(-1, 500).kind, 'open', 'its question still does');
+  reg.unlink(-1, 999, run.target); // nothing linked: no error
+});
+
+test('a run told about a passed-on message hears who asked, why it came, and how to hand it back', () => {
+  const text = passOnText({ who: 'sean (@seanwinst)', messageId: 32540, text: 'make it 4 people', why: 'it is about the SALAI booking you are making', fromAsker: false });
+  assert.match(text, /^sean \(@seanwinst\) asked this \(msg 32540\) while you were working\. Another of your runs picked it up and passed it to you/);
+  assert.match(text, /its reason: it is about the SALAI booking you are making/);
+  assert.ok(text.includes('\nmake it 4 people\n'), 'the person\'s words, as written');
+  assert.match(text, /hand it back with answer_separately/);
+  assert.match(text, /sean is not the person who asked/);
+  const own = passOnText({ who: 'W', messageId: 1, text: 'x', why: 'y', fromAsker: true, waiting: true });
+  assert.match(own, /before this job started/);
+  assert.doesNotMatch(own, /not the person who asked/);
+  const added = steerText({ who: 'W', messageId: 7, text: 'what is 17*3', edited: false, isQuestion: false, job: false, fromAsker: true });
+  assert.match(added, /If msg 7 is not about your task at all, hand it back with answer_separately/);
 });

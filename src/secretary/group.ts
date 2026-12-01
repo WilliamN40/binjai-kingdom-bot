@@ -86,7 +86,8 @@ import {
   transcriptStats,
 } from './transcript.js';
 import { detectTrigger } from './trigger.js';
-import { RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
+import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
+import { endWorkById, findWork, noteWaitingJob } from './running.js';
 
 /** Messages older than this are still recorded (Telegram replays them after downtime) but not answered. */
 const ANSWER_MAX_AGE_SECONDS = 300;
@@ -180,6 +181,46 @@ const steerSeenText = new Map<string, string>();
 function noteSeenText(msg: Message): void {
   if (steerSeenText.size > 5000) steerSeenText.clear();
   steerSeenText.set(`${msg.chat.id}:${msg.message_id}`, msg.text ?? msg.caption ?? '');
+}
+
+/** Messages passed to a run (by a reply, an edit or another run), so that run can hand one back. */
+const passedMessages = new Map<string, { msg: Message; topic?: string }>();
+/** Messages handed back once: they get their own answer and are never passed on again (no ping-pong). */
+const handedBack = new Set<string>();
+
+function notePassed(msg: Message): void {
+  if (passedMessages.size > 2000) passedMessages.clear();
+  passedMessages.set(`${msg.chat.id}:${msg.message_id}`, { msg, topic: topicOf(msg) });
+}
+
+/**
+ * Lets a run hand back a message that reached it while it worked but is not about its task: a
+ * new answer is started for it, as if it had been asked on its own. Only messages passed to this
+ * run qualify, each once.
+ */
+function handBackFor(api: Api, me: BotFullInfo, group: GroupState, target: SteerTarget, task: string) {
+  const taskLine = task.replace(/\s+/g, ' ').trim().slice(0, 120);
+  return (messageId: number, why: string): string => {
+    const key = `${group.chatId}:${messageId}`;
+    if (messageId === target.questionId) throw new Error('That is the request you are working on: answer it.');
+    const passed = passedMessages.get(key);
+    if (!passed || !target.steered.includes(messageId)) throw new Error(`msg ${messageId} was not passed to you while you worked, so there is nothing to hand back.`);
+    if (handedBack.has(key)) throw new Error(`msg ${messageId} was already handed back once.`);
+    if (handedBack.size > 5000) handedBack.clear();
+    handedBack.add(key);
+    steering.unlink(group.chatId, messageId, target);
+    target.steered.splice(target.steered.indexOf(messageId), 1);
+    const mention = new RegExp(`@${me.username}\\b`, 'gi');
+    const text =
+      (passed.msg.text ?? passed.msg.caption ?? '').replace(mention, ' ').replace(/\s+/g, ' ').trim() ||
+      `They sent you this without a question: ${describeContent(passed.msg)}`;
+    const reason = why.replace(/\s+/g, ' ').trim().slice(0, 300);
+    console.log(`[Secretary] msg ${messageId} in ${group.chatId} handed back by the run on "${taskLine}": ${reason}`);
+    answerInBackground(api, me, group, passed.msg, passed.topic, {
+      question: `${text}\n\n(This first reached the run working on "${taskLine}", which handed it back as not part of its task: ${reason}. Answer it on its own.)`,
+    });
+    return `Handed back: msg ${messageId} now gets its own answer from a new run. Leave it out of yours.`;
+  };
 }
 
 function botLabel(me: BotFullInfo): string {
@@ -740,6 +781,8 @@ async function answer(
   const linkToRun = (messageId: number) => steering.link(chatId, messageId, steerTarget);
   // Jobs this answer starts: the message announcing them also leads to them.
   const startedJobs: string[] = [];
+  // Set when this run passes its question to another run, which then owns the ✍ mark on it.
+  let passedOn = false;
 
   try {
     const replied =
@@ -768,6 +811,37 @@ async function answer(
       if (!sent) return;
       recordBotMessage(me, sent, text, `reply to msg ${msg.message_id} by ${senderOf(msg).name}`, answerTopic);
       for (const jobId of startedJobs) linkToJob(chatId, jobId, sent.message_id);
+    };
+    // Passes this question to another running answer or job it belongs to (steer_running_work).
+    const passOn = async (workId: string, why: string): Promise<string> => {
+      const key = `${chatId}:${msg.message_id}`;
+      if (handedBack.has(key)) throw new Error('This message was handed back to be answered on its own: answer it yourself.');
+      if (passedOn) throw new Error('You already passed it on.');
+      const work = findWork(chatId, workId);
+      const other = work?.steer;
+      if (!work || !other) throw new Error(`No running answer or job "${workId}" takes messages: check the ids in <running> (or group_activity).`);
+      if (other === steerTarget) throw new Error('That is this run.');
+      const who = senderLabel(senderOf(msg));
+      const text = [ask.question, ...attachments.notes].join('\n');
+      const took = other.deliver(
+        (waiting) =>
+          passOnText({ who, messageId: msg.message_id, text, why, waiting, fromAsker: msg.from?.id !== undefined && other.askerId === msg.from.id }),
+        attachments.images,
+      );
+      if (!took) throw new Error('That run has just finished and takes nothing more: answer it yourself.');
+      passedOn = true;
+      other.steered.push(msg.message_id);
+      // Later edits of the message reach that run too.
+      steering.link(chatId, msg.message_id, other);
+      notePassed(msg);
+      api.setMessageReaction(chatId, msg.message_id, [{ type: 'emoji', emoji: '✍' }]).catch((error) => {
+        console.warn(`[Secretary] Could not mark msg ${msg.message_id} in ${chatId} as passed on:`, (error as Error).message);
+      });
+      console.log(`[Secretary] msg ${msg.message_id} in ${chatId} passed on to ${work.id} by its own run`);
+      return (
+        `Passed to the ${work.kind} for ${work.asker} ("${work.request}"); the message is marked ✍. ` +
+        `Do not do that work yourself: finish with one short line telling ${senderOf(msg).name} where it went.`
+      );
     };
     const startJob = ask.viaHook
       ? undefined
@@ -810,6 +884,10 @@ async function answer(
             stopTyping();
             await post(text);
           },
+          steer: steerTarget,
+          // A hook's message is not a person's request to route elsewhere.
+          passOn: ask.viaHook ? undefined : passOn,
+          handBack: handBackFor(api, me, group, steerTarget, ask.question),
         },
         entry.controller,
       ),
@@ -854,8 +932,9 @@ async function answer(
     inFlight--;
     // Answered, failed or stopped: either way it is settled and must not be retried.
     clearPending(msg);
-    // Remove the 👀 mark and the ✍ marks on what was added while it worked (see clearMarks).
-    clearMarks(api, chatId, [msg.message_id, ...steerTarget.steered]);
+    // Remove the 👀 mark and the ✍ marks on what was added while it worked (see clearMarks). A
+    // question passed on to another run keeps its ✍ until that run ends.
+    clearMarks(api, chatId, [msg.message_id, ...steerTarget.steered].filter((id) => !(passedOn && id === msg.message_id)));
   }
 }
 
@@ -915,9 +994,10 @@ function saveJob(job: JobSpec): void {
 
 function forgetJob(id: string): void {
   fs.rmSync(path.join(jobsDir(), `${id}.json`), { force: true });
-  // Finished, failed, stopped or dropped: it takes no more messages.
+  // Finished, failed, stopped or dropped: it takes no more messages, and is no longer listed as waiting.
   const steer = jobSteers.get(id);
   if (steer && steer.closedAt === undefined) steer.closedAt = Date.now();
+  endWorkById(`job-${id}`);
 }
 
 /** The input of each running job, for messages sent while it works. */
@@ -1002,9 +1082,11 @@ async function runJob(job: JobSpec): Promise<void> {
   const runningHere = running.get(chatId) ?? new Set<RunningAnswer>();
   running.set(chatId, runningHere);
   runningHere.add(entry);
-  // From now on what is sent to the job reaches the run instead of its instructions.
+  // From now on what is sent to the job reaches the run instead of its instructions; it is listed
+  // as running (by askSecretary) instead of waiting.
   const inbox = new RunInbox();
   jobInboxes.set(id, inbox);
+  endWorkById(`job-${id}`);
   const steerTarget = jobSteerFor(job);
   const linkHere = (messageId: number) => linkToJob(chatId, id, messageId);
   console.log(`[Jobs] ${chatId}: started ${id} "${title}" for ${job.asker}`);
@@ -1027,6 +1109,8 @@ async function runJob(job: JobSpec): Promise<void> {
         fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
         telegramCall: telegramCaller(api, me, chatId, job.threadId, topic, `job ${id}`, linkHere),
         inbox,
+        steer: steerTarget,
+        handBack: handBackFor(api, me, group, steerTarget, title),
         onAnswer: async (answerText, index) => {
           // A further answer is for something sent just as the job finished.
           const text = `🧰 ${title}${index ? ' (follow-up)' : ''}\n${answerText}`;
@@ -1102,8 +1186,10 @@ function jobStarter(api: Api, me: BotFullInfo, group: GroupState, origin: JobOri
     };
     saveJob(job);
     // Before submitting: a job with room starts at once, and must be steerable from its first step.
+    // Listed as waiting for the other runs to see (and pass things to); starting it unlists it.
     const steerTarget = jobSteerFor(job);
     if (job.replyTo) steering.link(job.chatId, job.replyTo, steerTarget);
+    noteWaitingJob(job.chatId, job.id, { asker: job.asker, request: `${title}: ${instruction}`, steer: steerTarget });
     try {
       const { state, ahead } = jobQueue.submit(job);
       return { id: job.id, ahead, started: state === 'started' };
@@ -1149,6 +1235,7 @@ export function resumeJobs(api: Api, me: BotFullInfo): void {
     for (const messageId of [job.replyTo, ...(job.steerFrom ?? [])]) {
       if (messageId !== undefined) steering.link(job.chatId, messageId, steerTarget);
     }
+    noteWaitingJob(job.chatId, job.id, { asker: job.asker, request: `${job.title}: ${job.instruction}`, steer: steerTarget });
     try {
       jobQueue.submit(job);
     } catch {
@@ -1215,6 +1302,8 @@ async function steerRun(
   // It finished while the attachments were being fetched.
   if (!delivered) return 'ended';
   noteSeenText(msg);
+  // The run may hand it back if it turns out not to be about its task.
+  notePassed(msg);
 
   // ✍ shows it reached the run (on an edited question it takes the place of the 👀 until the end).
   api.setMessageReaction(chatId, msg.message_id, [{ type: 'emoji', emoji: '✍' }]).catch((error) => {

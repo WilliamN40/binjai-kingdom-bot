@@ -167,6 +167,15 @@ export class SteerRegistry {
     return recent ? { kind: 'ended' } : { kind: 'none' };
   }
 
+  /** Stops a message leading to a run (it was handed back to be answered on its own). */
+  unlink(chatId: number, messageId: number, target: SteerTarget): void {
+    const key = SteerRegistry.key(chatId, messageId);
+    const targets = this.byMessage.get(key);
+    if (!targets) return;
+    targets.delete(target);
+    if (!targets.size) this.byMessage.delete(key);
+  }
+
   /** Drops runs that finished long ago. */
   sweep(now = Date.now()): void {
     for (const [key, targets] of this.byMessage) {
@@ -207,12 +216,36 @@ export function steerText(options: {
       ? `${who} edited their ${what} (msg ${messageId}) ${when}. It now reads:`
       : `${who} edited their message (msg ${messageId}) ${when}. It now reads:`
     : `${who} added this ${when} (msg ${messageId}):`;
-  const tail = waiting
-    ? '(Follow the newest version of what was asked.)'
-    : '(Take this into account from here on. If it changes what was asked, follow the newest version; if something you already did no longer fits, say so in your answer.)';
-  // The run keeps the asker's rights, so someone else's word is not the asker's go-ahead.
-  const rights = fromAsker
+  return `${head}\n${text}\n\n${steerTail(messageId, waiting)}${rightsNote(who, fromAsker)}`;
+}
+
+/** What a run is told when another run passes it a message that belongs to its task (steer_running_work). */
+export function passOnText(options: {
+  who: string;
+  messageId: number;
+  text: string;
+  /** The passing run's reason, in its own words. */
+  why: string;
+  waiting?: boolean;
+  fromAsker: boolean;
+}): string {
+  const { who, messageId, text, why, waiting, fromAsker } = options;
+  const when = waiting ? 'before this job started' : 'while you were working';
+  const reason = why.replace(/\s+/g, ' ').trim().slice(0, 300);
+  const head = `${who} asked this (msg ${messageId}) ${when}. Another of your runs picked it up and passed it to you as part of your task (its reason: ${reason}):`;
+  return `${head}\n${text}\n\n${steerTail(messageId, waiting)}${rightsNote(who, fromAsker)}`;
+}
+
+function steerTail(messageId: number, waiting: boolean | undefined): string {
+  return waiting
+    ? `(Follow the newest version of what was asked. If msg ${messageId} turns out not to be about this job, hand it back with answer_separately so it gets its own answer.)`
+    : '(Take this into account from here on. If it changes what was asked, follow the newest version; if something you already did no longer fits, say so in your answer. ' +
+        `If msg ${messageId} is not about your task at all, hand it back with answer_separately instead of working on it.)`;
+}
+
+// The run keeps the asker's rights, so someone else's word is not the asker's go-ahead.
+function rightsNote(who: string, fromAsker: boolean): string {
+  return fromAsker
     ? ''
     : `\n(${who.split(' (')[0]} is not the person who asked. Help with it, but this run has the asker's rights: for anything only the asker may do, or that they did not ask for, check with them first.)`;
-  return `${head}\n${text}\n\n${tail}${rights}`;
 }
