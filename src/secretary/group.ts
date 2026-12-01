@@ -106,17 +106,21 @@ import { detectTrigger } from './trigger.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
 import { endWorkById, findWork, noteWaitingJob } from './running.js';
 import {
+  accountPlans,
   accountTokenInfo,
   anyAccountAvailable,
   claudeAccounts,
+  claudePlanSlot,
   claudeTokenSlot,
   firstAccountBack,
+  normalizePlan,
   restoreAccountToken,
+  setAccountPlan,
   setAccountToken,
   unsetAccountToken,
 } from './accounts.js';
 import { checkAccount } from './account-check.js';
-import { describePlanLimits, localWhen } from './plan-limits.js';
+import { accountHeading, describePlanLimits, localWhen } from './plan-limits.js';
 
 /** Messages older than this are still recorded (Telegram replays them after downtime) but not answered. */
 const ANSWER_MAX_AGE_SECONDS = 300;
@@ -2473,12 +2477,15 @@ function applySecretCommand(group: GroupState, userId: number | undefined, who: 
       text:
         `${names()}\n\n${describeClaudeAccounts()}\n\n` +
         'The owner or a manager adds a secret with /secret NAME value and removes it with /secret unset NAME. ' +
-        'A Claude account token goes in the same way: /secret CLAUDE_TOKEN_2 sk-ant-oat01-... (it is kept apart from the secrets above and never reaches the workspace).',
+        'A Claude account token goes in the same way: /secret CLAUDE_TOKEN_2 sk-ant-oat01-... (it is kept apart from the secrets above and never reaches the workspace). ' +
+        'Label what plan an account is for /usage with /secret CLAUDE_PLAN_2 Pro (or Max 5x, Max 20x, Team).',
     };
   }
   const [first, second, ...rest] = args.split(/\s+/);
   const slot = claudeTokenSlot(first.toLowerCase() === 'unset' ? (second ?? '') : first);
   if (slot !== undefined) return applyClaudeToken(canManage(group, userId), who, slot, first.toLowerCase() === 'unset' ? undefined : [second, ...rest].join(' '));
+  const planSlot = claudePlanSlot(first.toLowerCase() === 'unset' ? (second ?? '') : first);
+  if (planSlot !== undefined) return applyClaudePlan(canManage(group, userId), planSlot, first.toLowerCase() === 'unset' ? undefined : [second, ...rest].join(' '));
   if (!canManage(group, userId)) {
     return { text: "Only the bot's owner or a manager of this group can set secrets. If that was a real key, revoke it: I deleted the message, but people may have seen it." };
   }
@@ -2508,12 +2515,24 @@ interface SecretReply {
 /** The bot's Claude accounts for /secret listings: where each token came from, never the token. */
 function describeClaudeAccounts(): string {
   const info = accountTokenInfo();
+  const plans = accountPlans();
   const lines = claudeAccounts().map((account) => {
     const set = info[account.index];
     const source = set ? `set by ${set.setBy} on ${set.setAt.slice(0, 10)}` : account.token ? 'from the server config' : "the server's own Claude login";
-    return `• account ${account.index} (CLAUDE_TOKEN_${account.index}): ${source}`;
+    return `• account ${account.index}${plans[account.index] ? ` (${plans[account.index]})` : ''} (CLAUDE_TOKEN_${account.index}): ${source}`;
   });
   return `Claude accounts the bot runs on (the account whose week resets soonest, while it is under 90%):\n${lines.join('\n')}`;
+}
+
+/** /secret CLAUDE_PLAN_<n> <plan> (or unset): labels what kind of subscription an account is, for /usage. */
+function applyClaudePlan(allowed: boolean, slot: number, value: string | undefined): SecretReply {
+  if (!allowed) return { text: "Only the bot's owner or a manager can label its Claude accounts." };
+  try {
+    const label = setAccountPlan(slot, value);
+    return { text: label ? `🏷️ Account ${slot} is now labelled ${label}; /usage shows it.` : `Removed the plan label of account ${slot}.` };
+  } catch (error) {
+    return { text: (error as Error).message };
+  }
 }
 
 /** /secret CLAUDE_TOKEN_<n> <token> (or unset): replaces a Claude account for the whole bot. */
@@ -2530,9 +2549,16 @@ function applyClaudeToken(allowed: boolean, who: string, slot: number, value: st
   }
   if (!value.trim()) return { text: 'Use /secret CLAUDE_TOKEN_2 sk-ant-oat01-... (make the token with `claude setup-token` on a computer logged in to that Claude account).' };
   try {
-    const before = setAccountToken(slot, value, who);
+    // "/secret CLAUDE_TOKEN_3 sk-ant-oat01-... Pro" also labels its plan.
+    const [token, ...planWords] = value.trim().split(/\s+/);
+    if (planWords.length) normalizePlan(planWords.join(' ')); // a bad label stops it before the token changes
+    const before = setAccountToken(slot, token, who);
+    const plan = planWords.length ? setAccountPlan(slot, planWords.join(' ')) : undefined;
     console.log(`[Accounts] Claude account ${slot} replaced from chat by ${who}`);
-    return { text: `🔑 Claude account ${slot} replaced; runs use it from now on. Testing it now…`, check: { slot, token: value.trim(), before } };
+    return {
+      text: `🔑 Claude account ${slot}${plan ? ` (${plan})` : ''} replaced; runs use it from now on. Testing it now…`,
+      check: { slot, token, before },
+    };
   } catch (error) {
     return { text: (error as Error).message };
   }
@@ -2548,10 +2574,12 @@ async function reportAccountCheck(api: Api, where: Target, check: NonNullable<Se
   let text: string;
   if (result.ok) {
     // Its own lines from the /usage listing: those after "Account <n>:" up to the next heading.
-    const lines = describePlanLimits(new Date(), Math.max(2, claudeAccounts().length)).split('\n');
+    const plans = accountPlans();
+    const lines = describePlanLimits(new Date(), Math.max(2, claudeAccounts().length), plans).split('\n');
+    const heading = lines.indexOf(`${accountHeading(check.slot, plans)}:`);
     const usage: string[] = [];
-    for (const line of lines.slice(lines.indexOf(`Account ${check.slot}:`) + 1)) {
-      if (!line.startsWith('•') || lines.indexOf(`Account ${check.slot}:`) < 0) break;
+    for (const line of lines.slice(heading + 1)) {
+      if (!line.startsWith('•') || heading < 0) break;
       usage.push(line);
     }
     text = `✅ Claude account ${check.slot} works${result.limited ? ', but it is at a usage limit right now (it is used again once that resets)' : ''}.${usage.length ? `\n${usage.join('\n')}` : ''}`;

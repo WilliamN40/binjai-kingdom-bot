@@ -177,7 +177,7 @@ function windowLines(limits: PlanLimits, now: Date): string[] {
  * Lines for /usage: how much of each subscription window is used and when it resets, for each of
  * the bot's `accounts` Claude accounts.
  */
-export function describePlanLimits(now = new Date(), accounts = 1): string {
+export function describePlanLimits(now = new Date(), accounts = 1, plans: Record<number, string> = {}): string {
   const all = load();
   const seenTimes = Object.values(all).flatMap((limits) => Object.values(limits ?? {}).map((w) => Date.parse(w!.seenAt)));
   if (accounts <= 1) {
@@ -189,10 +189,17 @@ export function describePlanLimits(now = new Date(), accounts = 1): string {
   const parts: string[] = [];
   for (let account = 1; account <= accounts; account++) {
     const lines = windowLines(all[account] ?? {}, now);
-    parts.push(`Account ${account}:`, ...(lines.length ? lines : ['• no reading yet (one arrives with its next answer)']));
+    parts.push(`${accountHeading(account, plans)}:`, ...(lines.length ? lines : ['• no reading yet (one arrives with its next answer)']));
   }
   const asOf = seenTimes.length ? ` as of ${when(Math.floor(Math.max(...seenTimes) / 1000), now)}` : '';
-  return [`Claude plan limits (${accounts} accounts; the bot uses the account whose week resets soonest, while it is under 90%${asOf}):`, ...parts].join('\n');
+  const unlabeled = Array.from({ length: accounts }, (_, i) => i + 1).filter((account) => !plans[account]);
+  const hint = unlabeled.length ? [`(Plan not set for account ${unlabeled.join(', ')}: /secret CLAUDE_PLAN_<n> Pro or Max)`] : [];
+  return [`Claude plan limits (${accounts} accounts; the bot uses the account whose week resets soonest, while it is under 90%${asOf}):`, ...parts, ...hint].join('\n');
+}
+
+/** "Account 3" or, with a plan label, "Account 3 (Pro)". */
+export function accountHeading(account: number, plans: Record<number, string> = {}): string {
+  return plans[account] ? `Account ${account} (${plans[account]})` : `Account ${account}`;
 }
 
 /** Drops what is known about `account` (its token was replaced: it is a different account now). */
