@@ -59,6 +59,13 @@ test('MUST PASS: a fix that drops a link, @mention or number is refused and the 
   }
 });
 
+test('MUST PASS: a dropped number is refused even when its digits survive inside another number', () => {
+  // From the 2 Dec eval: "5" dropped while "15" stays, "12" dropped while "2026-11-30" stays.
+  assert.equal(sc.fixKeepsFacts('Leave at 5, arrive 15 min later.', 'Leave now, arrive 15 min later.'), false);
+  assert.equal(sc.fixKeepsFacts('Booked 12 seats on 2026-11-30.', 'Booked seats on 2026-11-30.'), false);
+  assert.equal(sc.fixKeepsFacts('Leave at 5, arrive 15 min later.', '> Leave at 5, arrive 15 min later.'), true);
+});
+
 test('MUST PASS: fail-open on an error, a timeout or an unreadable reply, within the time budget', async () => {
   const draft = 'Here is the answer.';
   const failing = await check(draft, async () => {

@@ -120,10 +120,16 @@ export function fixKeepsFacts(draft: string, fixed: string): boolean {
   const ratio = fixed.length / Math.max(1, draft.length);
   if (ratio < 0.6 || ratio > 1.8) return false;
   const withoutNoteNumbers = draft.replace(new RegExp(NOTE_NUMBER.source, 'gi'), '');
-  for (const pattern of [URL, MENTION, NUMBER]) {
+  for (const pattern of [URL, MENTION]) {
     for (const token of withoutNoteNumbers.match(pattern) ?? []) {
       if (!fixed.includes(token)) return false;
     }
+  }
+  // Numbers are compared as whole tokens: a substring check let a dropped "5" pass because "15"
+  // or "2026" was still there (eval 2 Dec: 246 of 1556 dropped numbers slipped through).
+  const fixedNumbers = new Set(fixed.match(NUMBER) ?? []);
+  for (const token of withoutNoteNumbers.match(NUMBER) ?? []) {
+    if (!fixedNumbers.has(token)) return false;
   }
   return true;
 }
