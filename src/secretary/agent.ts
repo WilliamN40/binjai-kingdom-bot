@@ -1256,20 +1256,21 @@ function secretaryTools(params: AskParams) {
           'call_payment_request',
           'Ask for a Sats4AI phone call to be paid (owner/manager askers only). The bot gets the invoice from Sats4AI itself and posts it in the group with Pay/Cancel buttons; only the owner or a manager can tap Pay, and anyone may pay it from their own wallet instead. You never pay and never handle invoices. Then wait with call_payment_status, and place the call with the paymentId it returns, using exactly the same number, service and minutes.',
           {
-            service: z.enum(['voice_bridge', 'place_call', 'ai_call']).describe('voice_bridge = open_voice_bridge (you talk, cheapest); place_call = one-way message; ai_call = Sats4AI\'s own agent talks'),
+            service: z
+              .enum(['voice_bridge', 'place_call', 'ai_call'])
+              .describe('voice_bridge = open_voice_bridge (you talk; the cheapest and usually the only one allowed); place_call = one-way message; ai_call = Sats4AI\'s own agent talks'),
             phone: z.string().min(8).max(20).describe('E.164, e.g. +6591234567'),
-            minutes: z.number().int().min(1).max(30).describe('Call deposit in minutes (voice_bridge needs 2)'),
             purpose: z.string().min(3).max(300).describe('One line: who is called and why. Shown to the approver, labelled as written by you.'),
           },
-          async ({ service, phone, minutes, purpose }) => {
+          async ({ service, phone, purpose }) => {
             if (!canManage(group, params.askerId) || params.askerId === undefined) {
               return failed('Only the bot\'s owner or a manager can ask for a paid call. Tell the asker that a manager needs to ask.');
             }
             try {
-              const req = await requestPayment({ chatId, threadId: params.threadId, asker: params.asker, askerId: params.askerId, service, phone, minutes, purpose });
+              const req = await requestPayment({ chatId, threadId: params.threadId, asker: params.asker, askerId: params.askerId, service, phone, purpose });
               await showPayment(req);
               return ok(
-                `Payment request #${req.id} posted: ${req.amountSats} sats for ${req.minutes} min to ${req.phone} (${req.mode === 'live' ? 'live' : 'MOCK mode: approving it pays nothing, so no real call can follow unless someone pays the invoice from their own wallet'}). ` +
+                `Payment request #${req.id} posted: ${req.amountSats} sats (deposit ${req.minutes} min; the call may last at most ${req.maxSeconds} s) to ${req.phone} (${req.mode === 'live' ? 'live' : 'MOCK mode: approving it pays nothing, so no real call can follow unless someone pays the invoice from their own wallet'}). ` +
                   `It expires at ${new Date(req.expiresAt).toISOString()}. Tell the asker it is waiting for a manager's tap or a payment, then call call_payment_status with request_id "${req.id}".`,
               );
             } catch (error) {
@@ -1295,7 +1296,11 @@ function secretaryTools(params: AskParams) {
               switch (req.status) {
                 case 'paid':
                 case 'paid_external':
-                  return ok(`Paid. paymentId: ${req.paymentId}. Place the ${req.service} call to ${req.phone} for ${req.minutes} min now with this paymentId (same number and minutes).`);
+                  return ok(
+                    `Paid. paymentId: ${req.paymentId}. Place the ${req.service} call to ${req.phone} now with this paymentId and durationMinutes ${req.minutes}` +
+                      `${paymentSettings().refundAddress ? `, refundAddress "${paymentSettings().refundAddress}"` : ''}. ` +
+                      `Hang up (end it) after at most ${req.maxSeconds} seconds, sooner if the purpose is done: unused time is refunded.`,
+                  );
                 case 'mock_paid':
                   return ok('Approved in MOCK mode: nothing was paid, so do NOT place the call. Tell the asker the flow worked and that real payments are off.');
                 case 'failed':

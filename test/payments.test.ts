@@ -112,12 +112,23 @@ function fakeFetch(f: Fake) {
 }
 
 let now = 0;
-function deps(f: Fake, mode: 'off' | 'mock' | 'live', over: Partial<pay.PaymentSettings> = {}): pay.PaymentDeps {
+function deps(f: Fake, mode: 'off' | 'mock' | 'live', over: Partial<pay.PaymentSettings> = {}, withWallet = mode === 'live'): pay.PaymentDeps {
   const doFetch = fakeFetch(f) as never;
   return {
     sats4ai: new Sats4aiClient({ fetch: doFetch }),
-    lnbot: mode === 'live' ? new LnbotClient({ apiKey: 'wk_testtesttesttest', fetch: doFetch }) : undefined,
-    settings: { mode, walletConfigured: mode === 'live', maxPerPayment: 1000, dailyLimit: 3000, monthlyLimit: 10000, maxFee: 20, maxMinutes: 2, prefixes: ['+65', '+62'], ...over },
+    lnbot: withWallet ? new LnbotClient({ apiKey: 'wk_testtesttesttest', fetch: doFetch }) : undefined,
+    settings: {
+      mode,
+      walletConfigured: withWallet,
+      maxPerPayment: 1000,
+      dailyLimit: 3000,
+      monthlyLimit: 10000,
+      maxFee: 20,
+      maxSeconds: 30,
+      prefixes: ['+65', '+62'],
+      services: ['voice_bridge'],
+      ...over,
+    },
     now: () => now,
     sleep: async () => undefined,
   };
@@ -129,7 +140,6 @@ const input = (phone = '+6591234567', over: Partial<pay.PaymentInput> = {}): pay
   askerId: 1,
   service: 'voice_bridge',
   phone,
-  minutes: 2,
   purpose: 'Ask the clinic if they are open',
   ...over,
 });
@@ -149,7 +159,8 @@ test('requests: off mode, number rules, minutes and an invoice that does not mat
   await assert.rejects(pay.requestPayment(input(), deps(f, 'off')), /switched off/);
   await assert.rejects(pay.requestPayment(input('+14155550100'), deps(f, 'mock')), /only go to numbers starting with \+65, \+62/);
   await assert.rejects(pay.requestPayment(input('91234567'), deps(f, 'mock')), /international format/);
-  await assert.rejects(pay.requestPayment(input('+6591234567', { minutes: 5 }), deps(f, 'mock')), /At most 2 minute/);
+  await assert.rejects(pay.requestPayment(input('+6591234567', { service: 'ai_call' }), deps(f, 'mock')), /Only voice_bridge calls/);
+  await assert.rejects(pay.requestPayment(input(), deps(f, 'mock', { maxSeconds: 0 })), /0 seconds/);
   f.quotedSats = 900;
   await assert.rejects(pay.requestPayment(input(), deps(f, 'mock')), /asks for 864 sats but Sats4AI quoted 900/);
 });
@@ -160,6 +171,8 @@ test('requests: one open request per number, and no second payment right after o
   const r = await pay.requestPayment(input('+65 9123-4567'), d);
   assert.equal(r.phone, '+6591234567');
   assert.equal(r.amountSats, 864);
+  assert.equal(r.minutes, 2); // the voice bridge's minimum deposit
+  assert.equal(r.maxSeconds, 30);
   assert.equal(r.status, 'awaiting');
   await assert.rejects(pay.requestPayment(input(), d), /already waiting/);
   f.sats4aiPaid = true;
@@ -310,4 +323,42 @@ test('ln.bot client refuses anything but a BOLT11 invoice as a payment target', 
   await assert.rejects(c.pay('someone@ln.bot', 20, 'k', 'r'), /Only a BOLT11 invoice/);
   await assert.rejects(c.pay('lnurl1dp68gurn8ghj7', 20, 'k', 'r'), /Only a BOLT11 invoice/);
   assert.throws(() => new LnbotClient({ apiKey: 'sk-nope' }), /ln.bot key/);
+});
+
+
+test('limits that are missing or not numbers count as 0 (payments stop, never unlimited)', async () => {
+  assert.equal(pay.paymentLimit(Number.NaN), 0);
+  assert.equal(pay.paymentLimit(-5), 0);
+  assert.equal(pay.paymentLimit(400.7), 400);
+  const f = makeFake();
+  const r = await pay.requestPayment(input(), deps(f, 'live', { maxPerPayment: 0 }));
+  const res = await pay.approvePayment(r.id, -100, 1, 'William', noProgress, deps(f, 'live', { maxPerPayment: 0 }), mgr);
+  assert.match(res.toast, /over the 0-sat limit/);
+  assert.equal(f.lnbotCalls.filter((c) => c.method === 'POST').length, 0);
+});
+
+test('a payment cut off by a restart is unknown (spent) after the restart, never retried', async () => {
+  const f = makeFake();
+  const r = await pay.requestPayment(input(), deps(f, 'live'));
+  const file = path.join(dataDir, 'payments.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  saved.requests[0].status = 'paying';
+  saved.requests[0].decidedAt = now;
+  fs.writeFileSync(file, JSON.stringify(saved));
+  pay.resetPaymentsForTest();
+  assert.equal(pay.findPayment(r.id)?.status, 'unknown');
+  assert.equal(pay.walletSpent(now, 86_400_000, 20), 864 + 20);
+  const res = await pay.approvePayment(r.id, -100, 1, 'William', noProgress, deps(f, 'live'), mgr);
+  assert.match(res.toast, /Already/);
+});
+
+test('mock mode with a wallet key: read-only preview of what would be paid, nothing sent', async () => {
+  const f = makeFake();
+  const d = deps(f, 'mock', {}, true);
+  const r = await pay.requestPayment(input(), d);
+  const res = await pay.approvePayment(r.id, -100, 1, 'William', noProgress, d, mgr);
+  assert.equal(res.request?.status, 'mock_paid');
+  assert.match(res.request?.note ?? '', /would pay 864 sats \+ 4 fee, from 5000 sats available/);
+  assert.equal(f.lnbotCalls.filter((c) => c.method === 'POST').length, 0);
+  assert.equal(pay.walletSpent(now, 86_400_000, 20), 0);
 });

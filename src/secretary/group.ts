@@ -617,9 +617,12 @@ function paymentShower(api: Api, me: BotFullInfo, target: Target, topic: string 
 async function showPaymentMessage(api: Api, me: BotFullInfo, req: PayRequest, threadId: number | undefined, topic?: string): Promise<void> {
   const { text, buttons } = renderPayment(req);
   const reply_markup = { inline_keyboard: buttons ?? [] };
+  // The invoice as code: one tap copies it into any Lightning wallet.
+  const at = text.lastIndexOf(req.invoice);
+  const entities = at >= 0 && buttons ? [{ type: 'code' as const, offset: at, length: req.invoice.length }] : [];
   if (req.messageId) {
     try {
-      await api.editMessageText(req.chatId, req.messageId, text, { reply_markup, link_preview_options: { is_disabled: true } });
+      await api.editMessageText(req.chatId, req.messageId, text, { reply_markup, entities, link_preview_options: { is_disabled: true } });
     } catch (error) {
       if (!(error instanceof GrammyError && /not modified/i.test(error.description))) throw error;
     }
@@ -628,6 +631,7 @@ async function showPaymentMessage(api: Api, me: BotFullInfo, req: PayRequest, th
   const sent = await api.sendMessage(req.chatId, text, {
     message_thread_id: threadId,
     reply_markup,
+    entities,
     link_preview_options: { is_disabled: true },
   });
   setPaymentMessage(req.id, sent.message_id);
@@ -658,17 +662,37 @@ async function handlePaymentCallback(ctx: Context): Promise<void> {
     if (d.changed && d.request) await redraw(d.request);
     return;
   }
+  // The approver must have seen what this code wrote: if the message text was changed since
+  // (for example by a tool editing it), redraw it and pay nothing.
+  const shownText = (query.message && 'text' in query.message ? query.message.text : undefined) ?? '';
+  const flat = (t: string) => t.replace(/\s+/g, ' ').trim();
+  if (flat(shownText) !== flat(renderPayment(req).text)) {
+    await ctx.answerCallbackQuery({ text: 'This message was changed. It has been redrawn: check it again before paying.', show_alert: true }).catch(() => undefined);
+    await redraw(req);
+    return;
+  }
   console.log(`[Payments] ${chatId} #${req.id} approve tapped by ${query.from.id} (mode ${req.mode})`);
-  // Answer the tap at once (Telegram wants it within seconds); the message shows the progress.
-  let answered = false;
-  const d = await approvePayment(req.id, chatId, query.from.id, who, async (r) => {
-    answered = true;
-    await ctx.answerCallbackQuery({ text: r.mode === 'live' ? 'Paying…' : 'MOCK: approving, nothing is paid.' }).catch(() => undefined);
-    await redraw(r);
-  });
-  if (!answered) await ctx.answerCallbackQuery({ text: d.toast, show_alert: !d.changed }).catch(() => undefined);
-  if (d.changed && d.request) await redraw(d.request);
-  console.log(`[Payments] ${chatId} #${req.id} -> ${d.request?.status ?? 'unchanged'}`);
+  // Runs in the background (a payment can take minutes) and counts as running work, so a
+  // deploy or shutdown waits for it. Telegram gets its answer within seconds.
+  inFlight++;
+  void (async () => {
+    let answered = false;
+    try {
+      const d = await approvePayment(req.id, chatId, query.from.id, who, async (r) => {
+        answered = true;
+        await ctx.answerCallbackQuery({ text: r.mode === 'live' ? 'Paying…' : 'MOCK: approving, nothing is paid.' }).catch(() => undefined);
+        await redraw(r);
+      });
+      if (!answered) await ctx.answerCallbackQuery({ text: d.toast, show_alert: !d.changed }).catch(() => undefined);
+      if (d.changed && d.request) await redraw(d.request);
+      console.log(`[Payments] ${chatId} #${req.id} -> ${d.request?.status ?? 'unchanged'}`);
+    } catch (error) {
+      console.error(`[Payments] ${chatId} #${req.id} approval failed:`, (error as Error).message);
+      if (!answered) await ctx.answerCallbackQuery({ text: 'Something went wrong; check /wallet.' }).catch(() => undefined);
+    } finally {
+      inFlight--;
+    }
+  })();
 }
 
 /** Lets the secretary look at a picture posted earlier in the group, by its message number. */

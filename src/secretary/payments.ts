@@ -62,6 +62,9 @@ export interface PayRequest {
   askerId: number;
   service: PayService;
   phone: string;
+  /** Longest the call may last, in seconds (the bot hangs up then). */
+  maxSeconds: number;
+  /** Minutes paid for: the service's minimum deposit; unused time is refunded. */
   minutes: number;
   /** Written by the model: shown labelled as such. */
   purpose: string;
@@ -88,20 +91,34 @@ export interface PaymentSettings {
   dailyLimit: number;
   monthlyLimit: number;
   maxFee: number;
-  maxMinutes: number;
+  /** Longest a call may last, in seconds. The deposit is the service's minimum (unused time is refunded). */
+  maxSeconds: number;
   prefixes: string[];
+  services: PayService[];
+  /** Lightning address unused call time is refunded to (the wallet's own), if set. */
+  refundAddress?: string;
 }
 
+/** A limit that is missing or not a number counts as 0: payments stop instead of running unlimited. */
+export const paymentLimit = (v: number) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
+const limit = paymentLimit;
+
 export function paymentSettings(): PaymentSettings {
+  const services = config.CALL_ALLOWED_SERVICES.split(',')
+    .map((x) => x.trim())
+    .filter((x): x is PayService => x in PAY_SERVICES);
+  const refund = config.PAY_REFUND_ADDRESS?.trim();
   return {
     mode: config.PAYMENTS_MODE,
     walletConfigured: Boolean(config.LNBOT_API_KEY),
-    maxPerPayment: config.PAY_MAX_SATS_PER_PAYMENT,
-    dailyLimit: config.PAY_DAILY_LIMIT_SATS,
-    monthlyLimit: config.PAY_MONTHLY_LIMIT_SATS,
-    maxFee: config.PAY_MAX_FEE_SATS,
-    maxMinutes: config.CALL_MAX_MINUTES,
+    maxPerPayment: limit(config.PAY_MAX_SATS_PER_PAYMENT),
+    dailyLimit: limit(config.PAY_DAILY_LIMIT_SATS),
+    monthlyLimit: limit(config.PAY_MONTHLY_LIMIT_SATS),
+    maxFee: limit(config.PAY_MAX_FEE_SATS),
+    maxSeconds: limit(config.CALL_MAX_SECONDS),
     prefixes: config.CALL_ALLOWED_PREFIXES.split(',').map((p) => p.trim()).filter(Boolean),
+    services,
+    refundAddress: refund && /^[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(refund) ? refund : undefined,
   };
 }
 
@@ -147,6 +164,16 @@ function load(): PayRequest[] {
     } catch {
       ledger = [];
     }
+    // A payment interrupted by a restart may have gone out: it counts as spent and is never retried.
+    let stale = false;
+    for (const r of ledger) {
+      if (r.status === 'paying') {
+        r.status = 'unknown';
+        r.note = 'The bot restarted while paying; the outcome is unclear and counted as spent. Check the wallet.';
+        stale = true;
+      }
+    }
+    if (stale) save();
   }
   return ledger;
 }
@@ -210,7 +237,6 @@ export interface PaymentInput {
   askerId: number;
   service: PayService;
   phone: string;
-  minutes: number;
   purpose: string;
 }
 
@@ -220,13 +246,15 @@ export async function requestPayment(input: PaymentInput, deps: PaymentDeps = pa
   if (s.mode === 'off') throw new Error('Paying for calls is switched off (PAYMENTS_MODE=off).');
   const service = PAY_SERVICES[input.service];
   if (!service) throw new Error('Unknown service.');
+  if (!s.services.includes(input.service)) {
+    throw new Error(`Only ${s.services.join(', ') || 'no'} calls may be paid for (CALL_ALLOWED_SERVICES in the host .env).`);
+  }
+  if (s.maxSeconds <= 0) throw new Error('Calls are limited to 0 seconds (CALL_MAX_SECONDS); none can be paid for.');
   const phone = input.phone.replace(/[\s()-]/g, '');
   const bad = phoneProblem(phone, s.prefixes);
   if (bad) throw new Error(bad);
-  const minutes = Math.max(service.minMinutes, Math.ceil(input.minutes));
-  if (!Number.isFinite(minutes) || minutes > s.maxMinutes) {
-    throw new Error(`At most ${s.maxMinutes} minute(s) per call (CALL_MAX_MINUTES); the ${input.service} needs at least ${service.minMinutes}.`);
-  }
+  // Always the smallest deposit the service takes; the call itself is capped at maxSeconds.
+  const minutes = Math.max(service.minMinutes, Math.ceil(s.maxSeconds / 60));
   const purpose = input.purpose.replace(/\s+/g, ' ').trim().slice(0, 300);
   if (!purpose) throw new Error('Say what the call is for.');
 
@@ -248,6 +276,7 @@ export async function requestPayment(input: PaymentInput, deps: PaymentDeps = pa
     askerId: input.askerId,
     service: input.service,
     phone,
+    maxSeconds: s.maxSeconds,
     minutes,
     purpose,
     paymentId: inv.paymentId,
@@ -386,7 +415,19 @@ export async function approvePayment(
   } catch (error) {
     return backToAwaiting(`Could not check the invoice with Sats4AI (${(error as Error).message.slice(0, 80)}); nothing paid.`);
   }
-  if (r.mode === 'mock' || deps.settings.mode !== 'live') return finish('mock_paid', 'MOCK mode: nothing was paid.');
+  if (r.mode === 'mock' || deps.settings.mode !== 'live') {
+    // With a wallet key set, show what a live payment would have done (read-only calls only).
+    if (deps.lnbot) {
+      try {
+        const [quote, balance] = await Promise.all([deps.lnbot.quote(r.invoice), deps.lnbot.balance()]);
+        const total = Number(quote.total ?? quote.amount);
+        return finish('mock_paid', `MOCK mode: nothing was paid. Live, the wallet would pay ${quote.amount} sats + ${total - Number(quote.amount)} fee, from ${balance.available} sats available.`);
+      } catch (error) {
+        return finish('mock_paid', `MOCK mode: nothing was paid. The wallet check failed: ${(error as Error).message.slice(0, 120)}`);
+      }
+    }
+    return finish('mock_paid', 'MOCK mode: nothing was paid.');
+  }
 
   const lnbot = deps.lnbot!;
   let maxFee = deps.settings.maxFee;
@@ -458,7 +499,7 @@ export function renderPayment(r: PayRequest, deps: PaymentDeps = paymentDeps()):
   const icon = { awaiting: '💳', paying: '⏳', paid: '✅', paid_external: '✅', mock_paid: '🧪', failed: '❌', unknown: '⚠️', cancelled: '🚫', expired: '⌛' }[r.status];
   const lines = [
     `${icon} Call payment #${r.id}: ${describeStatus(r.status)}`,
-    `${PAY_SERVICES[r.service].label} to ${r.phone}, ${r.minutes} min`,
+    `${PAY_SERVICES[r.service].label} to ${r.phone}, at most ${r.maxSeconds} s (Sats4AI deposit ${r.minutes} min; unused time is refunded)`,
     `Price: ${r.amountSats} sats${r.feeSats ? ` + ${r.feeSats} fee` : ''}`,
     `Asked by ${r.asker}`,
     `Purpose (written by the bot, check it): ${r.purpose}`,
@@ -499,7 +540,8 @@ export async function walletSummary(chatId: number, deps: PaymentDeps = paymentD
   }
   lines.push(
     `Spent from the wallet: ${walletSpent(now, DAY, s.maxFee)} / ${s.dailyLimit} sats today (24 h), ${walletSpent(now, 30 * DAY, s.maxFee)} / ${s.monthlyLimit} this month (30 days)`,
-    `Limits: ${s.maxPerPayment} sats per payment, fee ≤ ${s.maxFee}, calls ≤ ${s.maxMinutes} min, numbers ${s.prefixes.join(', ')}`,
+    `Limits: ${s.maxPerPayment} sats per payment, fee ≤ ${s.maxFee}, calls ≤ ${s.maxSeconds} s, only ${s.services.join(', ') || 'no'} calls, numbers ${s.prefixes.join(', ')}`,
+    `Unused call time is refunded to: ${s.refundAddress ?? 'not set (PAY_REFUND_ADDRESS); Sats4AI gives a refund link at the end of each call'}`,
   );
   const recent = listPayments(chatId, 5);
   if (recent.length) {

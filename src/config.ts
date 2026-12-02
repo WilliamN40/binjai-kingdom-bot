@@ -116,8 +116,14 @@ const envSchema = z.object({
   PAY_MONTHLY_LIMIT_SATS: z.string().default('10000').transform(toInt),
   // Most network routing fee one payment may pay
   PAY_MAX_FEE_SATS: z.string().default('20').transform(toInt),
-  // Longest call deposit that may be bought (Sats4AI's voice bridge needs at least 2)
-  CALL_MAX_MINUTES: z.string().default('2').transform(toInt),
+  // Longest a call may last, in seconds: the bot hangs up then. The deposit is always the
+  // service's minimum (2 minutes for the voice bridge); the unused time is refunded.
+  CALL_MAX_SECONDS: z.string().default('30').transform(toInt),
+  // Which Sats4AI call services may be paid for: voice_bridge (cheapest: the bot talks),
+  // place_call (one-way message), ai_call (Sats4AI's agent talks)
+  CALL_ALLOWED_SERVICES: z.string().default('voice_bridge'),
+  // Lightning address unused call time is refunded to (e.g. the ln.bot wallet's own address)
+  PAY_REFUND_ADDRESS: z.string().optional(),
   // Phone numbers that may be called, as E.164 prefixes ("+65,+62"); "*" allows any
   CALL_ALLOWED_PREFIXES: z.string().default('+65,+62'),
   SATS4AI_URL: z.string().default('https://sats4ai.com'),
