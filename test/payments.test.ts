@@ -1,4 +1,4 @@
-import { test, beforeEach } from 'node:test';
+import { test, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -95,16 +95,16 @@ function fakeFetch(f: Fake) {
       f.lnbotCalls.push({ method: init?.method ?? 'GET', url, body });
       const route = url.replace('https://api.ln.bot/v1/wallets/current', '');
       if (route === '') return response(200, { walletId: 'wal_x', balance: f.balance, onHold: 0, available: f.balance });
-      if (route.startsWith('/payments/resolve')) return response(200, { type: 'bolt11', amount: decodeBolt11(f.invoice).amountSats, total: (decodeBolt11(f.invoice).amountSats ?? 0) + 4, maxFee: 20 });
+      if (route.startsWith('/payments/resolve')) return response(200, { type: 'bolt11', amount: decodeBolt11(f.invoice).amountSats, total: (decodeBolt11(f.invoice).amountSats ?? 0) + 4, maxFee: 20, serviceFee: 3 });
       if (route === '/payments' && init?.method === 'POST') {
         if (f.payError === 'network') throw new Error('socket hang up');
         if (f.payError) return response(f.payError.status, { error: f.payError.message });
-        return response(201, { number: 7, status: f.payStatusSequence.shift() ?? 'settled', amount: 864, preimage: null });
+        return response(201, { number: 7, status: f.payStatusSequence.shift() ?? 'settled', amount: decodeBolt11(f.invoice).amountSats, preimage: null });
       }
       if (route === '/payments/7') {
         const status = f.payStatusSequence.shift() ?? 'settled';
         if (status === 'settled') f.sats4aiPaid = true;
-        return response(200, { number: 7, status, amount: 864, actualFee: 2, serviceFee: 3, preimage: status === 'settled' ? (f.preimage ?? null) : null });
+        return response(200, { number: 7, status, amount: decodeBolt11(f.invoice).amountSats, actualFee: 2, serviceFee: 3, preimage: status === 'settled' ? (f.preimage ?? null) : null });
       }
     }
     return response(404, { error: 'not found' });
@@ -129,6 +129,7 @@ function deps(f: Fake, mode: 'off' | 'mock' | 'live', over: Partial<pay.PaymentS
       services: ['voice_bridge'],
       perNumberHour: 2,
       perNumberDay: 4,
+      seriesMaxDays: 7,
       ...over,
     },
     now: () => now,
@@ -149,9 +150,13 @@ const input = (phone = '+6591234567', over: Partial<pay.PaymentInput> = {}): pay
 
 beforeEach(() => {
   fs.rmSync(path.join(dataDir, 'payments.json'), { force: true });
+  fs.rmSync(path.join(dataDir, 'payment-series.json'), { force: true });
+  fs.rmSync(path.join(dataDir, 'payment-approvers.json'), { force: true });
   pay.resetPaymentsForTest();
   now = decodeBolt11(INV_864).timestamp * 1000 + 5_000;
 });
+
+after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
 const noProgress = async () => undefined;
 // User 1 manages chat -100; user 2 does not.
@@ -222,7 +227,7 @@ test('live: a manager tap pays exactly that invoice once, with an idempotency ke
   assert.equal(posts.length, 1);
   assert.equal(posts[0].body?.target, INV_864);
   assert.equal(posts[0].body?.idempotencyKey, `sats4ai-${r.id}`);
-  assert.equal(posts[0].body?.maxFee, 20);
+  assert.equal(posts[0].body?.maxFee, 17);
   assert.equal(pay.findPayment(r.id)?.feeSats, 5);
   assert.equal(pay.walletSpent(now, 86_400_000, 20), 869);
   const again = await pay.approvePayment(r.id, -100, 1, 'William', noProgress, d, mgr);
@@ -425,4 +430,288 @@ test('at most 2 paid calls per number an hour (and 4 a day), whoever paid', asyn
   await assert.rejects(pay.requestPayment(input(), d), /already called 2 time\(s\) in the last hour \(limit 2 an hour, 4 a day\)/);
   await pay.requestPayment(input('+6598765432'), d); // other numbers are fine
   assert.ok(r.id);
+});
+
+const owner = (id: number | undefined) => id === 1;
+const posts = (f: Fake) => f.lnbotCalls.filter((c) => c.method === 'POST');
+const scope = { id: 'abcd', createdAt: '2026-12-02T01:00:00Z', createdById: 1 };
+function proposal(d: pay.PaymentDeps, over: Partial<pay.SeriesInput> = {}) {
+  return pay.proposePaymentSeries({
+    ...input(), maxCalls: 2, maxCallSats: 900, maxTotalSats: 1800, expiresAt: now + 60_000, ...over,
+  }, d);
+}
+const okSeries = (p: pay.PaymentSeries, d: pay.PaymentDeps, id = 1) => pay.decidePaymentSeries(p.chatId, p.id, true, id, id === 1 ? 'William' : 'Steven', d, owner);
+const seriesRequest = (p: pay.PaymentSeries, d: pay.PaymentDeps, over: Partial<pay.PaymentInput> = {}) =>
+  pay.requestPayment(input(p.phone, { seriesId: p.id, ...over }), d, owner);
+const charge = (r: pay.PayRequest, d: pay.PaymentDeps, schedule?: pay.PaymentSchedule) =>
+  pay.payFromSeries(r.id, r.chatId, schedule, noProgress, d, owner);
+
+test('a proposal spends nothing and needs an owner OK, then the exact approval survives restart', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const p = proposal(d);
+  assert.match(pay.renderPaymentSeries(p, d).text, /Waiting for OK/);
+  assert.throws(() => okSeries(p, d, 2), /Only the owner/);
+  await assert.rejects(seriesRequest(p, d), /needs a current OK/);
+  assert.equal(posts(f).length, 0);
+  okSeries(p, d);
+  pay.resetPaymentsForTest();
+  const r = await seriesRequest(p, d);
+  assert.equal(pay.renderPayment(r, d).buttons, undefined);
+  const [one, two] = await Promise.all([charge(r, d), charge(r, d)]);
+  assert.equal(one.request?.status, 'paid');
+  assert.match(two.toast, /Already/);
+  assert.equal(posts(f).length, 1);
+  assert.match(pay.renderPayment(r, d).text, /Automatically approved by William/);
+  assert.match(pay.listPaymentSeries(-100, d), /1\/2 payments, 869\/1800 sats/);
+});
+
+test('without a series, a single request still needs a Pay tap', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const r = await pay.requestPayment(input(), d);
+  assert.match((await charge(r, d)).toast, /needs a Pay tap/);
+  assert.equal(posts(f).length, 0);
+  await pay.approvePayment(r.id, -100, 1, 'William', noProgress, d, mgr);
+  assert.equal(posts(f).length, 1);
+});
+
+test('a designated payer can OK the whole series under the owner condition, and renewal invalidates the old grant', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const delegate = pay.grantApprover(-100, { id: 5, name: 'Steven' }, 'agrees to repay me in person', 1, 'William', owner);
+  const p = proposal(d, { delegate });
+  assert.match(pay.renderPaymentSeries(p, d).text, /condition for the entire series: agrees to repay me in person/);
+  assert.throws(() => okSeries(p, d, 2), /Only Steven/);
+  okSeries(p, d, 5);
+  const r = await seriesRequest(p, d);
+  assert.equal((await charge(r, d)).request?.status, 'paid');
+  assert.match(pay.renderPayment(r, d).text, /Automatically approved by Steven.*agrees to repay me in person/);
+
+  const other = proposal(d, { delegate, phone: '+6598765432' });
+  okSeries(other, d, 5);
+  pay.revokeApprover(-100, 5, 1, owner);
+  pay.grantApprover(-100, { id: 5, name: 'Steven' }, 'agrees to repay me in person', 1, 'William', owner);
+  await assert.rejects(seriesRequest(other, d), /needs a current OK/);
+  assert.equal(posts(f).length, 1);
+});
+
+test('Telegram only accepts Steven’s OK on the issued card with his condition visible', async () => {
+  const { secretaryMiddleware } = await import('../src/secretary/group.js');
+  const { enableGroup } = await import('../src/secretary/state.js');
+  const delegate = pay.grantApprover(-100, { id: 5, name: 'Steven' }, 'repays me in person', 1, 'William', owner);
+  enableGroup(-100, { title: 'Test', enabledBy: 1 });
+  const d = pay.paymentDeps();
+  const p = proposal(d, { delegate, expiresAt: Date.now() + 60_000 });
+  const shown = pay.renderPaymentSeries(p, d);
+  pay.setSeriesMessage(-100, p.id, 123);
+  const data = shown.buttons[0][0].callback_data;
+  const answers: string[] = [];
+  const api = { deleteMyCommands: async () => true, editMessageText: async () => true };
+  const tap = (id: number, text: string, messageId = 123) => secretaryMiddleware({
+    api,
+    callbackQuery: { data, message: { chat: { id: -100 }, message_id: messageId, text }, from: { id, first_name: 'Test' } },
+    answerCallbackQuery: async ({ text }: { text: string }) => void answers.push(text),
+  } as never, async () => assert.fail('The payment button was not handled.'));
+  await tap(5, shown.text, 124);
+  await tap(5, shown.text.replace('repays me in person', 'no conditions'));
+  await tap(7, shown.text);
+  assert.equal(pay.findPaymentSeries(-100, p.id)?.approved, undefined);
+  assert.match(answers[0], /no longer matches/);
+  assert.match(answers[1], /no longer matches/);
+  assert.match(answers[2], /Only Steven/);
+  await tap(5, shown.text);
+  assert.equal(pay.findPaymentSeries(-100, p.id)?.approved?.userId, 5);
+  assert.equal(answers.at(-1), 'Series approved.');
+});
+
+test('series enforces requester, destination, service, group and expiry', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live', { services: ['voice_bridge', 'ai_call'] });
+  const p = proposal(d);
+  okSeries(p, d);
+  await assert.rejects(seriesRequest(p, d, { phone: '+6598765432' }), /outside this approval/);
+  await assert.rejects(seriesRequest(p, d, { service: 'ai_call' }), /outside this approval/);
+  await assert.rejects(seriesRequest(p, d, { askerId: 7 }), /outside this approval/);
+  await assert.rejects(seriesRequest(p, d, { chatId: -999 }), /needs a current OK/);
+  now = p.expiresAt;
+  await assert.rejects(seriesRequest(p, d), /needs a current OK/);
+  assert.equal(posts(f).length, 0);
+});
+
+test('one OK covers two scheduled runs and a run cannot pay twice or borrow another schedule', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const p = proposal(d, { expiresAt: now + 3_600_000, schedule: { ...scope, description: 'Twice, to check whether the clinic is open' } });
+  assert.match(pay.renderPaymentSeries(p, d).text, /Twice, to check/);
+  okSeries(p, d);
+  await assert.rejects(seriesRequest(p, d), /does not apply to this schedule/);
+  await assert.rejects(seriesRequest(p, d, { schedule: { ...scope, createdAt: 'different' }, scheduledRunId: 'wrong' }), /needs a current OK/);
+  const run = (id: string) => pay.requestPayment(input(p.phone, { schedule: scope, scheduledRunId: id }), d, owner);
+  const first = await run('run-one');
+  assert.equal((await charge(first, d, scope)).request?.status, 'paid');
+  await assert.rejects(run('run-one'), /already requested a payment/);
+  f.invoice = INV_124;
+  f.quotedSats = 124;
+  now = decodeBolt11(INV_124).timestamp * 1000 + 5_000;
+  f.expiresAt = now + 600_000;
+  f.sats4aiPaid = false;
+  f.payStatusSequence = ['pending', 'settled'];
+  assert.equal((await charge(await run('run-two'), d, scope)).request?.status, 'paid');
+  await assert.rejects(run('run-three'), /payment count or total budget/);
+  assert.equal(posts(f).length, 2);
+});
+
+test('series respects its payment and total caps and mock approval cannot spend in live mode', async () => {
+  const f = makeFake();
+  const d = deps(f, 'mock', { perNumberHour: 5 });
+  const tooSmall = proposal(d, { maxCallSats: 880 });
+  okSeries(tooSmall, d);
+  await assert.rejects(seriesRequest(tooSmall, d), /per-payment cap/);
+  const p = proposal(d, { maxTotalSats: 1700 });
+  okSeries(p, d);
+  assert.equal((await charge(await seriesRequest(p, d), d)).request?.status, 'mock_paid');
+  await assert.rejects(seriesRequest(p, d), /remaining budget/);
+  await assert.rejects(seriesRequest(p, deps(f, 'live')), /mode changed/);
+  assert.equal(posts(f).length, 0);
+});
+
+test('series revocation or a delegate losing wallet rights during preflight stops payment', async () => {
+  for (const revokeDelegate of [false, true]) {
+    const f = makeFake();
+    const d = deps(f, 'live');
+    const delegate = revokeDelegate ? pay.grantApprover(-100, { id: 5, name: 'Steven' }, 'repays me', 1, 'William', owner) : undefined;
+    const p = proposal(d, { delegate });
+    okSeries(p, d, delegate?.userId ?? 1);
+    const r = await seriesRequest(p, d);
+    const balance = d.lnbot!.balance.bind(d.lnbot);
+    d.lnbot!.balance = async () => {
+      if (revokeDelegate) pay.revokeApprover(-100, 5, 1, owner);
+      else pay.decidePaymentSeries(-100, p.id, false, 1, 'William', d, owner);
+      return balance();
+    };
+    assert.equal((await charge(r, d)).request?.status, 'failed');
+    assert.match(r.note ?? '', /needs a current OK|revoked/);
+    assert.equal(posts(f).length, 0);
+  }
+});
+
+test('unknown wallet outcomes consume the series budget and cannot be retried', async () => {
+  const f = makeFake();
+  f.payError = 'network';
+  const d = deps(f, 'live');
+  const p = proposal(d, { maxTotalSats: 900 });
+  okSeries(p, d);
+  const r = await seriesRequest(p, d);
+  assert.equal((await charge(r, d)).request?.status, 'unknown');
+  pay.resetPaymentsForTest();
+  await charge(r, d);
+  assert.equal(posts(f).length, 1);
+  assert.match(pay.listPaymentSeries(-100, d), /1\/2 payments, 884\/900 sats/);
+});
+
+test('parallel requests for one number across groups create only one invoice request', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const results = await Promise.allSettled([
+    pay.requestPayment(input(), d),
+    pay.requestPayment(input('+65 9123-4567', { chatId: -999 }), d),
+  ]);
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(results.filter((r) => r.status === 'rejected').length, 1);
+  assert.equal(pay.listPayments(-100).length + pay.listPayments(-999).length, 1);
+});
+
+test('per-number hourly and daily limits and cooldown apply across groups', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const r = await pay.requestPayment(input(), d);
+  const file = path.join(dataDir, 'payments.json');
+  const writeHistory = (ages: number[]) => {
+    fs.writeFileSync(file, JSON.stringify({ requests: ages.map((age, i) => ({
+      ...r, id: `prior-${i}`, status: 'paid_external', decidedAt: now - age,
+    })) }));
+    pay.resetPaymentsForTest();
+  };
+  const otherChat = input(undefined, { chatId: -999 });
+  writeHistory([15 * 60_000, 30 * 60_000]);
+  await assert.rejects(pay.requestPayment(otherChat, d), /already called 2 time/);
+  writeHistory([2, 3, 4, 5].map((hours) => hours * 3_600_000));
+  await assert.rejects(pay.requestPayment(otherChat, d), /already called 4 time\(s\) today/);
+  writeHistory([60_000]);
+  await assert.rejects(pay.requestPayment(otherChat, d), /was paid 1 min ago/);
+});
+
+test('series uses the same wallet checks and rejects invalid quotes before sending funds', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const p = proposal(d);
+  okSeries(p, d);
+  await assert.rejects(seriesRequest(p, deps(f, 'live', { dailyLimit: 800 })), /daily limit/);
+  await assert.rejects(seriesRequest(p, deps(f, 'live', { monthlyLimit: 800 })), /monthly limit/);
+  await assert.rejects(seriesRequest(p, deps(f, 'live', { maxPerPayment: 800 })), /one payment/);
+  const r = await seriesRequest(p, d);
+  d.lnbot!.quote = async () => ({ amount: 864, total: NaN });
+  assert.equal((await charge(r, d)).request?.status, 'failed');
+  assert.match(r.note ?? '', /invalid fee quote/);
+  assert.equal(posts(f).length, 0);
+});
+
+test('a zero routing quote uses the wallet minimum while reserving its separate service fee', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const p = proposal(d);
+  okSeries(p, d);
+  d.lnbot!.quote = async () => ({ amount: 864, total: 867, maxFee: 0, serviceFee: 3 });
+  assert.equal((await charge(await seriesRequest(p, d), d)).request?.status, 'paid');
+  assert.equal(posts(f)[0].body?.maxFee, 1);
+});
+
+test('duplicate payment hashes cannot be charged from two separate approved series', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const p = proposal(d);
+  const duplicate = proposal(d, { phone: '+6598765432' });
+  okSeries(p, d);
+  okSeries(duplicate, d);
+  await charge(await seriesRequest(p, d), d);
+  f.sats4aiPaid = false;
+  const r = await seriesRequest(duplicate, d);
+  assert.match((await charge(r, d)).toast, /invoice is already paid/);
+  assert.equal(posts(f).length, 1);
+});
+
+test('more than 500 requests cannot evict spending that still counts toward monthly limits', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const r = await pay.requestPayment(input(), d);
+  const history = [
+    { ...r, id: 'old-paid', status: 'paid', decidedAt: now - 2 * 86_400_000, feeSats: 5 },
+    ...Array.from({ length: 500 }, (_, i) => ({ ...r, id: `cancelled-${i}`, status: 'cancelled' })),
+  ];
+  fs.writeFileSync(path.join(dataDir, 'payments.json'), JSON.stringify({ requests: history }));
+  pay.resetPaymentsForTest();
+  await pay.requestPayment(input('+6598765432'), d);
+  assert.equal(pay.walletSpent(now, 30 * 86_400_000, 20), 869);
+  pay.resetPaymentsForTest();
+  assert.equal(pay.walletSpent(now, 30 * 86_400_000, 20), 869);
+});
+
+test('corrupted ledger or series approvals stop payments instead of resetting spending or rights', async () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  fs.writeFileSync(path.join(dataDir, 'payments.json'), '{broken');
+  await assert.rejects(pay.requestPayment(input(), d));
+  assert.equal(posts(f).length, 0);
+  fs.writeFileSync(path.join(dataDir, 'payment-series.json'), '{broken');
+  assert.throws(() => pay.findPaymentSeries(-100, 'missing'));
+});
+
+
+test('a payment series cannot run longer than the host allows (default 7 days)', () => {
+  const f = makeFake();
+  const d = deps(f, 'live');
+  assert.throws(() => proposal(d, { expiresAt: now + 8 * 86_400_000 }), /at most 7 day\(s\)/);
+  assert.throws(() => proposal(deps(f, 'live', { seriesMaxDays: 0 })), /at most 0 day\(s\)/);
+  assert.ok(proposal(d, { expiresAt: now + 6 * 86_400_000 }).id);
 });

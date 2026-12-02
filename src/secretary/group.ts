@@ -6,6 +6,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { randomUUID } from 'node:crypto';
 import { GrammyError, InputFile, type Api, type Context, type NextFunction } from 'grammy';
 import type { BotFullInfo, Message } from 'grammy/types';
 import { config } from '../config.js';
@@ -111,13 +112,20 @@ import {
   approvePayment,
   approverOf,
   cancelPayment,
+  decidePaymentSeries,
   findPayment,
+  findPaymentSeries,
   grantApprover,
+  listPaymentSeries,
   renderPayment,
+  renderPaymentSeries,
+  resolvePaymentSeries,
   revokeApprover,
   setPaymentMessage,
+  setSeriesMessage,
   walletSummary,
   type PayRequest,
+  type PaymentSeries,
 } from './payments.js';
 import { endWorkById, findWork, noteWaitingJob } from './running.js';
 import {
@@ -157,7 +165,7 @@ export const GROUP_COMMANDS = [
   { command: 'reminders', description: 'List reminders, recurring tasks and scheduled scripts' },
   { command: 'hooks', description: 'List the scripts that react to messages (on/off <name>)' },
   { command: 'usage', description: 'Claude plan limits and who used how much (e.g. /usage 7)' },
-  { command: 'wallet', description: 'Call payments: balance, spending, limits, who may pay (owner: /wallet allow @name)' },
+  { command: 'wallet', description: 'Call payments, limits and approvals (/wallet series, /wallet allow @name)' },
   { command: 'stop', description: 'Stop the answer the secretary is working on' },
   { command: 'queue', description: 'Background jobs in line; owner/managers: /queue top <id>, /queue <id> <place>' },
   { command: 'effort', description: 'Show or set how hard the secretary thinks per answer' },
@@ -625,6 +633,42 @@ function paymentShower(api: Api, me: BotFullInfo, target: Target, topic: string 
   return async (req: PayRequest): Promise<void> => showPaymentMessage(api, me, req, target.threadId, topic);
 }
 
+function seriesShower(api: Api, me: BotFullInfo, group: GroupState, target: Target, topic: string | undefined) {
+  return async (proposal: PaymentSeries): Promise<void> => {
+    const { text, buttons } = renderPaymentSeries(proposal);
+    const moved = quietRedirect(group, target.threadId);
+    const sent = await api.sendMessage(group.chatId, text, {
+      message_thread_id: moved ? moved.threadId : target.threadId,
+      reply_markup: { inline_keyboard: buttons },
+    });
+    setSeriesMessage(group.chatId, proposal.id, sent.message_id);
+    recordBotMessage(me, sent, text, 'proposed a call payment series', topic);
+  };
+}
+
+async function handleSeriesCallback(ctx: Context): Promise<void> {
+  const query = ctx.callbackQuery!;
+  const id = /^payseries:([0-9a-f]{16})$/.exec(query.data ?? '')?.[1];
+  const message = query.message;
+  try {
+    if (!id || !message || !getGroup(message.chat.id)?.enabled) throw new Error('Unknown payment series.');
+    const chatId = message.chat.id;
+    const proposal = findPaymentSeries(chatId, id);
+    if (!proposal || proposal.messageId !== message.message_id || !('text' in message) || message.text !== renderPaymentSeries(proposal).text) {
+      throw new Error('This card no longer matches the proposal. Check /wallet series.');
+    }
+    if (proposal.schedule && !listSchedules(chatId).some((s) => s.id === proposal.schedule?.id && s.createdAt === proposal.schedule.createdAt)) {
+      throw new Error('This task is no longer scheduled.');
+    }
+    const label = senderLabel({ id: query.from.id, name: [query.from.first_name, query.from.last_name].filter(Boolean).join(' '), username: query.from.username });
+    const approved = decidePaymentSeries(chatId, id, true, query.from.id, label);
+    await ctx.answerCallbackQuery({ text: 'Series approved.' }).catch(() => undefined);
+    await ctx.api.editMessageText(chatId, message.message_id, renderPaymentSeries(approved).text, { reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
+  } catch (error) {
+    await ctx.answerCallbackQuery({ text: (error as Error).message.slice(0, 190), show_alert: true }).catch(() => undefined);
+  }
+}
+
 async function showPaymentMessage(api: Api, me: BotFullInfo, req: PayRequest, threadId: number | undefined, topic?: string): Promise<void> {
   const { text, buttons } = renderPayment(req);
   const reply_markup = { inline_keyboard: buttons ?? [] };
@@ -1071,6 +1115,7 @@ async function answer(
           images: attachments.images.length ? attachments.images : undefined,
           sendFile: fileSender(api, me, target, answerTopic, linkToRun),
           showPayment: paymentShower(api, me, target, answerTopic),
+          showPaymentSeries: seriesShower(api, me, group, target, answerTopic),
           viewImage: imageViewer(api, chatId),
           fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
           telegramCall: telegramCaller(api, me, chatId, target.threadId, answerTopic, `asked by ${senderOf(msg).name}`, linkToRun),
@@ -2108,6 +2153,7 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
     const runStarted = Date.now();
     const usageBase: UsageBase = { kind: 'task', name: schedule.text.replace(/\s+/g, ' ').trim().slice(0, 200), thread: schedule.threadId, ref: schedule.id };
     try {
+      const approvedSeries = resolvePaymentSeries(chatId, undefined, schedule)?.approved;
       const result = await taskSlots.run(() =>
         askSecretary({
           group,
@@ -2117,6 +2163,9 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
           topic: schedule.topic,
           threadId: schedule.threadId,
           scheduled: true,
+          paymentSchedule: schedule,
+          scheduledRunId: randomUUID(),
+          showPayment: approvedSeries ? paymentShower(api, me, target, schedule.topic) : undefined,
           effort: schedule.effort,
           model: schedule.model,
           startJob: jobStarter(api, me, group, {
@@ -2168,7 +2217,7 @@ function helpText(me: BotFullInfo): string {
     '• /reminders — list reminders, recurring tasks and scheduled scripts',
     '• /hooks — scripts that react to messages; /hooks off <name> switches one off',
     '• /usage [days] — Claude plan limits (5-hour and weekly) and who used how much (a hook may draw it as a picture; /usage text always gives the text)',
-    '• /wallet — call payments: mode, wallet balance, spending, limits and who may pay. Owner: /wallet allow @name [condition], /wallet revoke @name',
+    '• /wallet — call payment limits and payers. /wallet series lists approvals and /wallet revoke-series <id> stops one. Owner: /wallet allow @name [condition], /wallet revoke @name',
     '• /stop — stop the answer I am working on',
     '• /queue — background jobs in line; owner/managers move one with /queue top <id> or /queue <id> <place>',
     '• /status — what I am recording',
@@ -2362,6 +2411,17 @@ async function handleGroupCommand(
 
     case 'wallet': {
       const [verb, who, ...rest] = args.split(/\s+/).filter(Boolean);
+      if (verb === 'revoke-series') {
+        try {
+          if (!msg.from || !who) throw new Error('Use /wallet revoke-series <id>.');
+          const revoked = decidePaymentSeries(chatId, who.replace(/^#/, ''), false, msg.from.id, senderLabel(senderOf(msg)));
+          await say(`Revoked payment series #${revoked.id}.`);
+          if (revoked.messageId) await api.editMessageText(chatId, revoked.messageId, renderPaymentSeries(revoked).text, { reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
+        } catch (error) {
+          await say((error as Error).message);
+        }
+        return;
+      }
       if (verb === 'allow' || verb === 'revoke') {
         if (!isOwner(msg.from?.id)) {
           await say("Only the bot's owner decides who may pay from the wallet.");
@@ -2388,7 +2448,8 @@ async function handleGroupCommand(
         await say("Only the bot's owner, a manager or someone allowed to pay can see the call-payment wallet.");
         return;
       }
-      await say(await walletSummary(chatId));
+      if (verb === 'series') await say(listPaymentSeries(chatId) || 'There are no payment series in this group.');
+      else await say(await walletSummary(chatId));
       return;
     }
 
@@ -3173,6 +3234,10 @@ export async function secretaryMiddleware(ctx: Context, next: NextFunction): Pro
   startGroupMenus(ctx.api);
   if (ctx.callbackQuery?.data?.startsWith('pay:')) {
     await handlePaymentCallback(ctx);
+    return;
+  }
+  if (ctx.callbackQuery?.data?.startsWith('payseries:')) {
+    await handleSeriesCallback(ctx);
     return;
   }
   if (await handleGroupEvent(ctx)) return;

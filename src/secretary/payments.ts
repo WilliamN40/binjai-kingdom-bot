@@ -1,5 +1,5 @@
 /**
- * Paying Sats4AI phone calls, with a person in the loop for every payment.
+ * Paying Sats4AI phone calls, with an explicit OK for one payment or a bounded series.
  *
  *   1. The secretary asks for a call payment (tool call_payment_request; owner/manager askers
  *      only). It names the service, the number, the minutes and a purpose. It never gives an
@@ -17,7 +17,7 @@
  *
  * Limits (host .env only): per payment, per rolling day and month, max fee, max call minutes,
  * allowed number prefixes. A payment whose outcome is unknown counts as spent. Every request
- * is kept in DATA_DIR/payments.json. Nothing here runs without a tap.
+ * is kept in DATA_DIR/payments.json. A series approval may be reused only within its scope.
  */
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
@@ -27,6 +27,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { decodeBolt11 } from './bolt11.js';
 import { LnbotClient, LnbotError } from './lnbot.js';
 import { Sats4aiClient } from './sats4ai.js';
+import type { Schedule } from './schedule.js';
 import { isOwner } from './state.js';
 
 /**
@@ -43,6 +44,7 @@ export interface Approver {
   condition?: string;
   grantedBy: string;
   grantedAt: string;
+  grantId?: string;
 }
 
 let approvers: Record<string, Approver[]> | undefined;
@@ -90,6 +92,7 @@ export function grantApprover(
     ...(condition?.trim() ? { condition: condition.replace(/\s+/g, ' ').trim().slice(0, 300) } : {}),
     grantedBy: byLabel,
     grantedAt: new Date().toISOString(),
+    grantId: crypto.randomUUID(),
   };
   const i = list.findIndex((a) => a.userId === person.id);
   if (i >= 0) list[i] = entry;
@@ -159,6 +162,10 @@ export interface PayRequest {
   note?: string;
   messageId?: number;
   mode: 'mock' | 'live';
+  automatic?: boolean;
+  seriesId?: string;
+  scheduledRunId?: string;
+  reservedFeeSats?: number;
 }
 
 export interface PaymentSettings {
@@ -175,6 +182,8 @@ export interface PaymentSettings {
   /** Paid calls to one number per rolling hour and day (requests that were not cancelled, failed or expired). */
   perNumberHour: number;
   perNumberDay: number;
+  /** Longest a payment series may run, in days (0: series cannot be approved). */
+  seriesMaxDays: number;
   /** Lightning address unused call time is refunded to (the wallet's own), if set. */
   refundAddress?: string;
 }
@@ -198,6 +207,7 @@ export function paymentSettings(): PaymentSettings {
     maxSeconds: limit(config.CALL_MAX_SECONDS),
     perNumberHour: limit(config.CALL_PER_NUMBER_HOUR),
     perNumberDay: limit(config.CALL_PER_NUMBER_DAY),
+    seriesMaxDays: limit(config.PAY_SERIES_MAX_DAYS),
     prefixes: config.CALL_ALLOWED_PREFIXES.split(',').map((p) => p.trim()).filter(Boolean),
     services,
     refundAddress: refund && /^[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(refund) ? refund : undefined,
@@ -269,20 +279,179 @@ export function paymentDeps(): PaymentDeps {
 }
 
 // ── the ledger ──
-const KEEP = 500;
 const DAY = 86_400_000;
 let ledger: PayRequest[] | undefined;
+const requestingNumbers = new Set<string>();
 
 function ledgerPath(): string {
   return path.join(config.DATA_DIR, 'payments.json');
+}
+
+export type PaymentSchedule = Pick<Schedule, 'id' | 'createdAt' | 'createdById'>;
+
+export interface SeriesInput {
+  chatId: number;
+  askerId: number;
+  asker: string;
+  phone: string;
+  service: PayService;
+  purpose: string;
+  maxCalls: number;
+  maxTotalSats: number;
+  maxCallSats: number;
+  expiresAt: number;
+  delegate?: Approver;
+  schedule?: PaymentSchedule & { description: string };
+}
+
+export interface PaymentSeries extends SeriesInput {
+  id: string;
+  mode: 'mock' | 'live';
+  maxSeconds: number;
+  approved?: { userId: number; label: string; at: number };
+  revoked?: boolean;
+  messageId?: number;
+}
+
+function readSeries(): PaymentSeries[] {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(config.DATA_DIR, 'payment-series.json'), 'utf8'));
+    if (!Array.isArray(parsed)) throw new Error('Invalid payment series file.');
+    return parsed;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return [];
+  }
+}
+
+function saveSeries(series: PaymentSeries[]): void {
+  fs.mkdirSync(config.DATA_DIR, { recursive: true });
+  atomicWriteFileSync(path.join(config.DATA_DIR, 'payment-series.json'), JSON.stringify(series, null, 2));
+}
+
+const normalizedPhone = (phone: string) => phone.replace(/[\s()-]/g, '');
+const normalizedPurpose = (purpose: string) => purpose.replace(/\s+/g, ' ').trim().slice(0, 300);
+
+function matchingSchedule(a: PaymentSchedule, b: PaymentSchedule): boolean {
+  return a.id === b.id && a.createdAt === b.createdAt && a.createdById === b.createdById;
+}
+
+export function proposePaymentSeries(input: SeriesInput, deps: PaymentDeps = paymentDeps()): PaymentSeries {
+  const s = deps.settings;
+  if (s.mode === 'off') throw new Error('Paying for calls is switched off.');
+  if (!s.services.includes(input.service) || s.maxSeconds <= 0) throw new Error('That call service is disabled.');
+  const phone = normalizedPhone(input.phone);
+  const bad = phoneProblem(phone, s.prefixes);
+  if (bad) throw new Error(bad);
+  const purpose = normalizedPurpose(input.purpose);
+  if (!purpose) throw new Error('Say what the calls are for.');
+  if (![input.maxCalls, input.maxCallSats, input.maxTotalSats].every((n) => Number.isSafeInteger(n) && n > 0) || input.maxCallSats > input.maxTotalSats) {
+    throw new Error('Set a positive call count, a per-call cap and a total budget at least as large as the per-call cap. Caps include fees.');
+  }
+  if (!Number.isFinite(new Date(input.expiresAt).getTime()) || input.expiresAt <= deps.now()) throw new Error('Choose a future expiry time.');
+  if (input.expiresAt - deps.now() > s.seriesMaxDays * DAY) {
+    throw new Error(`A payment series may run at most ${s.seriesMaxDays} day(s) (PAY_SERIES_MAX_DAYS); choose an earlier expiry and ask for a new OK after that.`);
+  }
+  const schedule = input.schedule;
+  if (schedule && schedule.createdById !== input.askerId) throw new Error('The schedule must belong to the requester.');
+  const all = readSeries();
+  if (schedule && all.some((p) => p.chatId === input.chatId && p.schedule && matchingSchedule(p.schedule, schedule) && !p.revoked && p.expiresAt > deps.now())) {
+    throw new Error('This schedule already has a payment series. Revoke it before proposing a replacement.');
+  }
+  const proposal: PaymentSeries = { ...input, phone, purpose, id: crypto.randomBytes(8).toString('hex'), mode: s.mode, maxSeconds: s.maxSeconds };
+  saveSeries([...all, proposal]);
+  return proposal;
+}
+
+export function findPaymentSeries(chatId: number, id: string): PaymentSeries | undefined {
+  return readSeries().find((p) => p.chatId === chatId && p.id === id);
+}
+
+export function setSeriesMessage(chatId: number, id: string, messageId: number): void {
+  const all = readSeries();
+  const p = all.find((entry) => entry.chatId === chatId && entry.id === id);
+  if (!p) throw new Error('No such payment series in this group.');
+  p.messageId = messageId;
+  saveSeries(all);
+}
+
+function delegateStillAllowed(p: PaymentSeries): boolean {
+  if (!p.delegate) return false;
+  const current = approverOf(p.chatId, p.delegate.userId);
+  return !!current && current.grantId === p.delegate.grantId && current.grantedAt === p.delegate.grantedAt && current.condition === p.delegate.condition;
+}
+
+export function decidePaymentSeries(
+  chatId: number, id: string, approve: boolean, userId: number, label: string,
+  deps: PaymentDeps = paymentDeps(), ownerCheck: (id: number) => boolean = isOwner,
+): PaymentSeries {
+  const all = readSeries();
+  const p = all.find((entry) => entry.chatId === chatId && entry.id === id);
+  if (!p) throw new Error('No such payment series in this group.');
+  if (approve) {
+    const allowed = p.delegate ? p.delegate.userId === userId && delegateStillAllowed(p) : ownerCheck(userId);
+    if (!allowed) throw new Error(p.delegate ? `Only ${p.delegate.name} can OK this series under the current wallet permission.` : 'Only the owner can OK this series.');
+    if (p.revoked || p.approved || p.expiresAt <= deps.now()) throw new Error('This series is no longer waiting for an OK.');
+    if (p.mode !== deps.settings.mode) throw new Error('Payment mode changed. Request a new approval.');
+    p.approved = { userId, label, at: deps.now() };
+  } else {
+    if (!ownerCheck(userId) && userId !== p.askerId && userId !== p.approved?.userId) throw new Error('Only the owner, requester or person who approved it may revoke this series.');
+    p.revoked = true;
+  }
+  saveSeries(all);
+  return p;
+}
+
+function seriesUsage(id: string, maxFee: number, excludeId?: string): { count: number; sats: number } {
+  const used = load().filter((r) => r.seriesId === id && r.id !== excludeId && ['paying', 'paid', 'unknown', 'mock_paid'].includes(r.status));
+  return { count: used.length, sats: used.reduce((sum, r) => sum + paymentCost(r, maxFee), 0) };
+}
+
+function seriesStatus(p: PaymentSeries, now: number): string {
+  if (p.revoked) return 'Revoked';
+  if (p.expiresAt <= now) return 'Expired';
+  if (p.delegate && !delegateStillAllowed(p)) return 'Wallet permission changed';
+  return p.approved ? 'Approved' : 'Waiting for OK';
+}
+
+export function renderPaymentSeries(p: PaymentSeries, deps: PaymentDeps = paymentDeps()) {
+  const status = seriesStatus(p, deps.now());
+  const text = [
+    `Call payment series #${p.id} · ${status} (${p.mode.toUpperCase()})`,
+    `${PAY_SERVICES[p.service].label} to ${p.phone}, up to ${p.maxSeconds} seconds per call.`,
+    `Up to ${p.maxCalls} payments, at most ${p.maxCallSats} sats per payment and ${p.maxTotalSats} sats total, including fees.`,
+    `Expires ${new Date(p.expiresAt).toLocaleString('en-SG', { timeZone: config.SECRETARY_TIMEZONE, timeZoneName: 'short' })}. Requested by ${p.asker}.`,
+    p.schedule ? `Schedule: ${p.schedule.description}` : 'Applies to repeat requests by this requester in this group when they use this series ID.',
+    `Purpose (written by the bot): ${p.purpose}`,
+    p.delegate ? `OK by ${p.delegate.name}${p.delegate.condition ? `. By tapping OK, you confirm this condition for the entire series: ${p.delegate.condition}` : ''}` : 'OK by the bot owner.',
+    'The OK covers the whole series. Each payment still has to meet the wallet and per-number limits.',
+    ...(p.approved ? [`Approved by ${p.approved.label}. Revoke with /wallet revoke-series ${p.id}.`] : []),
+  ].join('\n');
+  const buttons = status === 'Waiting for OK' ? [[{ text: 'OK series', callback_data: `payseries:${p.id}` }]] : [];
+  return { text, buttons };
+}
+
+export function listPaymentSeries(chatId: number, deps: PaymentDeps = paymentDeps()): string {
+  const all = readSeries().filter((p) => p.chatId === chatId).slice(-10).reverse();
+  return all.map((p) => {
+    const used = seriesUsage(p.id, deps.settings.maxFee);
+    return `#${p.id} ${p.phone}${p.schedule ? ` (schedule #${p.schedule.id})` : ''}: ${seriesStatus(p, deps.now())}, ${used.count}/${p.maxCalls} payments, ${used.sats}/${p.maxTotalSats} sats used or reserved`;
+  }).join('\n');
+}
+
+export function resolvePaymentSeries(chatId: number, id?: string, schedule?: PaymentSchedule, now = Date.now()): PaymentSeries | undefined {
+  if (schedule) return readSeries().find((p) => p.chatId === chatId && p.schedule && matchingSchedule(p.schedule, schedule) && !p.revoked && p.expiresAt > now);
+  return id ? findPaymentSeries(chatId, id) : undefined;
 }
 
 function load(): PayRequest[] {
   if (!ledger) {
     try {
       const raw = JSON.parse(fs.readFileSync(ledgerPath(), 'utf8')) as { requests?: PayRequest[] };
-      ledger = Array.isArray(raw.requests) ? raw.requests : [];
-    } catch {
+      if (!Array.isArray(raw.requests)) throw new Error('Invalid payment ledger; check payments.json before paying.');
+      ledger = raw.requests;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       ledger = [];
     }
     // A payment interrupted by a restart may have gone out: it counts as spent and is never retried.
@@ -301,7 +470,7 @@ function load(): PayRequest[] {
 
 function save(): void {
   const all = load();
-  if (all.length > KEEP) all.splice(0, all.length - KEEP);
+  // Retain all requests: a size cap could discard spending that still counts toward a limit.
   fs.mkdirSync(config.DATA_DIR, { recursive: true });
   atomicWriteFileSync(ledgerPath(), JSON.stringify({ requests: all }, null, 2));
 }
@@ -311,6 +480,7 @@ export function resetPaymentsForTest(): void {
   ledger = undefined;
   approvers = undefined;
   defaultDeps = undefined;
+  requestingNumbers.clear();
 }
 
 export function findPayment(id: string): PayRequest | undefined {
@@ -323,11 +493,15 @@ export function listPayments(chatId: number, limit = 10): PayRequest[] {
 
 const WALLET_SPEND: PayStatus[] = ['paying', 'paid', 'unknown'];
 
+function paymentCost(r: PayRequest, maxFee: number): number {
+  return r.amountSats + (r.status === 'paid' ? (r.feeSats ?? 0) : (r.reservedFeeSats ?? maxFee));
+}
+
 /** Sats the wallet spent (or may have spent) in the last `windowMs`, fees included. */
-export function walletSpent(now: number, windowMs: number, maxFee: number): number {
+export function walletSpent(now: number, windowMs: number, maxFee: number, excludeId?: string): number {
   return load()
-    .filter((r) => r.mode === 'live' && WALLET_SPEND.includes(r.status) && (r.decidedAt ?? r.createdAt) > now - windowMs)
-    .reduce((sum, r) => sum + r.amountSats + (r.status === 'paid' ? (r.feeSats ?? 0) : maxFee), 0);
+    .filter((r) => r.id !== excludeId && r.mode === 'live' && WALLET_SPEND.includes(r.status) && (r.decidedAt ?? r.createdAt) > now - windowMs)
+    .reduce((sum, r) => sum + paymentCost(r, maxFee), 0);
 }
 
 export function phoneProblem(phone: string, prefixes: string[]): string | undefined {
@@ -340,14 +514,15 @@ export function phoneProblem(phone: string, prefixes: string[]): string | undefi
 }
 
 /** Why the wallet may not pay `r` right now, or undefined. */
-export function walletProblem(r: Pick<PayRequest, 'amountSats'>, deps: PaymentDeps): string | undefined {
+export function walletProblem(r: Pick<PayRequest, 'amountSats'>, deps: PaymentDeps, excludeId?: string): string | undefined {
   const s = deps.settings;
+  if (s.mode === 'off') return 'Paying for calls is switched off (PAYMENTS_MODE=off).';
   if (s.mode === 'live' && !deps.lnbot) return 'No wallet is set up (LNBOT_API_KEY).';
   if (r.amountSats > s.maxPerPayment) return `${r.amountSats} sats is over the ${s.maxPerPayment}-sat limit for one payment.`;
   const now = deps.now();
-  const day = walletSpent(now, DAY, s.maxFee);
+  const day = walletSpent(now, DAY, s.maxFee, excludeId);
   if (day + r.amountSats + s.maxFee > s.dailyLimit) return `It would pass the daily limit (${day} of ${s.dailyLimit} sats spent in the last 24 hours).`;
-  const month = walletSpent(now, 30 * DAY, s.maxFee);
+  const month = walletSpent(now, 30 * DAY, s.maxFee, excludeId);
   if (month + r.amountSats + s.maxFee > s.monthlyLimit) return `It would pass the monthly limit (${month} of ${s.monthlyLimit} sats in the last 30 days).`;
   return undefined;
 }
@@ -360,10 +535,59 @@ export interface PaymentInput {
   service: PayService;
   phone: string;
   purpose: string;
+  seriesId?: string;
+  schedule?: PaymentSchedule;
+  scheduledRunId?: string;
+}
+
+function seriesProblem(
+  p: PaymentSeries | undefined, call: Pick<PaymentInput, 'askerId' | 'service' | 'phone' | 'schedule' | 'scheduledRunId'>,
+  deps: PaymentDeps, request?: PayRequest, ownerCheck: (id: number) => boolean = isOwner,
+): string | undefined {
+  if (!p?.approved || seriesStatus(p, deps.now()) !== 'Approved') return 'This series needs a current OK before payment.';
+  if (!p.delegate && !ownerCheck(p.approved.userId)) return 'The approver no longer owns the bot.';
+  if (p.askerId !== call.askerId || p.phone !== call.phone || p.service !== call.service) return 'The requester, number or service is outside this approval.';
+  if (p.schedule ? !call.schedule || !matchingSchedule(p.schedule, call.schedule) || !call.scheduledRunId : call.schedule) {
+    return 'This approval does not apply to this schedule.';
+  }
+  if (p.mode !== deps.settings.mode) return 'Payment mode changed. Request a new approval.';
+  const used = seriesUsage(p.id, deps.settings.maxFee, request?.id);
+  if (used.count >= p.maxCalls || used.sats >= p.maxTotalSats) return 'This series has reached its payment count or total budget.';
+  if (call.scheduledRunId && load().some((r) => r.id !== request?.id && r.scheduledRunId === call.scheduledRunId)) {
+    return 'This scheduled run has already requested a payment.';
+  }
+  if (request) {
+    const cost = request.amountSats + deps.settings.maxFee;
+    if (cost > p.maxCallSats) return 'The deposit and fee allowance exceed this series’s per-payment cap.';
+    if (cost > p.maxTotalSats - used.sats) return 'The deposit and fee allowance exceed this series’s remaining budget.';
+  }
+  return undefined;
+}
+
+/** Per-destination limits apply to the whole wallet, across groups and topics. */
+function numberProblem(phone: string, deps: PaymentDeps, excludeId?: string): string | undefined {
+  const now = deps.now();
+  const s = deps.settings;
+  const same = load().filter((r) => r.id !== excludeId && r.phone === phone);
+  const open = same.find((r) => r.status === 'awaiting' || r.status === 'paying');
+  if (open) return `A payment for a call to ${phone} is already waiting. Use that one, or cancel it first.`;
+  const counted = same.filter((r) => ['paid', 'paid_external', 'unknown', 'mock_paid'].includes(r.status));
+  const inHour = counted.filter((r) => now - (r.decidedAt ?? r.createdAt) < 3_600_000).length;
+  const inDay = counted.filter((r) => now - (r.decidedAt ?? r.createdAt) < DAY).length;
+  if (inHour >= s.perNumberHour || inDay >= s.perNumberDay) {
+    return `${phone} was already called ${inHour >= s.perNumberHour ? `${inHour} time(s) in the last hour` : `${inDay} time(s) today`} ` +
+      `(limit ${s.perNumberHour} an hour, ${s.perNumberDay} a day). Sats4AI also applies per-number limits and screens calls after payment; ` +
+      'held payments may not be refunded immediately and confirmed violations are not refunded. Offer a group reminder instead.';
+  }
+  const recent = same.find((r) => ['paid', 'paid_external', 'unknown'].includes(r.status) && now - (r.decidedAt ?? r.createdAt) < 10 * 60_000);
+  if (recent) return `A call to ${phone} was paid ${Math.round((now - (recent.decidedAt ?? recent.createdAt)) / 60_000)} min ago; not paying again so soon.`;
+  return undefined;
 }
 
 /** Validates a request, gets the invoice from Sats4AI and records it as awaiting. Throws with a plain reason. */
-export async function requestPayment(input: PaymentInput, deps: PaymentDeps = paymentDeps()): Promise<PayRequest> {
+export async function requestPayment(
+  input: PaymentInput, deps: PaymentDeps = paymentDeps(), ownerCheck: (id: number) => boolean = isOwner,
+): Promise<PayRequest> {
   const s = deps.settings;
   if (s.mode === 'off') throw new Error('Paying for calls is switched off (PAYMENTS_MODE=off).');
   const service = PAY_SERVICES[input.service];
@@ -372,59 +596,62 @@ export async function requestPayment(input: PaymentInput, deps: PaymentDeps = pa
     throw new Error(`Only ${s.services.join(', ') || 'no'} calls may be paid for (CALL_ALLOWED_SERVICES in the host .env).`);
   }
   if (s.maxSeconds <= 0) throw new Error('Calls are limited to 0 seconds (CALL_MAX_SECONDS); none can be paid for.');
-  const phone = input.phone.replace(/[\s()-]/g, '');
+  const phone = normalizedPhone(input.phone);
   const bad = phoneProblem(phone, s.prefixes);
   if (bad) throw new Error(bad);
   // Always the smallest deposit the service takes; the call itself is capped at maxSeconds.
-  const minutes = Math.max(service.minMinutes, Math.ceil(s.maxSeconds / 60));
-  const purpose = input.purpose.replace(/\s+/g, ' ').trim().slice(0, 300);
+  const series = input.seriesId || input.schedule ? resolvePaymentSeries(input.chatId, input.seriesId, input.schedule, deps.now()) : undefined;
+  if (input.seriesId || input.schedule) {
+    const problem = seriesProblem(series, { ...input, phone }, deps, undefined, ownerCheck);
+    if (problem) throw new Error(problem);
+  }
+  const maxSeconds = Math.min(s.maxSeconds, series?.maxSeconds ?? s.maxSeconds);
+  const minutes = Math.max(service.minMinutes, Math.ceil(maxSeconds / 60));
+  const purpose = series?.purpose ?? normalizedPurpose(input.purpose);
   if (!purpose) throw new Error('Say what the call is for.');
 
   const now = deps.now();
   expireOld(now);
-  const same = load().filter((r) => r.chatId === input.chatId && r.phone === phone);
-  const open = same.find((r) => r.status === 'awaiting' || r.status === 'paying');
-  if (open) throw new Error(`A payment for a call to ${phone} is already waiting (#${open.id}). Use that one, or cancel it first.`);
-  const counted = same.filter((r) => ['paid', 'paid_external', 'unknown', 'mock_paid'].includes(r.status));
-  const inHour = counted.filter((r) => now - (r.decidedAt ?? r.createdAt) < 3_600_000).length;
-  const inDay = counted.filter((r) => now - (r.decidedAt ?? r.createdAt) < DAY).length;
-  if (inHour >= s.perNumberHour || inDay >= s.perNumberDay) {
-    throw new Error(
-      `${phone} was already called ${inHour >= s.perNumberHour ? `${inHour} time(s) in the last hour` : `${inDay} time(s) today`} ` +
-        `(limit ${s.perNumberHour} an hour, ${s.perNumberDay} a day). Sats4AI caps calls per number and keeps the money of calls it ` +
-        'flags as repeated, and repeated calls are harassment territory. Offer a group reminder instead.',
-    );
+  const blocked = numberProblem(phone, deps);
+  if (blocked) throw new Error(blocked);
+  if (requestingNumbers.has(phone)) throw new Error('A payment for this number is already being requested.');
+  requestingNumbers.add(phone);
+  try {
+    const inv = await deps.sats4ai.createPayment(service.tool, phone, input.service === 'place_call' ? undefined : minutes);
+    if (inv.expiresAt - deps.now() < 60_000) throw new Error('Sats4AI gave an invoice that is about to expire; try again.');
+    const sgdPerBtc = deps.btcSgd ? await deps.btcSgd().catch(() => undefined) : undefined;
+    const req: PayRequest = {
+      id: crypto.randomBytes(4).toString('hex'),
+      chatId: input.chatId,
+      threadId: input.threadId,
+      asker: input.asker,
+      askerId: input.askerId,
+      service: input.service,
+      phone,
+      maxSeconds,
+      minutes,
+      purpose,
+      paymentId: inv.paymentId,
+      invoice: inv.invoice,
+      paymentHash: decodeBolt11(inv.invoice).paymentHash,
+      amountSats: inv.amountSats,
+      ...(sgdPerBtc ? { sgdPerBtc } : {}),
+      expiresAt: inv.expiresAt,
+      status: 'awaiting',
+      createdAt: now,
+      mode: s.mode,
+      ...(series ? { seriesId: series.id, scheduledRunId: input.scheduledRunId } : {}),
+    };
+    if (series) {
+      const problem = seriesProblem(findPaymentSeries(input.chatId, series.id), { ...input, phone }, deps, req, ownerCheck) ?? walletProblem(req, deps);
+      if (problem) throw new Error(problem);
+    }
+    load().push(req);
+    save();
+    return req;
+  } finally {
+    requestingNumbers.delete(phone);
   }
-  const recent = same.find((r) => ['paid', 'paid_external', 'unknown'].includes(r.status) && now - (r.decidedAt ?? r.createdAt) < 10 * 60_000);
-  if (recent) throw new Error(`A call to ${phone} was paid ${Math.round((now - (recent.decidedAt ?? recent.createdAt)) / 60_000)} min ago (#${recent.id}); not paying again so soon.`);
-
-  const inv = await deps.sats4ai.createPayment(service.tool, phone, input.service === 'place_call' ? undefined : minutes);
-  if (inv.expiresAt - deps.now() < 60_000) throw new Error('Sats4AI gave an invoice that is about to expire; try again.');
-  const sgdPerBtc = deps.btcSgd ? await deps.btcSgd().catch(() => undefined) : undefined;
-  const req: PayRequest = {
-    id: crypto.randomBytes(4).toString('hex'),
-    chatId: input.chatId,
-    threadId: input.threadId,
-    asker: input.asker,
-    askerId: input.askerId,
-    service: input.service,
-    phone,
-    maxSeconds: s.maxSeconds,
-    minutes,
-    purpose,
-    paymentId: inv.paymentId,
-    invoice: inv.invoice,
-    paymentHash: decodeBolt11(inv.invoice).paymentHash,
-    amountSats: inv.amountSats,
-    ...(sgdPerBtc ? { sgdPerBtc } : {}),
-    expiresAt: inv.expiresAt,
-    status: 'awaiting',
-    createdAt: now,
-    mode: s.mode === 'live' ? 'live' : 'mock',
-  };
-  load().push(req);
-  save();
-  return req;
 }
 
 function expireOld(now: number): void {
@@ -449,7 +676,7 @@ export function setPaymentMessage(id: string, messageId: number): void {
 /** Re-reads an awaiting request: expired, or paid by someone from their own wallet. */
 export async function refreshPayment(id: string, deps: PaymentDeps = paymentDeps()): Promise<PayRequest | undefined> {
   const r = findPayment(id);
-  if (!r || r.status !== 'awaiting') return r;
+  if (!r || r.status !== 'awaiting' || r.seriesId) return r;
   try {
     const st = await deps.sats4ai.paymentStatus(r.paymentId);
     if (st.paid && r.status === 'awaiting') {
@@ -509,33 +736,80 @@ export async function approvePayment(
   deps: PaymentDeps = paymentDeps(),
   isManagerOf: ManagerCheck = groupManager,
 ): Promise<Decision> {
+  const request = findPayment(id);
+  if (request?.chatId === chatId && request.seriesId) return { toast: 'This payment uses its series approval.', changed: false };
+  return payRequest(id, chatId, userId, userLabel, onProgress, deps, isManagerOf);
+}
+
+/** Uses only the series already recorded on the request and the trusted schedule context. */
+export async function payFromSeries(
+  id: string, chatId: number, schedule: PaymentSchedule | undefined, onProgress: (r: PayRequest) => Promise<void>,
+  deps: PaymentDeps = paymentDeps(), ownerCheck: (id: number) => boolean = isOwner,
+): Promise<Decision> {
+  const r = findPayment(id);
+  if (!r || r.chatId !== chatId) return { toast: 'Unknown payment request.', changed: false };
+  if (!r.seriesId) return { toast: 'This request needs a Pay tap.', request: r, changed: false };
+  const series = findPaymentSeries(chatId, r.seriesId);
+  if (!series?.approved) return { toast: 'This series needs an OK before payment.', request: r, changed: false };
+  const { userId, label } = series.approved;
+  const decision = await payRequest(id, chatId, userId, label, onProgress, deps, (group, user) => ownerCheck(user) || groupManager(group, user), {
+    condition: series.delegate?.condition,
+    check: () => seriesProblem(findPaymentSeries(chatId, series.id), { ...r, schedule }, deps, r, ownerCheck),
+  });
+  if (r.status === 'awaiting') {
+    r.status = 'failed';
+    r.note = decision.toast;
+    save();
+    return { ...decision, request: r, changed: true };
+  }
+  return decision;
+}
+
+async function payRequest(
+  id: string, chatId: number, userId: number, userLabel: string,
+  onProgress: (r: PayRequest) => Promise<void>, deps: PaymentDeps,
+  isManagerOf: ManagerCheck, series?: { condition?: string; check: () => string | undefined },
+): Promise<Decision> {
   const r = findPayment(id);
   if (!r || r.chatId !== chatId) return { toast: 'Unknown payment request.', changed: false };
   if (!isManagerOf(chatId, userId)) return { toast: 'Only the owner, or someone the owner allowed (/wallet allow), can pay from the wallet.', changed: false };
+  const authorizationProblem = (): string | undefined => {
+    if (!isManagerOf(chatId, userId)) return 'Wallet permission was revoked; nothing paid.';
+    return series?.check();
+  };
+  const unauthorized = authorizationProblem();
+  if (unauthorized) return { toast: unauthorized, request: r, changed: false };
   if (r.status !== 'awaiting') return { toast: `Already ${describeStatus(r.status)}.`, request: r, changed: false };
   if (deps.now() > r.expiresAt - 20_000) {
     r.status = 'expired';
     save();
     return { toast: 'The invoice has expired.', request: r, changed: true };
   }
-  const problem = walletProblem(r, deps);
+  const callProblem = () => phoneProblem(r.phone, deps.settings.prefixes) ??
+    (!deps.settings.services.includes(r.service) || deps.settings.maxSeconds < r.maxSeconds ? 'The host’s call limits changed. Request a new payment.' : undefined);
+  const problem = walletProblem(r, deps) ?? callProblem() ?? numberProblem(r.phone, deps, r.id);
   if (problem) return { toast: problem.slice(0, 190), request: r, changed: false };
 
   // From here the request is taken: no await before this point, so two taps cannot both pass.
   r.status = 'paying';
+  r.automatic = Boolean(series);
+  r.reservedFeeSats = deps.settings.maxFee;
+  delete r.note;
   r.decidedBy = userLabel;
-  const condition = approverOf(chatId, userId)?.condition;
+  const condition = series ? series.condition : approverOf(chatId, userId)?.condition;
   if (condition) r.decidedCondition = condition;
   r.decidedAt = deps.now();
   save();
   await onProgress(r).catch(() => undefined);
 
   const backToAwaiting = (note: string): Decision => {
-    r.status = 'awaiting';
+    r.status = series ? 'failed' : 'awaiting';
     r.note = note;
     delete r.decidedBy;
     delete r.decidedCondition;
     delete r.decidedAt;
+    delete r.automatic;
+    delete r.reservedFeeSats;
     save();
     return { toast: note.slice(0, 190), request: r, changed: true };
   };
@@ -552,6 +826,8 @@ export async function approvePayment(
   } catch (error) {
     return backToAwaiting(`Could not check the invoice with Sats4AI (${(error as Error).message.slice(0, 80)}); nothing paid.`);
   }
+  const revoked = authorizationProblem();
+  if (revoked) return backToAwaiting(revoked);
   if (r.mode === 'mock' || deps.settings.mode !== 'live') {
     // With a wallet key set, show what a live payment would have done (read-only calls only).
     if (deps.lnbot) {
@@ -571,15 +847,29 @@ export async function approvePayment(
   try {
     const quote = await lnbot.quote(r.invoice);
     if (Number(quote.amount) !== r.amountSats) return backToAwaiting(`The wallet reads ${quote.amount} sats, not ${r.amountSats}; nothing paid.`);
-    const total = Number(quote.total ?? r.amountSats);
-    if (total - r.amountSats > maxFee) return backToAwaiting(`Fees would be ${total - r.amountSats} sats, over the ${maxFee}-sat limit; nothing paid.`);
-    maxFee = Math.min(maxFee, Math.max(1, Number(quote.maxFee ?? maxFee)));
+    const total = Number(quote.total);
+    const serviceFee = quote.serviceFee;
+    if (!Number.isSafeInteger(total) || typeof serviceFee !== 'number' || !Number.isSafeInteger(serviceFee) || serviceFee < 0 || total < r.amountSats + serviceFee ||
+        (quote.maxFee != null && (!Number.isSafeInteger(quote.maxFee) || quote.maxFee < 0))) {
+      return backToAwaiting('The wallet returned an invalid fee quote; nothing paid.');
+    }
+    // ln.bot's maxFee covers routing only. Reserve its separate service fee first.
+    const routingLimit = maxFee - serviceFee;
+    if (total - r.amountSats > maxFee || routingLimit < 1) return backToAwaiting(`Fees would be ${total - r.amountSats} sats and need a routing allowance, over the ${maxFee}-sat limit; nothing paid.`);
+    maxFee = Math.min(routingLimit, Math.max(1, quote.maxFee ?? routingLimit));
     const balance = await lnbot.balance();
     if (balance.available < total) return backToAwaiting(`The wallet has ${balance.available} sats; ${total} needed. Nothing paid.`);
   } catch (error) {
     return backToAwaiting(`Could not price it with the wallet (${(error as Error).message.slice(0, 80)}); nothing paid.`);
   }
   if (deps.now() > r.expiresAt - 15_000) return finish('expired');
+  // Recheck after network calls, immediately before sending funds. Include other reservations,
+  // but exclude this request's own reservation from its budget check.
+  const stopped = authorizationProblem() ?? walletProblem(r, deps, r.id) ?? callProblem() ?? numberProblem(r.phone, deps, r.id);
+  if (stopped) return backToAwaiting(stopped);
+  if (load().some((other) => other.id !== r.id && other.paymentHash === r.paymentHash && ['paying', 'paid', 'paid_external', 'unknown'].includes(other.status))) {
+    return backToAwaiting('This invoice is already paid or being paid; nothing paid again.');
+  }
 
   let payment;
   try {
@@ -601,7 +891,10 @@ export async function approvePayment(
   }
   if (payment.status === 'failed') return finish('failed', payment.failureReason ?? 'The wallet could not pay it.');
   if (payment.status !== 'settled') return finish('unknown', 'The wallet has not confirmed the payment yet; counted as spent. Check /wallet.');
-  r.feeSats = Number(payment.actualFee ?? 0) + Number(payment.serviceFee ?? 0);
+  if (Number(payment.amount) !== r.amountSats) return finish('unknown', 'The wallet receipt amount does not match the invoice. Check /wallet.');
+  const feeSats = Number(payment.actualFee ?? 0) + Number(payment.serviceFee ?? 0);
+  if (!Number.isSafeInteger(feeSats) || feeSats < 0) return finish('unknown', 'The wallet returned an invalid fee. Check /wallet.');
+  r.feeSats = feeSats;
   if (payment.preimage && sha256hex(payment.preimage) !== r.paymentHash) {
     return finish('unknown', 'The wallet paid, but its receipt does not match the invoice. Check /wallet.');
   }
@@ -642,10 +935,11 @@ export function renderPayment(r: PayRequest, deps: PaymentDeps = paymentDeps()):
     `Asked by ${r.asker}`,
     `Purpose (written by the bot, check it): ${r.purpose}`,
   ];
-  if (r.decidedBy) lines.push(`${r.status === 'cancelled' ? 'Cancelled' : 'Approved'} by ${r.decidedBy}${r.decidedCondition ? ` (owner's condition: ${r.decidedCondition})` : ''}`);
+  if (r.decidedBy) lines.push(`${r.status === 'cancelled' ? 'Cancelled' : r.automatic ? 'Automatically approved' : 'Approved'} by ${r.decidedBy}${r.decidedCondition ? ` (owner's condition: ${r.decidedCondition})` : ''}`);
+  if (r.seriesId) lines.push(`Payment series #${r.seriesId}`);
   if (r.note) lines.push(r.note);
   let buttons: { text: string; callback_data: string }[][] | undefined;
-  if (r.status === 'awaiting') {
+  if (r.status === 'awaiting' && !r.seriesId) {
     const problem = s.mode === 'live' || s.mode === 'mock' ? walletProblem(r, deps) : 'off';
     const row: { text: string; callback_data: string }[] = [];
     const cost = `~${expectedCost(r).sats} sats${sgdText(expectedCost(r).sats, r.sgdPerBtc)}`;
@@ -667,6 +961,7 @@ export async function walletSummary(chatId: number, deps: PaymentDeps = paymentD
   const s = deps.settings;
   const now = deps.now();
   const lines = [`💳 Call payments: ${s.mode.toUpperCase()}${s.mode === 'mock' ? ' (approvals pay nothing)' : ''}`];
+  lines.push('Tap Pay for one call or OK a series for repeated or scheduled calls. /wallet series shows approvals and their budgets.');
   if (deps.lnbot) {
     try {
       const b = await deps.lnbot.balance();

@@ -105,8 +105,8 @@ const envSchema = z.object({
   SECRETARY_BUILTIN_MCP: z.string().default(''),
   // Paying Sats4AI phone calls (see src/secretary/payments.ts). Only in the host .env: no chat
   // command or tool changes these. "off" hides the payment tools, "mock" (default) runs the whole
-  // flow but a manager's approval pays nothing, "live" pays from the ln.bot wallet after a
-  // manager taps "Pay". A person can always pay the invoice from their own wallet (QR fallback).
+  // flow but pays nothing, "live" pays from the ln.bot wallet after an allowed payer taps Pay
+  // or within a bounded series approved once with an OK tap. A single invoice can also be paid externally.
   PAYMENTS_MODE: z.enum(['off', 'mock', 'live']).default('mock'),
   // ln.bot wallet key (best a wallet key wk_..., which reaches only that wallet) and wallet id
   LNBOT_API_KEY: z.string().optional(),
@@ -122,10 +122,12 @@ const envSchema = z.object({
   // Which Sats4AI call services may be paid for: voice_bridge (cheapest: the bot talks),
   // place_call (one-way message), ai_call (Sats4AI's agent talks)
   CALL_ALLOWED_SERVICES: z.string().default('voice_bridge'),
-  // Paid calls to one number: Sats4AI caps calls per number (about 3 an hour) and keeps the money
-  // of calls it flags as repeated; this keeps the group well below that.
+  // Our limits across all groups. Sats4AI separately applies hourly/daily destination limits
+  // without promising exact values; held payments are reviewed, violations are not refunded.
   CALL_PER_NUMBER_HOUR: z.string().default('2').transform(toInt),
   CALL_PER_NUMBER_DAY: z.string().default('4').transform(toInt),
+  // Longest a payment series (one OK for repeated or scheduled calls) may run before it needs a new OK
+  PAY_SERIES_MAX_DAYS: z.string().default('7').transform(toInt),
   // Lightning address unused call time is refunded to (e.g. the ln.bot wallet's own address)
   PAY_REFUND_ADDRESS: z.string().optional(),
   // Phone numbers that may be called, as E.164 prefixes ("+65,+62"); "*" allows any

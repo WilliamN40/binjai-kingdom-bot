@@ -5,7 +5,7 @@
  *
  * The key (LNBOT_API_KEY, best a wallet key "wk_...", which reaches one wallet only) lives in
  * the host .env. It is stripped from every subprocess (agent.ts) and never logged.
- * Nothing here decides whether to pay: payments.ts calls pay() only after a person approved.
+ * Nothing here decides whether to pay. payments.ts enforces approval for an invoice or series.
  */
 
 export type FetchLike = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) => Promise<{
@@ -27,7 +27,7 @@ export interface LnbotQuote {
   total?: number;
   networkFeeEstimate?: number;
   serviceFee?: number;
-  maxFee?: number;
+  maxFee?: number | null;
 }
 
 export interface LnbotPayment {
