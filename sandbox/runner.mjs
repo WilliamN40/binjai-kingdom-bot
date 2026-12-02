@@ -31,6 +31,9 @@
  *   the host's docker socket, which makes the runner root-equivalent on the
  *   host; that is acceptable because only the bot can reach the runner's socket
  *   and the runner never runs group commands itself in this mode.
+ *   With WORKBENCH_JOBS_CPUS > 0 each group also gets binjai-jobs-<digits>: the
+ *   same image, network, firewall check and folders, few CPUs and a very low
+ *   weight, running only the group's job worker (see WB_JOBS_CPUS below).
  *
  * Network (both backends): this container may reach the public internet, but a
  * firewall set up here at startup rejects every private and link-local address.
@@ -505,6 +508,18 @@ const WB_CPUS = process.env.WORKBENCH_CPUS || '2';
 // batch work: it may use spare CPU up to its limit, but yields to everything else on the host.
 const WB_CPU_SHARES = process.env.WORKBENCH_CPU_SHARES || '256';
 const WB_PIDS = process.env.WORKBENCH_PIDS || '4096';
+// A second machine per group for heavy jobs, when WORKBENCH_JOBS_CPUS > 0. Inside one gVisor
+// machine nothing shares the CPU fairly: nice, ionice and the cgroup CPU files are stubs there
+// (measured 3 Dec 2026; gVisor's source says so), so a batch job starved the group's calls,
+// hooks and tool commands. The host kernel does enforce limits BETWEEN machines: this one gets
+// a few CPUs and a very low weight. It shares /work and /record, runs only the group's job
+// worker (/work/jobq/worker.py; never .setup.sh, so never a second copy of the group's daemons
+// or logins), and is rebuilt with the workbench image. File locks do not cross machines, so a
+// file is written from one machine only (the worker protocol uses atomic renames).
+const WB_JOBS_CPUS = process.env.WORKBENCH_JOBS_CPUS || '0';
+const WB_JOBS_MEMORY = process.env.WORKBENCH_JOBS_MEMORY || '3g';
+const WB_JOBS_CPU_SHARES = process.env.WORKBENCH_JOBS_CPU_SHARES || '26';
+const JOBS_WORKER = 'while [ ! -f /work/jobq/worker.py ]; do sleep 60; done; exec python3 -I /work/jobq/worker.py';
 // Docker's embedded DNS (127.0.0.11) does not work under gVisor, and the cloud's own resolver
 // sits on a link-local address the firewall blocks, so workbenches use public resolvers.
 const WB_DNS = (process.env.WORKBENCH_DNS || '1.1.1.1,8.8.8.8').split(',').map((s) => s.trim()).filter(Boolean);
@@ -534,6 +549,9 @@ async function dockerOk(args, options) {
 }
 
 const workbenchName = (group) => `binjai-wb-${group.replace(/\D/g, '')}`;
+// Not binjai-wb-: the deploy script waits for programs in those, and the worker never ends.
+const jobsName = (group) => `binjai-jobs-${group.replace(/\D/g, '')}`;
+const jobsEnabled = () => Number(WB_JOBS_CPUS) > 0;
 
 function workbenchEnv(request) {
   return commandEnv(request, { work: '/work', record: '/record', pathVar: WB_PATH });
@@ -705,6 +723,63 @@ async function createWorkbench(group, uid, name) {
   ]);
 }
 
+/** The group's jobs machine (see WB_JOBS_CPUS): same image, network, firewall and folders as its workbench. */
+async function createJobsMachine(group, name) {
+  const resolv = ensureResolvConf();
+  const bind = (src, dst, readonly) => `type=bind,src=${src},dst=${dst}${readonly ? ',readonly' : ''}`;
+  await dockerOk([
+    'run', '-d',
+    '--name', name,
+    '--hostname', `${group}-jobs`,
+    '--runtime', WB_RUNTIME,
+    '--network', WB_NETWORK,
+    '--memory', WB_JOBS_MEMORY, '--memory-swap', WB_JOBS_MEMORY,
+    '--cpus', WB_JOBS_CPUS,
+    '--cpu-shares', WB_JOBS_CPU_SHARES,
+    '--pids-limit', WB_PIDS,
+    '--restart', 'unless-stopped',
+    '--label', `binjaibot.jobs=${group}`,
+    '--env', `TZ=${TZ}`,
+    '--env', 'HOME=/work',
+    '--env', `PATH=${WB_PATH}`,
+    '--env', 'WB_ROLE=jobs',
+    '--log-opt', 'max-size=1m',
+    '--mount', bind(path.join(HOST_DATA_DIR, 'sandbox', group), '/work'),
+    '--mount', bind(path.join(HOST_DATA_DIR, 'groups', group), '/record', true),
+    '--mount', bind(resolv, '/etc/resolv.conf', true),
+    WB_IMAGE,
+    'bash', '-c', JOBS_WORKER,
+  ]);
+}
+
+/** True while the machine's worker has a job on (its running/ folder is not empty). Asked inside
+ * the machine: the runner's root cannot read the group's 0700 workspace. */
+async function jobsBusy(name) {
+  const result = await docker(['exec', name, 'sh', '-c', 'ls -A /work/jobq/remote/running 2>/dev/null | head -1'], { timeoutMs: 20_000 });
+  return result.code === 0 && result.stdout.trim() !== '';
+}
+
+/**
+ * Keeps the group's jobs machine up, on the current image (rebuilt only between jobs) and
+ * isolated. Its failures never fail the workbench: jobq then runs jobs on the workbench, as before.
+ */
+async function ensureJobsMachine(group, imageId) {
+  const name = jobsName(group);
+  let info = await inspectWorkbench(name);
+  if (info && info.imageId !== imageId && !(info.running && (await jobsBusy(name)))) {
+    console.log(`[sandbox] ${name}: new workbench image, recreating`);
+    await dockerOk(['rm', '-f', name]);
+    info = null;
+  }
+  if (!info) {
+    await createJobsMachine(group, name);
+    probedAt.delete(name);
+  } else if (!info.running) {
+    await dockerOk(['start', name]);
+  }
+  if (unsafeReason || Date.now() - (probedAt.get(name) ?? 0) > WB_PROBE_EVERY_MS) await probeWorkbench(name);
+}
+
 /** Runs the group's own /work/.setup.sh in the background, so its installs come back after a rebuild. */
 async function startSetupScript(name, request) {
   const env = workbenchEnv({ ...request, command: 'test -f /work/.setup.sh && exec bash /work/.setup.sh >/work/.tmp/setup.log 2>&1' });
@@ -780,6 +855,9 @@ function ensureWorkbench(request) {
     if (unsafeReason || Date.now() - (probedAt.get(name) ?? 0) > WB_PROBE_EVERY_MS) await probeWorkbench(name);
     // Only once the machine is known to be isolated.
     if (needsSetup.delete(name)) await startSetupScript(name, request);
+    if (jobsEnabled()) {
+      await ensureJobsMachine(group, imageId).catch((error) => console.error(`[sandbox] ${jobsName(group)}: ${error.message}`));
+    }
     verifiedAt.set(name, Date.now());
     return name;
   });
@@ -941,6 +1019,8 @@ const workbenchBackend = {
       const result = await docker(['rm', '-f', name]);
       verifiedAt.delete(name);
       probedAt.delete(name);
+      await docker(['rm', '-f', jobsName(request.group)]);
+      probedAt.delete(jobsName(request.group));
       const removed = result.code === 0;
       if (!removed && !/No such container/.test(result.stderr)) return { ok: false, error: `could not remove the workbench: ${result.stderr.trim()}` };
       return { ok: true, backend: 'workbench', container: name, removed };

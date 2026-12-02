@@ -97,6 +97,11 @@ services:
       WORKBENCH_MEMORY: ${WORKBENCH_MEMORY:-4g}
       WORKBENCH_CPUS: ${WORKBENCH_CPUS:-2}
       WORKBENCH_CPU_SHARES: ${WORKBENCH_CPU_SHARES:-256}
+      # Workbench only: a second machine per group for heavy jobs (jobq's worker), so they
+      # cannot starve calls, hooks and commands. 0 = off.
+      WORKBENCH_JOBS_CPUS: ${WORKBENCH_JOBS_CPUS:-0}
+      WORKBENCH_JOBS_MEMORY: ${WORKBENCH_JOBS_MEMORY:-3g}
+      WORKBENCH_JOBS_CPU_SHARES: ${WORKBENCH_JOBS_CPU_SHARES:-26}
       SANDBOX_MAIN_LANE_SLOTS: ${SANDBOX_MAIN_LANE_SLOTS:-}
     volumes:
       - sandbox-socket:/run/sandbox
