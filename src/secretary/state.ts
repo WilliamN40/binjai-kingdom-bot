@@ -28,6 +28,10 @@ export interface GroupState {
   model?: string;
   /** Forum topic (thread id) that receives every answer, wherever the question was asked. 0 is General. */
   answerTopic?: number;
+  /** Bot-free topics (thread ids, 0 = General): the bot posts nothing there; questions asked there are answered in quietAnswerTopic. */
+  quietTopics?: number[];
+  /** Topic (thread id, 0 = General) that receives the answers to questions asked in a quiet topic. */
+  quietAnswerTopic?: number;
   /** Rules for every answer in this group, set from the chat by the owner or a manager. */
   houseRules?: string;
   /** Telegram user ids who may change this group's settings, besides the bot's owners. */
@@ -215,6 +219,8 @@ export function enableGroup(
     effort: existing?.effort,
     model: existing?.model,
     answerTopic: existing?.answerTopic,
+    quietTopics: existing?.quietTopics,
+    quietAnswerTopic: existing?.quietAnswerTopic,
     houseRules: existing?.houseRules,
     managers: existing?.managers,
     minRepeatSeconds: existing?.minRepeatSeconds,
@@ -286,6 +292,8 @@ export interface GroupSettingsChange {
   model?: string | null;
   effort?: EffortLevel | null;
   answerTopic?: number | null;
+  quietTopics?: number[] | null;
+  quietAnswerTopic?: number | null;
   houseRules?: string | null;
   managers?: number[];
   minRepeatSeconds?: number | null;
@@ -307,6 +315,8 @@ export function updateGroupSettings(chatId: number, change: GroupSettingsChange)
   set('model');
   set('effort');
   set('answerTopic');
+  set('quietTopics');
+  set('quietAnswerTopic');
   set('houseRules');
   set('minRepeatSeconds');
   set('minTaskRepeatMinutes');

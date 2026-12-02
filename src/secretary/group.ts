@@ -125,6 +125,7 @@ import {
 } from './accounts.js';
 import { checkAccount } from './account-check.js';
 import { accountHeading, describePlanLimits, localWhen, openWindow } from './plan-limits.js';
+import { isQuietTopic, quietRedirect, redirectQuietPost } from './quiet-topics.js';
 
 /** Messages older than this are still recorded (Telegram replays them after downtime) but not answered. */
 const ANSWER_MAX_AGE_SECONDS = 300;
@@ -274,7 +275,11 @@ function targetOf(msg: Message): Target {
  */
 function answerTargetOf(group: GroupState, msg: Message): { target: Target; moved: boolean } {
   const own = targetOf(msg);
-  if (!isForum(msg) || group.answerTopic === undefined) return { target: own, moved: false };
+  if (!isForum(msg)) return { target: own, moved: false };
+  // A bot-free topic: the answer goes to the group's quiet answer topic, nothing is posted here.
+  const quiet = quietRedirect(group, own.threadId);
+  if (quiet) return { target: { chatId: own.chatId, threadId: quiet.threadId }, moved: true };
+  if (group.answerTopic === undefined) return { target: own, moved: false };
   // 0 stands for the General topic, which has no thread id.
   const threadId = group.answerTopic === 0 ? undefined : group.answerTopic;
   if (threadId === own.threadId) return { target: own, moved: false };
@@ -647,6 +652,10 @@ function telegramCaller(
 ) {
   return async (method: string, params: Record<string, unknown>): Promise<unknown> => {
     const payload = await prepareCall(method, params, { chatId, threadId }, (file) => readSandboxFile(chatId, sandboxUidFor(chatId), file));
+    // Never post in a bot-free topic: the post goes to the quiet answer topic instead.
+    const quietGroup = getGroup(chatId);
+    const movedFrom = quietGroup ? redirectQuietPost(quietGroup, method, payload) : null;
+    if (movedFrom !== null) console.log(`[Telegram] ${chatId} ${label}: ${method} aimed at bot-free topic ${movedFrom}, posted in ${payload.message_thread_id ?? 'General'} instead`);
     const result = await callTelegram(api, method, payload);
     if (method === 'setMessageReaction') noteChosenReaction(chatId, payload.message_id, payload.reaction);
     for (const sent of sentMessages(result)) {
@@ -824,8 +833,8 @@ async function answer(
   savePending(msg, topic, ask, attempt);
   const stopTyping = startTyping(api, target);
   // Shows the asker their question was picked up. Never allowed to block the answer, but a
-  // failure is logged so it does not go unnoticed.
-  api.setMessageReaction(chatId, msg.message_id, [{ type: 'emoji', emoji: '👀' }]).catch((error) => {
+  // failure is logged so it does not go unnoticed. Not in a bot-free topic: a reaction there counts as posting.
+  if (!(isForum(msg) && isQuietTopic(group, threadIdOf(msg)))) api.setMessageReaction(chatId, msg.message_id, [{ type: 'emoji', emoji: '👀' }]).catch((error) => {
     console.warn(`[Secretary] Could not react to msg ${msg.message_id} in ${chatId}:`, (error as Error).message);
   });
 

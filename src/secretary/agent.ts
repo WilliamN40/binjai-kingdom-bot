@@ -411,6 +411,11 @@ export function describeSettings(group: GroupState): string {
   const managers = (group.managers ?? []).map((id) => memberName(group.chatId, id));
   return [
     `Answers go to: ${group.answerTopic === undefined ? 'the topic each question was asked in' : `${topic(group.answerTopic)} (all answers)`}`,
+    ...(group.quietTopics?.length
+      ? [
+          `Bot-free topics: ${group.quietTopics.map(topic).join(', ')} (the bot posts nothing there; questions asked there are answered in ${group.quietAnswerTopic === undefined ? 'their own topic, because no answer topic is set' : topic(group.quietAnswerTopic)}, and telegram-tool posts aimed there are moved there too; deletions still work)`,
+        ]
+      : []),
     `Model: ${describeModelSetting(group)}`,
     `Effort: ${group.effort ?? `default (${config.SECRETARY_EFFORT})`}`,
     `House rules: ${group.houseRules?.trim() ? group.houseRules.trim() : 'none'}`,
@@ -471,6 +476,14 @@ function buildPrompt(params: AskParams): string {
   const facts = [`Now: ${weekday}, ${localTime(now).stamp} (${config.SECRETARY_TIMEZONE})`];
   if (topics.length) facts.push(`Known topics: ${['General', ...topics].map((t) => `#${t}`).join(', ')}`);
   if (topic) facts.push(`${params.scheduled ? 'Posting in' : 'Asked in'} topic: #${topic}`);
+  const askedTopicId = topic === undefined ? undefined : topic === 'General' ? 0 : findTopicId(group.chatId, topic);
+  if (askedTopicId !== undefined && (group.quietTopics ?? []).includes(askedTopicId) && group.quietAnswerTopic !== undefined) {
+    const to = group.quietAnswerTopic === 0 ? 'General' : (getTopicName(group.chatId, group.quietAnswerTopic) ?? `topic ${group.quietAnswerTopic}`);
+    facts.push(
+      `#${topic} is bot-free: the bot posts nothing there. Your final answer is posted in #${to} automatically, as a reply to the question, and anything you send there with the telegram tool is moved to #${to} too. ` +
+        `So just give the answer itself as your final answer: no telegram sendMessage to repost it, and no line saying where it went.`,
+    );
+  }
   const limitMs = params.timeoutMs ?? config.SECRETARY_TIMEOUT_MS;
   if (params.background) {
     facts.push(
@@ -594,13 +607,23 @@ function secretaryTools(params: AskParams) {
           .max(40)
           .optional()
           .describe('Daily window (local time, e.g. "03:30-06:00") in which everything the bot posts in this group is sent silently (no notification sound or vibration); nothing is paused. "off" removes it.'),
+        quiet_topics: z
+          .string()
+          .max(300)
+          .optional()
+          .describe('Bot-free topics, comma-separated names (e.g. "General"): the bot posts nothing there and answers questions from there in quiet_answer_topic. "off" clears the list.'),
+        quiet_answer_topic: z
+          .string()
+          .max(100)
+          .optional()
+          .describe('Topic that receives the answers to questions asked in a bot-free topic: a topic name, or "here".'),
         house_rules: z
           .string()
           .max(3000)
           .optional()
           .describe('The complete new house rules for every answer (replaces the old ones; keep what should stay). Empty string clears them.'),
       },
-      async ({ answer_topic, model, effort, house_rules, min_repeat_seconds, task_min_repeat_minutes, silent_hours }) => {
+      async ({ answer_topic, quiet_topics, quiet_answer_topic, model, effort, house_rules, min_repeat_seconds, task_min_repeat_minutes, silent_hours }) => {
         if (!canManage(group, params.askerId)) {
           return failed("Only the bot's owner or a manager of this group can change its settings. Tell the person that, and who those are (see <settings>).");
         }
@@ -616,6 +639,32 @@ function secretaryTools(params: AskParams) {
           }
           if (change.answerTopic !== null && !group.isForum) return failed('This group has no topics.');
         }
+        const topicIdOf = (name: string): number | undefined =>
+          name.trim().toLowerCase() === 'general' ? 0 : name.trim().toLowerCase() === 'here' ? (params.threadId ?? 0) : findTopicId(chatId, name.trim());
+        if (quiet_topics !== undefined) {
+          if (['off', 'none', ''].includes(quiet_topics.trim().toLowerCase())) change.quietTopics = null;
+          else {
+            const ids: number[] = [];
+            for (const name of quiet_topics.split(',').map((n) => n.trim()).filter(Boolean)) {
+              const id = topicIdOf(name);
+              if (id === undefined) return failed(`There is no topic called "${name}". Known topics: General, ${listTopicNames(chatId).join(', ')}.`);
+              ids.push(id);
+            }
+            if (!group.isForum) return failed('This group has no topics.');
+            change.quietTopics = [...new Set(ids)];
+          }
+        }
+        if (quiet_answer_topic !== undefined) {
+          if (['off', 'none', ''].includes(quiet_answer_topic.trim().toLowerCase())) change.quietAnswerTopic = null;
+          else {
+            const id = topicIdOf(quiet_answer_topic);
+            if (id === undefined) return failed(`There is no topic called "${quiet_answer_topic}". Known topics: General, ${listTopicNames(chatId).join(', ')}.`);
+            change.quietAnswerTopic = id;
+          }
+        }
+        const quietAfter = change.quietTopics === null ? [] : (change.quietTopics ?? group.quietTopics ?? []);
+        const answerAfter = change.quietAnswerTopic === null ? undefined : (change.quietAnswerTopic ?? group.quietAnswerTopic);
+        if (answerAfter !== undefined && quietAfter.includes(answerAfter)) return failed('The quiet answer topic cannot itself be bot-free.');
         if (model !== undefined) {
           if (['default', 'auto'].includes(model.trim().toLowerCase())) change.model = null;
           else {
