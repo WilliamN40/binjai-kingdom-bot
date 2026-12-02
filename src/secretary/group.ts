@@ -54,6 +54,7 @@ import {
   finishAutoDeploy,
   holdDeploy,
   requestOwnerApprovedDeploy,
+  AUTO_WAIT_NOTICE_MS,
   planDeploy,
   setAutoDeploy,
   takeDeployResult,
@@ -1830,8 +1831,19 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
   report();
   setInterval(report, 10_000).unref();
 
+  // A self-deploy waits silently; if it is still waiting after 15 minutes the chat hears what it waits for
+  // (a run waiting on the deploy itself would show up here instead of blocking unseen).
+  let autoWait: { sha: string; since: number; waitingFor: string; chatId: number; threadId?: number; told?: boolean } | undefined;
   const check = async () => {
     const waiting = takeDeployWaiting();
+    if (waiting && !announceWaiting(waiting)) {
+      autoWait = { sha: waiting.sha, since: Date.now(), waitingFor: waiting.waitingFor, chatId: waiting.chatId, threadId: waiting.threadId ?? undefined };
+    }
+    if (autoWait && !autoWait.told && deployPending() && Date.now() - autoWait.since > AUTO_WAIT_NOTICE_MS) {
+      autoWait.told = true;
+      const text = `⏳ Self-deploy of ${autoWait.sha.slice(0, 7)} has waited ${Math.round((Date.now() - autoWait.since) / 60_000)} minutes for ${autoWait.waitingFor} to finish. If a job is waiting for this deploy, reply to its message telling it to finish now.`;
+      await sendPlain(api, { chatId: autoWait.chatId, threadId: autoWait.threadId }, text).catch(() => undefined);
+    }
     if (waiting && announceWaiting(waiting)) {
       const text =
         `⏳ Deploy of ${waiting.sha.slice(0, 7)} is waiting for ${waiting.waitingFor} to finish, so nothing gets cut off. ` +
@@ -1846,6 +1858,7 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
     }
     const result = takeDeployResult() as AutoDeployResult | undefined;
     if (!result) return;
+    if (autoWait?.sha === result.sha) autoWait = undefined;
     const text = result.auto
       ? finishAutoDeploy(result)
       : result.ok

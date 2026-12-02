@@ -77,7 +77,7 @@ test('a merged PR on main, newer than what runs, with green CI is requested for 
   assert.equal(request.previous, RUNNING);
   assert.equal(deploy.deployPending(), true);
   const again = await deploy.requestAutoDeploy(12, 'William', { gh });
-  assert.match(again.reason!, /already waiting or running/, 'one at a time');
+  assert.match(again.reason!, /already queued to deploy\. Do not wait for it/, 'the same commit is not queued twice');
 });
 
 test('refuses what is not a merged PR on main, not newer, sensitive, failing CI or already failed', async () => {
@@ -218,4 +218,30 @@ test("a self-deploy the review held back: card text, the owner's override reques
   assert.deepEqual(request.ownerApproved, ['d'.repeat(40), MERGED]);
   assert.equal(deploy.findHeldDeploy(MERGED.slice(0, 12)), undefined, 'answered once');
   assert.match(deploy.requestOwnerApprovedDeploy(held, 'William')!, /already waiting/);
+});
+
+
+test('never a deadlock: a self-deploy asked during another deploy is queued (or upgrades the waiting one), never "try again later"', async () => {
+  deploy.setAutoDeploy(true, 'William', CHAT, 31714);
+  // A deploy in progress (the host took its request): this one is queued behind it.
+  fs.writeFileSync(path.join(deployDir, 'processing.json'), JSON.stringify({ sha: 'e'.repeat(40) }));
+  const behind = await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh });
+  assert.equal(behind.ok, true, behind.reason);
+  assert.equal(behind.queued, 'behind');
+  assert.match(deploy.deployQueuedNote(behind.queued), /queued and starts right after it/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(deployDir, 'request.json'), 'utf8')).sha, MERGED);
+  fs.rmSync(path.join(deployDir, 'processing.json'));
+
+  // A waiting request for an older commit: replaced by the newer one, which includes it.
+  fs.writeFileSync(path.join(deployDir, 'request.json'), JSON.stringify({ sha: 'f'.repeat(40), auto: true }));
+  const up = await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub({ [`compare/${'f'.repeat(40)}...${MERGED}`]: { status: 'ahead' } }).gh });
+  assert.equal(up.queued, 'upgraded');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(deployDir, 'request.json'), 'utf8')).sha, MERGED);
+
+  // A waiting request for a newer commit stays: this one is already included.
+  fs.writeFileSync(path.join(deployDir, 'request.json'), JSON.stringify({ sha: 'c'.repeat(40), auto: true }));
+  const older = await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub({ [`compare/${'c'.repeat(40)}...${MERGED}`]: { status: 'behind' } }).gh });
+  assert.equal(older.ok, false);
+  assert.match(older.reason!, /newer deploy .* already queued .* Do not wait/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(deployDir, 'request.json'), 'utf8')).sha, 'c'.repeat(40));
 });

@@ -346,7 +346,7 @@ export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHu
     );
   }
   if (settings.chatId === undefined) return refuse('Auto-deploy has no chat to report to. The owner sends /autodeploy on again in the topic for reports.');
-  if (deployPending()) return refuse('Another deploy is already waiting or running. Try again after it has finished.');
+  // A deploy already waiting or running is not a refusal: requestAutoDeploy queues behind it (no one ever waits).
   const max = autoDeployMaxPerDay();
   if (deploysInLastDay(now) >= max) return refuse(`The limit of ${max} self-deploys in 24 hours is reached. The owner can still /deploy by hand.`);
   if (!Number.isInteger(pr) || pr <= 0) return refuse('That is not a pull request number.');
@@ -398,9 +398,27 @@ export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHu
 }
 
 /** Checks a merged PR and, if everything holds, asks the host to deploy it. Returns what to tell the person. */
-export async function requestAutoDeploy(pr: number, requestedBy: string, opts: { now?: Date; gh?: GitHubFetch } = {}): Promise<AutoDeployCheck> {
+export async function requestAutoDeploy(pr: number, requestedBy: string, opts: { now?: Date; gh?: GitHubFetch } = {}): Promise<AutoDeployCheck & { queued?: 'behind' | 'upgraded' }> {
   const check = await checkAutoDeploy(pr, opts);
   if (!check.ok || !check.sha) return check;
+  // Never a deadlock: a run that asks for a deploy must not wait for one, because a deploy waits
+  // for running work (including that run). So instead of "try again later":
+  // - a request the host has not taken yet is replaced when this commit is newer (one deploy covers both);
+  // - behind a deploy in progress, this request is queued: the host's path unit starts it as soon
+  //   as the current one ends (deploy.sh takes request.json again).
+  let queued: 'behind' | 'upgraded' | undefined;
+  const waiting = readJson<{ sha?: string } | undefined>('request.json', undefined);
+  if (waiting?.sha) {
+    if (waiting.sha === check.sha) return refuse(`PR #${pr} (${check.sha.slice(0, 7)}) is already queued to deploy. Do not wait for it: it starts once running work is done, and its result is posted by itself.`);
+    const gh: GitHubFetch = opts.gh ?? github;
+    const order = await gh<{ status: string }>(`compare/${waiting.sha}...${check.sha}`).catch(() => ({ status: 'unknown' }));
+    if (order.status !== 'ahead') {
+      return refuse(`A newer deploy (${waiting.sha.slice(0, 7)}) is already queued and includes or replaces this one. Do not wait for it; its result is posted by itself.`);
+    }
+    queued = 'upgraded';
+  } else if (deployPending()) {
+    queued = 'behind';
+  }
   const settings = autoDeploySettings();
   const at = (opts.now ?? new Date()).toISOString();
   const request: DeployRequest & { auto: true; pr: number; prTitle: string; previous?: string } = {
@@ -417,7 +435,14 @@ export async function requestAutoDeploy(pr: number, requestedBy: string, opts: {
   };
   writeJson('request.json', request);
   writeJson('auto-history.json', [...autoDeployHistory(), { sha: check.sha, pr, at }].slice(-100));
-  return check;
+  return { ...check, ...(queued ? { queued } : {}) };
+}
+
+/** What the asking run is told: it must never wait for the deploy (that is what deadlocked). */
+export function deployQueuedNote(queued: 'behind' | 'upgraded' | undefined): string {
+  if (queued === 'upgraded') return ' It replaced the deploy that was waiting (this newer commit includes it).';
+  if (queued === 'behind') return ' Another deploy is in progress: this one is queued and starts right after it.';
+  return '';
 }
 
 /** One reviewed commit (or span of commits) in the host's report (deploy.sh). */
@@ -497,6 +522,9 @@ export function requestOwnerApprovedDeploy(held: HeldDeploy, owner: string, now 
   dropHeldDeploy(held.sha);
   return undefined;
 }
+
+/** How long a self-deploy may wait for running work before the chat hears about it. */
+export const AUTO_WAIT_NOTICE_MS = 15 * 60_000;
 
 /** Self-deploys post one message only: the result. The waiting notice is skipped for them. */
 export function announceWaiting(waiting: DeployWaiting & { auto?: boolean }): boolean {
