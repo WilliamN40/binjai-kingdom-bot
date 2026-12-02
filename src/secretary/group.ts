@@ -116,6 +116,8 @@ import { detectTrigger } from './trigger.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
 import {
   decideOutgoingCall,
+  inGroupStatus,
+  knownMember,
   pendingCallByMessage,
   placeOutgoingCall,
   renderPendingCall,
@@ -814,6 +816,22 @@ async function applyCallDecision(api: Api, chatId: number, decision: CallDecisio
   }
 }
 
+/**
+ * Whether this user counts as a member for a call card: the owner or a manager, or someone in the
+ * bot's own member record who getChatMember says is still in the group. Bots never count; if
+ * Telegram cannot be asked, a plain member does not count (fail closed).
+ */
+async function mayAnswerCallCard(api: Api, group: GroupState, user: { id: number; is_bot?: boolean }): Promise<boolean> {
+  if (user.is_bot) return false;
+  if (canManage(group, user.id)) return true;
+  if (!knownMember(group.chatId, user.id)) return false;
+  try {
+    return inGroupStatus((await api.getChatMember(group.chatId, user.id)) as { status?: string; is_member?: boolean });
+  } catch {
+    return false;
+  }
+}
+
 /** A tap on a call card's OK or No. Rights come from the tapping user's Telegram id only. */
 async function handleCallApprovalCallback(ctx: Context): Promise<void> {
   const query = ctx.callbackQuery!;
@@ -831,7 +849,8 @@ async function handleCallApprovalCallback(ctx: Context): Promise<void> {
     return void (await answer('This card was changed since it was posted. Nothing was approved.', true));
   }
   const who = senderLabel({ id: query.from.id, name: [query.from.first_name, query.from.last_name].filter(Boolean).join(' '), username: query.from.username });
-  const decision = decideOutgoingCall(chatId, pending.id, { userId: query.from.id, label: who, isApprover: canManage(group, query.from.id) }, m[2] === 'ok');
+  const isMember = await mayAnswerCallCard(ctx.api, group, query.from);
+  const decision = decideOutgoingCall(chatId, pending.id, { userId: query.from.id, label: who, isMember }, m[2] === 'ok');
   if (decision.kind === 'refused') return void (await answer(decision.why, true));
   await answer(decision.kind === 'approved' ? 'Approved: one call.' : 'Cancelled.');
   void applyCallDecision(ctx.api, chatId, decision, who);
@@ -850,7 +869,8 @@ async function handleCallApprovalReply(ctx: Context, group: GroupState, msg: Mes
   const flat = (t: string) => t.replace(/\s+/g, ' ').trim();
   if (verdict === 'ok' && flat(repliedTo.text ?? '') !== flat(renderPendingCall(pending))) return true;
   const who = senderLabel(senderOf(msg));
-  const decision = decideOutgoingCall(group.chatId, pending.id, { userId: msg.from.id, label: who, isApprover: canManage(group, msg.from.id) }, verdict === 'ok');
+  const isMember = await mayAnswerCallCard(ctx.api, group, msg.from);
+  const decision = decideOutgoingCall(group.chatId, pending.id, { userId: msg.from.id, label: who, isMember }, verdict === 'ok');
   if (decision.kind !== 'refused') void applyCallDecision(ctx.api, group.chatId, decision, who);
   return true;
 }
