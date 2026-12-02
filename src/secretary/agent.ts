@@ -88,6 +88,7 @@ import {
   handoverNote,
   routeModel,
   type ModelRoute,
+  type RouteInput,
 } from './model-router.js';
 
 /** The Agent SDK entry point, behind an object so tests can stand in for Claude. */
@@ -153,6 +154,8 @@ export interface AskParams {
   threadId?: number;
   /** Transcript-style rendering of the message being replied to, if any. */
   repliedTo?: string;
+  /** What the question follows, for the model router (model-router.ts, RouteInput.followUp). */
+  followUp?: RouteInput['followUp'];
   images?: ImageAttachment[];
   /** Posts (or redraws) a call payment request with its Pay/Cancel buttons in the chat (payments.ts). */
   showPayment?: (req: PayRequest) => Promise<void>;

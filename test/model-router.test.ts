@@ -56,6 +56,76 @@ test('code, bookings, outside contact, settings and research go straight to the 
   assert.equal(route('do this please', { repliedTo: 'Bob: the booking at SALAI needs a deposit' }).reason, 'booking', 'the replied-to message counts');
 });
 
+test('rules learned from run traces: automation, feature requests, phone calls, complaints about the bot', () => {
+  // Each of these was handed over by Haiku (or answered badly on it) on 2 Dec.
+  const cases: [string, string][] = [
+    ['can you ping @Dmark003 and @WilliamN40 to do mrtle.lol every 1 hr from 9am', 'automation'],
+    ['whenever its a mahiru sticker i want you to reply with your own', 'automation'],
+    ['telfon dmark setiap 5 menit kalau dia belum mengerjakan mrtle', 'automation'],
+    ['ping dmark until he says setuju', 'automation'],
+    ['can you add call feature', 'automation'],
+    ['try to call me', 'outbound'],
+    ['udah bisa telfon orang blom', 'outbound'],
+    ['ini jelek bgt si ga structured gitu pesannya', 'feedback'],
+    ['woi ini knp masi dikirim disini', 'feedback'],
+    ['masukin ke eval dataset pls', 'feedback'],
+  ];
+  for (const [q, reason] of cases) assert.deepEqual(route(q), { model: OPUS, kind: 'strong', reason }, q);
+  // Everyday questions that share words with them stay on the small model.
+  for (const q of ['what time is it every where', 'what is this called', 'remind me at 8pm to buy serapair', 'jam berapa sekarang', 'call it a day lol', 'automata theory meaning?']) {
+    assert.equal(route(q).kind, 'fast', q);
+  }
+});
+
+test('complaints about the bot, not banter or a status question about evals', () => {
+  for (const q of ['ini apasi knp lu masi ngetik di general trs', 'knp lu jdi ngubah ngubah sesuatu', '/eval bad wrong topic']) {
+    assert.equal(route(q).reason, 'feedback', q);
+  }
+  // Held-out false escalations (2 Dec eval of PR #25).
+  for (const q of ['@binjai_kingdom_bot status on my eval?', 'Pake dengkul gua knp lu cari masalah bgt']) {
+    assert.equal(route(q).kind, 'fast', q);
+  }
+});
+
+test('a short go-ahead right after a default-model run stays on the default model', () => {
+  const opusRun = (text: string, extra: Partial<{ repliesToBot: boolean; mentionsBot: boolean; model: string }> = {}) =>
+    route(text, { followUp: { model: OPUS, text, repliesToBot: true, mentionsBot: /@binjai_kingdom_bot/.test(text), ...extra } });
+  for (const q of ['yes do that', '@binjai_kingdom_bot juga', 'ini juga @binjai_kingdom_bot', 'lanjut', 'ok sure put end of queue', 'gas', 'yes 1 and 2 is max', 'continue the topics', '@binjai_kingdom_bot']) {
+    assert.deepEqual(opusRun(q), { model: OPUS, kind: 'strong', reason: 'follow-up' }, q);
+  }
+  // Not a go-ahead, or nothing to follow: decided as usual.
+  for (const q of ['what are current running jobs', 'ya ampun capek gw hari ini wkwk lol banget', 'cuaca hari ini gimana']) {
+    assert.equal(opusRun(q).kind, 'fast', q);
+  }
+  assert.equal(opusRun('yes do that', { model: HAIKU }).kind, 'fast', 'after a small-model run');
+  assert.equal(route('yes do that').kind, 'fast', 'no run to follow');
+  // Only mentions: a go-ahead only when it mentions the bot under one of its own messages.
+  assert.equal(opusRun('@WilliamN40 @seanwinst').kind, 'fast', 'tagging the managers');
+  assert.equal(opusRun('@binjai_kingdom_bot', { repliesToBot: false }).kind, 'fast', 'bare mention under someone else');
+  // The question with its added context ("(Their previous message ...)") is not what is checked.
+  assert.equal(
+    route('yes do that\n\n(Their previous message in this group was at 2026-12-02 16:47.)', {
+      followUp: { model: OPUS, text: 'yes do that', repliesToBot: true, mentionsBot: false },
+    }).reason,
+    'follow-up',
+  );
+});
+
+test('run-models remembers the model per posted message and per asker for 15 minutes', async () => {
+  const runs = await import('../src/secretary/run-models.js');
+  runs.clearRunModels();
+  const t0 = 1_000_000;
+  runs.noteRunModel(-1, { userId: 7, thread: 3, model: OPUS, messageIds: [100, 101] }, t0);
+  assert.equal(runs.modelOfBotMessage(-1, 101), OPUS);
+  assert.equal(runs.modelOfBotMessage(-1, 102), undefined);
+  assert.equal(runs.lastRunModel(-1, 7, 3, 15 * 60_000, t0 + 14 * 60_000), OPUS);
+  assert.equal(runs.lastRunModel(-1, 7, 3, 15 * 60_000, t0 + 16 * 60_000), undefined);
+  assert.equal(runs.lastRunModel(-1, 7, 4, 15 * 60_000, t0), undefined, 'other topic');
+  assert.equal(runs.lastRunModel(-2, 7, 3, 15 * 60_000, t0), undefined, 'other group');
+  runs.noteRunModel(-1, { userId: 7, thread: 3, model: undefined }, t0);
+  assert.equal(runs.modelOfBotMessage(-1, 100), OPUS, 'a run without a model changes nothing');
+});
+
 test('words that only contain a trigger do not count', () => {
   assert.equal(route('kalian lagi apa').kind, 'fast');
   assert.equal(route('what a wonderful pray day').kind, 'fast');
