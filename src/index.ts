@@ -7,6 +7,7 @@ import { stopCleanup } from './telegram/deduplication.js';
 import { getOwnerIds, getPendingClaimCode, listGroups } from './secretary/state.js';
 import { flushMembers } from './secretary/transcript.js';
 import { answersInFlight, createScheduleDeliverer, resumeJobs, resumePendingAnswers, startDeployWatcher } from './secretary/group.js';
+import { startTalkBridges, talksInProgress } from './secretary/talk.js';
 import { startScheduler, stopScheduler } from './secretary/schedule.js';
 import { sandboxEnabled } from './secretary/sandbox.js';
 import { startDigests, stopDigests } from './secretary/digest.js';
@@ -116,6 +117,7 @@ async function main() {
   // Questions that a restart or crash cut off are answered now.
   const resumed = resumePendingAnswers(bot.api, bot.botInfo);
   startDeployWatcher(bot.api, bot.botInfo);
+  startTalkBridges(bot.api);
   resumeJobs(bot.api, bot.botInfo);
   if (resumed) console.log(`↩️ Resuming ${resumed} question(s) that were interrupted`);
 
@@ -141,9 +143,9 @@ async function main() {
     // answers already in progress finish. Whatever is still running at the deadline
     // stays saved on disk and is resumed on the next start.
     await runner.stop();
-    if (answersInFlight() > 0) console.log(`⏳ Waiting for ${answersInFlight()} answer(s) to finish...`);
+    if (answersInFlight() + talksInProgress() > 0) console.log(`⏳ Waiting for ${answersInFlight() + talksInProgress()} answer(s) or call(s) to finish...`);
     const deadline = Date.now() + SHUTDOWN_WAIT_MS;
-    while (answersInFlight() > 0 && Date.now() < deadline) {
+    while (answersInFlight() + talksInProgress() > 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
     flushMembers();

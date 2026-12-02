@@ -109,6 +109,7 @@ import {
 } from './transcript.js';
 import { detectTrigger } from './trigger.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
+import { talksInProgress } from './talk.js';
 import {
   approvePayment,
   approverOf,
@@ -1759,7 +1760,8 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
   // The host's deploy script waits until this shows nothing running before it restarts the bot.
   const report = () => {
     // Waiting jobs do not count: they are held while a deploy waits, and start after it.
-    writeActivity({ answers: inFlight, jobs: jobQueue.counts().running, privateChats: busyPrivateChats() });
+    // Live phone talks count as answers in progress, so a deploy waits for them (talk.ts).
+    writeActivity({ answers: inFlight + talksInProgress(), jobs: jobQueue.counts().running, privateChats: busyPrivateChats() });
     jobQueue.pump();
   };
   report();

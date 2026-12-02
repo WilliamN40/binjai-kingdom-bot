@@ -143,6 +143,10 @@ const envSchema = z.object({
   PAY_SERIES_MAX_DAYS: z.string().default('7').transform(toInt),
   // Model that reviews every self-deploy's diff (the bot and the host both ask it; no approval, no deploy)
   DEPLOY_REVIEW_MODEL: z.string().default('claude-opus-5-5'),
+  // Live talk: group members call the group's Telegram account and talk with the bot (src/secretary/talk.ts)
+  TALK_ENABLED: z.string().default('true').transform(toBool),
+  // A fast model keeps replies quick on the phone
+  TALK_MODEL: z.string().default('claude-haiku-5-5'),
   // Lightning address unused call time is refunded to (e.g. the ln.bot wallet's own address)
   PAY_REFUND_ADDRESS: z.string().optional(),
   // Phone numbers that may be called, as E.164 prefixes ("+65,+62"); "*" allows any
