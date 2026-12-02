@@ -60,6 +60,9 @@ case "$1" in
     if [ "$mode" = "reject-commit" ]; then
       case "$label" in *"the span of"*) mode=approve ;; *) mode=reject ;; esac
     fi
+    if [ "$mode" = "reject-c2" ]; then
+      case "$label" in *'"c2"'*) mode=reject ;; *) mode=approve ;; esac
+    fi
     case "$mode" in
       reject) echo "REVIEW-REJECT Adds a wallet payment path. | src/pay.ts:3 - bypasses the Pay tap"; exit 1 ;;
       unsure) echo "REVIEW-UNSURE A very large change. | could not confirm the notes logic"; exit 2 ;;
@@ -76,7 +79,7 @@ esac
   0o755,
 );
 
-// origin: main has base → c2 (ordinary change) → c3 (touches package.json); "side" has c4 (never merged).
+// origin: main has base → c2 (ordinary change) → c2b (a follow-up) → c3 (touches package.json); "side" has c4 (never merged).
 const origin = path.join(root, 'origin.git');
 const seed = path.join(root, 'seed');
 fs.mkdirSync(seed);
@@ -92,6 +95,10 @@ write(path.join(seed, 'src/feature.ts'), 'export const x = 1;\n');
 git(seed, 'add', '-A');
 git(seed, 'commit', '-qm', 'c2');
 const c2 = git(seed, 'rev-parse', 'HEAD');
+write(path.join(seed, 'src/feature.ts'), 'export const x = 2;\n');
+git(seed, 'add', '-A');
+git(seed, 'commit', '-qm', 'c2b follow-up');
+const c2b = git(seed, 'rev-parse', 'HEAD');
 write(path.join(seed, 'package.json'), '{"dependencies":{}}\n');
 git(seed, 'add', '-A');
 git(seed, 'commit', '-qm', 'c3 deps');
@@ -300,13 +307,24 @@ test('host: the reviewer gets the new tree to read, verdicts are kept in the roo
   assert.doesNotMatch(o.calls, /--review-deploy/);
 });
 
-test('host: a commit rejected on its own is cleared when the span review (net change) approves', { skip }, () => {
-  const { app } = setup(auto(c2));
-  const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2}`, FAKE_REVIEW: 'reject-commit' });
+test('host: a commit rejected on its own is cleared when the span review (net change with the later commits) approves', { skip }, () => {
+  const { app } = setup(auto(c2b));
+  const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2b}`, FAKE_REVIEW: 'reject-c2' });
   assert.equal(r.result.ok, true, r.result.message);
-  assert.match(r.calls, /--review-deploy the span of 1 commits/);
+  assert.match(r.calls, /--review-deploy the span of 2 commits/);
   const cache = JSON.parse(fs.readFileSync(path.join(app, 'review-state', 'reviews.json'), 'utf8'));
   assert.equal(cache[c2].verdict, 'span');
+  assert.equal(cache[c2b].verdict, 'approve');
+});
+
+test('host: a single rejected commit is not reviewed a second time as a "span" of itself', { skip }, () => {
+  const { app } = setup(auto(c2));
+  const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2}`, FAKE_REVIEW: 'reject-commit' });
+  assert.equal(r.result.ok, false);
+  assert.equal(r.result.review.outcome, 'reject');
+  assert.equal(r.result.review.items.length, 1, 'one review, shown once');
+  assert.equal(r.calls.match(/--review-deploy/g)?.length, 1);
+  assert.doesNotMatch(r.calls, /the span of/);
 });
 
 test('host: a manual /deploy is not reviewed (the owner deploys it)', { skip }, () => {

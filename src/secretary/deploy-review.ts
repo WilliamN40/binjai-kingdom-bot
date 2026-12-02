@@ -141,6 +141,14 @@ export const reviewDeploy: Reviewer = async ({ diff, repoDir, context }) => {
 /** The one line the host deploy script reads (no newlines; token-like strings removed). */
 export function verdictLine(v: ReviewVerdict): string {
   const tag = v.verdict === 'approve' ? 'REVIEW-APPROVE' : v.verdict === 'reject' ? 'REVIEW-REJECT' : 'REVIEW-UNSURE';
-  const parts = v.verdict === 'approve' ? [v.summary, ...v.nits.map((n) => `nit: ${n}`)] : [v.summary, ...v.concerns];
-  return `${tag} ${redact(parts.filter(Boolean).join(' | ')).replace(/\s+/g, ' ').slice(0, 1200)}`;
+  const parts = v.verdict === 'approve' ? [v.summary, ...v.nits.map((n) => `nit: ${n}`)] : [v.summary, ...v.concerns.slice(0, 5)];
+  // Each part is cut on its own at a word end (marked …), so the owner's card never shows half a word;
+  // " | " separates parts for deploy.sh, so it is taken out of the text.
+  const clip = (text: string, max: number) => {
+    const t = text.replace(/\s+/g, ' ').replace(/ \| /g, ' / ').trim();
+    if (t.length <= max) return t;
+    const cut = t.slice(0, max);
+    return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), max / 2))}…`;
+  };
+  return `${tag} ${redact(parts.filter(Boolean).map((p) => clip(p, 600)).join(' | ')).slice(0, 4000)}`;
 }

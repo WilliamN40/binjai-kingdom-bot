@@ -204,9 +204,10 @@ test("a self-deploy the review held back: card text, the owner's override reques
     ],
   };
   const text = deploy.finishAutoDeploy({ ok: false, refused: true, auto: true, sha: MERGED, previous: RUNNING, pr: 12, prTitle: 'Usage log', message: '', chatId: CHAT, threadId: 31714, finishedAt: new Date().toISOString(), review });
-  assert.match(text, /held back, nothing changed\. ❓ Claude's review could not confirm it is safe/);
-  assert.match(text, /could not confirm the notes logic/);
-  assert.match(text, /Owner: deploy anyway/);
+  assert.match(text, /Self-deploy held back · PR #12\nUsage log\n.*nothing changed, still running/);
+  assert.match(text, /❓ Claude's review could not confirm it is safe/);
+  assert.match(text, /1\. could not confirm the notes logic/);
+  assert.match(text, /Owner decides\n✅ Deploy anyway/);
   assert.deepEqual(deploy.unapprovedCommits(review), ['d'.repeat(40), MERGED]);
 
   deploy.holdDeploy({ sha: MERGED, previous: RUNNING, pr: 12, chatId: CHAT, threadId: 31714, review, heldAt: new Date().toISOString() });
@@ -220,6 +221,28 @@ test("a self-deploy the review held back: card text, the owner's override reques
   assert.match(deploy.requestOwnerApprovedDeploy(held, 'William')!, /already waiting/);
 });
 
+
+test('the held card: structured HTML, one review per commit (a one-commit span is not repeated), file refs as code, fits one message', () => {
+  const concern = (where: string) => `${where} - \`ownOk\` lets the asker approve <their> own call & skip the second person. ` + 'More detail. '.repeat(80);
+  const review = {
+    outcome: 'reject' as const,
+    items: [
+      { sha: MERGED, subject: 'phone_talk: the asker may OK their own call', verdict: 'reject' as const, summary: 'Removes the second-person OK.', concerns: [concern('src/secretary/talk.ts:295-296'), concern('src/secretary/group.ts:803-805 and src/secretary/talk.ts:318-324')] },
+      { sha: MERGED, verdict: 'reject' as const, summary: 'Same, as a span.', concerns: ['x.ts:1 - repeated'], commits: [MERGED] },
+    ],
+  };
+  const card = deploy.heldDeployCard({ ok: false, refused: true, auto: true, sha: MERGED, previous: RUNNING, pr: 31, prTitle: 'Self OK', message: '', chatId: CHAT, finishedAt: '', review });
+  assert.match(card.html, /^🤖 <b>Self-deploy held back<\/b> · PR #31\n<i>Self OK<\/i>\n<code>/);
+  assert.match(card.html, /⛔ <b>Claude's review found a problem<\/b>/);
+  assert.doesNotMatch(card.html, /Same, as a span|repeated/, 'the one-commit span repeats the commit review: left out');
+  assert.match(card.html, /1\. <code>talk\.ts:295-296<\/code>\n {3}<code>ownOk<\/code> lets the asker approve &lt;their&gt; own call &amp; skip/);
+  assert.match(card.html, /2\. <code>group\.ts:803-805, talk\.ts:318-324<\/code>/);
+  assert.ok(card.html.length < 4000, `fits one message (${card.html.length})`);
+  assert.doesNotMatch(card.plain, /<\/?(b|i|code)>|&amp;/, 'plain text has no markup');
+  assert.match(card.plain, /approve <their> own call & skip/);
+  // Long concerns are cut at a sentence end, never mid-word.
+  for (const line of card.plain.split('\n').filter((l) => l.startsWith('   '))) assert.match(line, /[.…]$/);
+});
 
 test('never a deadlock: a self-deploy asked during another deploy is queued (or upgrades the waiting one), never "try again later"', async () => {
   deploy.setAutoDeploy(true, 'William', CHAT, 31714);

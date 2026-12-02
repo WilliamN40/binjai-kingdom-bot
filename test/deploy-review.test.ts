@@ -35,6 +35,13 @@ test('the host reads one line per review, and token-like strings never leave the
   assert.equal(review.verdictLine({ verdict: 'reject', summary: 'Adds a wallet path.', concerns: ['a.ts:3 - bypasses Pay'], nits: [] }), 'REVIEW-REJECT Adds a wallet path. | a.ts:3 - bypasses Pay');
   assert.equal(review.verdictLine({ verdict: 'unsure', summary: 'Big.', concerns: ['too large'], nits: [] }), 'REVIEW-UNSURE Big. | too large');
   assert.ok(!review.verdictLine({ verdict: 'reject', summary: 'a\nb', concerns: ['c'], nits: [] }).includes('\n'));
+  // Long concerns are each cut at a word end (…), never mid-word, and " | " in the text cannot split a concern in two.
+  const long = review.verdictLine({ verdict: 'reject', summary: 'S.', concerns: ['a.ts:1 - ' + 'word '.repeat(300), 'b | c', 'b.ts:2 - short'], nits: [] });
+  const parts = long.replace(/^REVIEW-REJECT /, '').split(' | ');
+  assert.equal(parts.length, 4);
+  assert.match(parts[1], /word…$/);
+  assert.equal(parts[2], 'b / c');
+  assert.equal(parts[3], 'b.ts:2 - short');
   const leaked = review.verdictLine({ verdict: 'reject', summary: 'found sk-ant-oat01-abcdefghijklmnop and wk_secretsecret123 and 123456789:AAHabcdefghijklmnopqrstuvwxyz0123456789', concerns: ['x'], nits: [] });
   assert.doesNotMatch(leaked, /sk-ant-oat01|wk_secret|AAHabcdef/);
 });

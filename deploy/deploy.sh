@@ -199,6 +199,14 @@ if pending:
     first = pending[0]
     base = git("rev-parse", f"{first}^1").strip()
     span = commits[commits.index(first):]
+    just = [i for i in items if i["sha"] == first and i.get("verdict") in ("reject", "unsure")]
+    if len(span) == 1 and just:
+        # The span is that one commit, reviewed a moment ago: a second review would only repeat it.
+        log(f"review: span is the single commit {first[:7]}, already reviewed")
+        outcome = just[0]["verdict"]
+        save(cache_path, cache)
+        save(report_path, {"outcome": outcome, "items": items})
+        sys.exit({"approve": 0, "reject": 1}.get(outcome, 2))
     log(f"review: span {first[:7]}..{sha[:7]} ({len(span)} commits)")
     verdict, text = review(git("diff", base, sha), sha, f"the span of {len(span)} commits from {first[:7]} to {sha[:7]} (an earlier commit in it was not approved on its own; judge the net change)")
     summary, concerns = split(text)

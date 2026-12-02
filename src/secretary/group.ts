@@ -52,6 +52,7 @@ import {
   dropHeldDeploy,
   findHeldDeploy,
   finishAutoDeploy,
+  heldDeployCard,
   holdDeploy,
   requestOwnerApprovedDeploy,
   AUTO_WAIT_NOTICE_MS,
@@ -739,7 +740,14 @@ async function handleDeployReviewCallback(ctx: Context): Promise<void> {
   const who = senderLabel({ id: query.from.id, name: [query.from.first_name, query.from.last_name].filter(Boolean).join(' '), username: query.from.username });
   const done = async (line: string) => {
     if (query.message && 'text' in query.message) {
-      await ctx.api.editMessageText(chatId, query.message.message_id, `${query.message.text}\n\n${line}`.slice(0, 4096), { reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
+      // The decision is added at the end, so the card's formatting (entities) still lines up.
+      const entities = query.message.entities?.filter((e) => e.offset + e.length <= 4096);
+      await ctx.api
+        .editMessageText(chatId, query.message.message_id, `${query.message.text}\n\n${line}`.slice(0, 4096), {
+          reply_markup: { inline_keyboard: [] },
+          ...(entities?.length ? { entities } : {}),
+        })
+        .catch(() => undefined);
     }
   };
   if (m[2] === 'ok' || m[2] === 'no') {
@@ -2006,17 +2014,21 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
     }
     try {
       const short = result.sha.slice(0, 12);
+      const cardOptions = {
+        ...(result.threadId ? { message_thread_id: result.threadId } : {}),
+        link_preview_options: { is_disabled: true },
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '✅ Deploy anyway (owner)', callback_data: `deployrv:${short}:ok` }],
+            [{ text: '🔧 Fix it', callback_data: `deployrv:${short}:fix` }, { text: '❌ Keep it out', callback_data: `deployrv:${short}:no` }],
+          ],
+        },
+      };
       const sent = held
-        ? await api.sendMessage(result.chatId, text.slice(0, 4000), {
-            ...(result.threadId ? { message_thread_id: result.threadId } : {}),
-            link_preview_options: { is_disabled: true },
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: '✅ Deploy anyway (owner)', callback_data: `deployrv:${short}:ok` }],
-                [{ text: '🔧 Ask the bot to fix it', callback_data: `deployrv:${short}:fix` }, { text: '❌ Keep it out', callback_data: `deployrv:${short}:no` }],
-              ],
-            },
-          })
+        ? await api
+            .sendMessage(result.chatId, heldDeployCard(result).html, { ...cardOptions, parse_mode: 'HTML' })
+            // Telegram refused the formatting: the same card as plain text.
+            .catch(() => api.sendMessage(result.chatId, text.slice(0, 4000), cardOptions))
         : await sendPlain(api, { chatId: result.chatId, threadId: result.threadId }, text);
       if (getGroup(result.chatId)?.enabled) recordBotMessage(me, sent, text, 'deploy', result.threadId ? topicNameOf(result.chatId, result.threadId) : undefined);
     } catch (error) {

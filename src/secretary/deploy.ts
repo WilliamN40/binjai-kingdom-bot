@@ -547,18 +547,101 @@ export type AutoDeployResult = DeployResult & {
   review?: ReviewReport;
 };
 
-/** The chat text for a review that held a self-deploy back. */
-export function describeReview(report: ReviewReport): string {
+const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** Cuts at a sentence (or word) end before `max`, never mid-word. */
+function clip(text: string, max: number): string {
+  const t = text.replace(/\s+/g, ' ').trim();
+  if (t.length <= max) return t;
+  const cut = t.slice(0, max);
+  const sentence = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('; '));
+  if (sentence > max * 0.5) return cut.slice(0, sentence + 1);
+  const word = cut.lastIndexOf(' ');
+  return `${cut.slice(0, word > 0 ? word : max)}…`;
+}
+
+/** Escaped text with the review's `code` spans as <code>. */
+function inlineHtml(text: string): string {
+  return escapeHtml(text).replace(/`([^`\n]{1,120})`/g, '<code>$1</code>');
+}
+
+/** "src/x.ts:1-2 and y.ts:3 - why" -> "<code>x.ts:1-2, y.ts:3</code> why". */
+function concernHtml(concern: string, max: number): string {
+  const m = concern.match(/^(.{3,160}?:\d[\d\s,+\-–and]*?)\s+[-–—]\s+([\s\S]+)$/);
+  if (!m) return inlineHtml(clip(concern, max));
+  const where = m[1]
+    .replace(/`/g, '')
+    .replace(/\bsrc\/secretary\//g, '')
+    .replace(/\s+(and|\+)\s+/g, ', ');
+  return `<code>${escapeHtml(where)}</code>\n   ${inlineHtml(clip(m[2], max))}`;
+}
+
+/**
+ * The reviews worth showing, most decisive first. A span review that covers just one commit
+ * repeats that commit's own review, so it is left out; the commit's own review has its title.
+ */
+function heldItems(report: ReviewReport): ReviewItem[] {
+  const bad = report.items.filter((i) => i.verdict === 'reject' || i.verdict === 'unsure');
+  const single = new Set(bad.filter((i) => !i.commits?.length).map((i) => i.sha));
+  const shown = bad.filter((i) => !(i.commits?.length === 1 && single.has(i.commits[0])));
+  // The span review (the final verdict over everything new) first, then single commits.
+  return [...shown.filter((i) => i.commits?.length), ...shown.filter((i) => !i.commits?.length)];
+}
+
+/** The review part of a held self-deploy's card (Telegram HTML). */
+export function describeReview(report: ReviewReport, budget = 3000): string {
   const icon = { approve: '✅', reject: '⛔', unsure: '❓', owner: '👤', span: '✅' } as const;
-  const lines = report.items
-    .filter((i) => i.verdict === 'reject' || i.verdict === 'unsure')
-    .slice(0, 6)
-    .map((i) => {
-      const what = i.commits?.length ? `${i.commits.length} commits up to ${i.sha.slice(0, 7)}` : `${i.sha.slice(0, 7)}${i.subject ? ` "${i.subject.slice(0, 80)}"` : ''}`;
-      const why = (i.concerns ?? []).slice(0, 4).map((c) => `   • ${c.slice(0, 300)}`).join('\n');
-      return `${icon[i.verdict]} ${what}: ${(i.summary ?? '').slice(0, 300)}${why ? `\n${why}` : ''}`;
-    });
-  return lines.join('\n');
+  const items = heldItems(report).slice(0, 4);
+  const render = (concernMax: number, summaryMax: number, maxConcerns: number) =>
+    items
+      .map((i) => {
+        const what = i.commits?.length
+          ? `${i.commits.length} new commits up to ${i.sha.slice(0, 7)}`
+          : `${i.sha.slice(0, 7)}${i.subject ? ` · ${clip(i.subject, 90)}` : ''}`;
+        const concerns = (i.concerns ?? []).slice(0, maxConcerns);
+        const why = concerns.map((c, n) => `${n + 1}. ${concernHtml(c, concernMax)}`).join('\n');
+        return (
+          `${icon[i.verdict]} <b>${escapeHtml(what)}</b>\n` +
+          (i.summary ? `<b>What it changes:</b> ${inlineHtml(clip(i.summary, summaryMax))}\n` : '') +
+          (why ? `<b>Why it was held:</b>\n${why}` : '')
+        ).trimEnd();
+      })
+      .join('\n\n');
+  // Shrink until it fits one Telegram message.
+  for (const [c, s, n] of [[600, 700, 5], [400, 500, 4], [250, 350, 3], [150, 250, 2]] as const) {
+    const text = render(c, s, n);
+    if (text.length <= budget) return text;
+  }
+  return render(100, 200, 1).slice(0, budget);
+}
+
+/** The whole card for a self-deploy Claude's review held back: Telegram HTML plus the same as plain text. */
+export function heldDeployCard(result: AutoDeployResult): { html: string; plain: string } {
+  const from = result.previous ? result.previous.slice(0, 7) : '?';
+  const to = result.sha.slice(0, 7);
+  const reject = result.review?.outcome === 'reject';
+  const html = [
+    `🤖 <b>Self-deploy held back</b>${result.pr !== undefined ? ` · PR #${result.pr}` : ''}`,
+    result.prTitle ? `<i>${escapeHtml(clip(result.prTitle, 200))}</i>` : null,
+    `<code>${from} → ${to}</code> · nothing changed, still running ${from}`,
+    '',
+    reject ? "⛔ <b>Claude's review found a problem</b>" : "❓ <b>Claude's review could not confirm it is safe</b>",
+    '',
+    result.review ? describeReview(result.review) : null,
+    '',
+    '👤 <b>Owner decides</b>',
+    '✅ <b>Deploy anyway</b>: the tests, dry boot and rollback still run',
+    '🔧 <b>Fix it</b>: a job fixes the points above, then deploys again',
+    '❌ <b>Keep it out</b>: nothing is deployed',
+  ]
+    .filter((line): line is string => line !== null)
+    .join('\n');
+  const plain = html
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+  return { html, plain };
 }
 
 /**
@@ -577,10 +660,7 @@ export function finishAutoDeploy(result: AutoDeployResult): string {
   }
   if (result.ok) return `${head} ✅ live.`;
   const lastLine = (result.message || '').trim().split('\n').filter(Boolean).slice(-1)[0]?.slice(0, 200) ?? '';
-  if (result.refused && result.review && result.review.outcome !== 'approve') {
-    const verdict = result.review.outcome === 'reject' ? "⛔ Claude's review found a problem" : "❓ Claude's review could not confirm it is safe";
-    return `${head} held back, nothing changed. ${verdict}:\n${describeReview(result.review)}\n\nOwner: deploy anyway (the tests, dry boot and rollback still run), ask the bot to fix it, or keep it out.`;
-  }
+  if (result.refused && result.review && result.review.outcome !== 'approve') return heldDeployCard(result).plain;
   if (result.refused) return `${head} ⛔ refused by the server, nothing changed: ${lastLine || 'no reason given'}`;
   markBad(result.sha);
   pauseAutoDeploy(`PR #${result.pr ?? '?'} (${to}) failed ${result.stage ?? 'to deploy'}`);
