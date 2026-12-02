@@ -1833,7 +1833,7 @@
           <div class="feature-card" data-category="session">
             <div class="feature-icon">🤖</div>
             <h3>Safe Self-Deploy</h3>
-            <p>With the owner's /autodeploy on, the secretary can ship a pull request it merged into main. The server re-checks it (main only, forward only, no container/dependency/deploy changes, daily limit, kill switch), runs the full tests and a dry start of that exact commit with no network or secrets, switches only then, and rolls back and turns auto-deploy off if the new version is not healthy. Each one is one message in the chat.</p>
+            <p>With the owner's /autodeploy on, the secretary can ship a pull request it merged into main. Claude reads the whole change first and must approve it as safe, asked by the bot and again by the server through the version already running. The server re-checks it (main only, forward only, no container/dependency/deploy/payment changes, daily limit, kill switch), runs the full tests and a dry start of that exact commit with no network or secrets, switches only then, and rolls back and turns auto-deploy off if the new version is not healthy. Each one is one message in the chat.</p>
           </div>
           <div class="feature-card" data-category="core">
             <div class="feature-icon">✍️</div>
