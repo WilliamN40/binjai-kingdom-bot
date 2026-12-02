@@ -19,12 +19,18 @@
  * machine's "start"; a "start" without a live ticket is handled like an incoming call. Every
  * call leaves its transcript in the group, outgoing ones included.
  *
- * No ticket exists before a member says OK: phone_talk only files a request, the bot posts it
- * in the group as a card (callee, opening line, purpose, who asked), and any member of the group
- * other than the asker (checked by Telegram id: in the bot's own member record and still in the
- * group, or the owner or a manager) can approve it, with the card's OK button or a reply "OK" to
- * the card, within 3 hours. One OK issues exactly one ticket, so one call. The asker can never OK
- * their own request, even when the asker is the owner or a manager: someone else has to.
+ * No ticket exists before an approver says OK: phone_talk only files a request, the bot posts it
+ * in the group as a card (callee, opening line, purpose, who asked), and only the owner or a
+ * manager (by Telegram id) can approve it, with the card's OK button or a reply "OK" to the card,
+ * within 3 hours. One OK issues exactly one ticket, so one call. The asker can never OK their own
+ * request, even when the asker is the owner or a manager: someone else has to.
+ *
+ * The owner, and only the owner (the /callok command, checked by Telegram id), may widen this for
+ * one group to plain members with standing: someone in the bot's own member record who first wrote
+ * in the group at least MEMBER_MIN_DAYS days ago, has written at least MEMBER_MIN_MESSAGES
+ * messages, and getChatMember says is still in the group. Off by default. A card records the rule
+ * in force when it was posted, and a plain member's OK counts only while both that rule and the
+ * group's current rule allow it, so switching back takes effect at once, even on open cards.
  */
 import { randomBytes } from 'node:crypto';
 import * as net from 'node:net';
@@ -35,7 +41,7 @@ import { config } from '../config.js';
 import { accountEnv, pickAccount } from './accounts.js';
 import { subprocessEnv } from './agent.js';
 import { getGroup, listGroups, sandboxUidFor, type GroupState } from './state.js';
-import { groupDir, memberName } from './transcript.js';
+import { groupDir, localTime, memberHistory, memberName } from './transcript.js';
 import { userMessage } from './steering.js';
 import { quietRedirect } from './quiet-topics.js';
 import { runInSandbox } from './sandbox.js';
@@ -109,6 +115,8 @@ export interface PendingCall {
   asker: string;
   askerId: number;
   threadId?: number;
+  /** Who could OK this card when it was posted (the group's /callok rule then). */
+  approvers: CallApprovers;
   /** The card the approvers see (an OK counts only on this message). */
   messageId?: number;
   created: number;
@@ -117,6 +125,19 @@ export interface PendingCall {
   waiter?: (ticket: string | undefined, why: string) => void;
 }
 const pendingCalls = new Map<string, PendingCall>();
+
+/** "managers" = only the owner or a manager can OK a call card (default); "members" = see below. */
+export type CallApprovers = 'managers' | 'members';
+/** A plain member must have first written in the group at least this many days ago... */
+export const MEMBER_MIN_DAYS = 3;
+/** ...and have written at least this many messages there, so a fresh second account cannot OK. */
+export const MEMBER_MIN_MESSAGES = 20;
+
+/** The group's rule for call cards; only the owner's /callok changes it. Default: managers. */
+export function callApproversOf(chatId: number): CallApprovers {
+  return getGroup(chatId)?.callApprovers === 'members' ? 'members' : 'managers';
+}
+
 /** How long an approval request stays open (the outbound gate's 3 hours). */
 export const APPROVAL_TTL_MS = 3 * 60 * 60_000;
 const MAX_PENDING_CALLS = 3;
@@ -146,6 +167,7 @@ export function requestOutgoingCall(
     asker: oneLine(info.asker, 80),
     askerId: info.askerId,
     threadId: info.threadId,
+    approvers: callApproversOf(chatId),
     created: now,
     expires: now + APPROVAL_TTL_MS,
   };
@@ -176,15 +198,20 @@ export function setPendingCallMessage(chatId: number, id: string, messageId: num
   if (p && p.chatId === chatId) p.messageId = messageId;
 }
 
-/** The text of the approval card: exactly what will be said and to whom. */
 /**
- * Whether userId may answer a call card for this group: someone in the bot's own member record
- * (people who have written in the group). The caller adds the live check that they are still in
- * the group (getChatMember); a button press alone proves nothing.
+ * Whether userId has standing as a plain member of this group, from the bot's own member record
+ * (people who wrote in the group, kept by the bot outside the workspace): first seen at least
+ * MEMBER_MIN_DAYS days ago and at least MEMBER_MIN_MESSAGES messages. The caller adds the live
+ * check that they are still in the group (getChatMember); a button press alone proves nothing.
  */
-export function knownMember(chatId: number, userId: number): boolean {
+export function memberHasStanding(chatId: number, userId: number, now = Date.now()): boolean {
   if (!Number.isSafeInteger(userId) || userId <= 0) return false;
-  return memberName(chatId, userId) !== `user ${userId}`;
+  const h = memberHistory(chatId, userId);
+  if (!h || !/^\d{4}-\d{2}-\d{2}$/.test(h.firstSeen) || !(h.messages >= MEMBER_MIN_MESSAGES)) return false;
+  const today = Date.parse(`${localTime(new Date(now)).day}T00:00:00Z`);
+  const first = Date.parse(`${h.firstSeen}T00:00:00Z`);
+  if (!Number.isFinite(today) || !Number.isFinite(first)) return false;
+  return (today - first) / 86_400_000 >= MEMBER_MIN_DAYS;
 }
 
 /** Statuses getChatMember reports for someone who is in the group now. */
@@ -193,12 +220,20 @@ export function inGroupStatus(m: { status?: string; is_member?: boolean } | unde
   return m.status === 'creator' || m.status === 'administrator' || m.status === 'member' || (m.status === 'restricted' && m.is_member === true);
 }
 
+/** Whether a plain member's OK may count on this card now: both the card's and the group's rule must allow it. */
+export function membersMayApprove(p: PendingCall): boolean {
+  return p.approvers === 'members' && callApproversOf(p.chatId) === 'members';
+}
+
+/** The text of the approval card: exactly what will be said and to whom. */
 export function renderPendingCall(p: PendingCall): string {
   const until = new Date(p.expires).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: config.SECRETARY_TIMEZONE });
   return (
     `📞 Call request ${p.id}: ${p.asker} wants the bot to call someone from the group's Telegram account.\n` +
     `To: ${p.person}\nOpening line: «${p.opening}»\nPurpose: ${p.purpose}\n\n` +
-    `Needs an OK from another member of this group (tap ✅ OK or reply "OK" to this message) by ${until}. ` +
+    (p.approvers === 'members'
+      ? `Needs an OK from the owner, a manager or another member of this group (in it for ${MEMBER_MIN_DAYS}+ days with ${MEMBER_MIN_MESSAGES}+ messages): tap ✅ OK or reply "OK" to this message by ${until}. `
+      : `Needs an OK from the owner or a manager (tap ✅ OK or reply "OK" to this message) by ${until}. `) +
     `One OK = one call. The person who asked cannot OK it themselves.`
   );
 }
@@ -209,30 +244,43 @@ export type CallDecision =
   | { kind: 'refused'; why: string };
 
 /**
- * A member's (or the asker's) answer to a call card. Rights come only from the Telegram id
- * checks the caller passes in (isMember = in the bot's member record and still in the group, or
- * the owner or a manager). An OK from a non-member, or from the asker, changes nothing. An OK
- * issues exactly one ticket and removes the request; a "no" from a member or the asker removes it
- * without a call.
+ * An approver's (or the asker's) answer to a call card. Rights come only from the Telegram id
+ * checks the caller passes in: isApprover = owner or manager of the group (canManage);
+ * hasStanding = a plain member with standing who is still in the group (memberHasStanding +
+ * getChatMember), which counts only while membersMayApprove(card) (the owner's /callok members).
+ * An OK from anyone else, or from the asker, changes nothing. An OK issues exactly one ticket and
+ * removes the request; a "no" from someone who could OK it, or from the asker, removes it without
+ * a call.
  */
 export function decideOutgoingCall(
   chatId: number,
   id: string,
-  by: { userId: number; label: string; isMember: boolean },
+  by: { userId: number; label: string; isApprover: boolean; hasStanding?: boolean },
   approve: boolean,
   now = Date.now(),
 ): CallDecision {
   sweepPending(now);
   const p = pendingCalls.get(id);
   if (!p || p.chatId !== chatId) return { kind: 'refused', why: 'This call request is no longer waiting (expired, used or cancelled).' };
+  const memberRule = membersMayApprove(p);
+  const mayApprove = by.isApprover === true || (memberRule && by.hasStanding === true);
   if (!approve) {
-    if (!by.isMember && by.userId !== p.askerId) return { kind: 'refused', why: 'Only a member of this group or the person who asked can cancel this call.' };
+    if (!mayApprove && by.userId !== p.askerId) {
+      return { kind: 'refused', why: memberRule ? 'Only a member who could OK this call, or the person who asked, can cancel it.' : 'Only the owner, a manager or the person who asked can cancel this call.' };
+    }
     pendingCalls.delete(id);
     p.waiter?.(undefined, `${by.label} said no.`);
     return { kind: 'declined', pending: p };
   }
-  if (by.userId === p.askerId) return { kind: 'refused', why: 'You asked for this call, so you cannot OK it yourself. Another member has to.' };
-  if (!by.isMember) return { kind: 'refused', why: 'Only members of this group can approve a call.' };
+  if (by.userId === p.askerId) return { kind: 'refused', why: 'You asked for this call, so you cannot OK it yourself. Someone else has to.' };
+  if (!mayApprove) {
+    return {
+      kind: 'refused',
+      why: memberRule
+        ? `Only the owner, a manager or a member of this group for ${MEMBER_MIN_DAYS}+ days with ${MEMBER_MIN_MESSAGES}+ messages can approve a call.`
+        : 'Only the owner or a manager can approve a call.',
+    };
+  }
   const ticket = registerOutgoingCall(chatId, { purpose: p.purpose, opening: p.opening, asker: p.asker, person: p.person, approvedBy: by.label }, now);
   if (!ticket) return { kind: 'refused', why: 'Another approved call is about to start in this group. Try the OK again in a few minutes.' };
   pendingCalls.delete(id);

@@ -42,6 +42,16 @@ export interface GroupState {
   minTaskRepeatMinutes?: number;
   /** Daily window "HH:MM-HH:MM" (local time) in which the bot's messages in this group are sent without a notification. */
   silentHours?: string;
+  /**
+   * Who may OK an outgoing phone_talk call card besides the owner and the managers. Unset = nobody
+   * else (the default). "members" = also plain members with standing in the group (see talk.ts).
+   * Changed ONLY by the owner's /callok command, by Telegram id: never by group_settings, a
+   * manager, a hook or anything a run can do, because it widens who can authorize a call.
+   */
+  callApprovers?: 'members';
+  /** Who last changed callApprovers and when (shown by /callok). */
+  callApproversChangedBy?: string;
+  callApproversChangedAt?: string;
 }
 
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -325,6 +335,22 @@ export function updateGroupSettings(chatId: number, change: GroupSettingsChange)
     if (change.managers.length) group.managers = [...new Set(change.managers)];
     else delete group.managers;
   }
+  save();
+  return group;
+}
+
+/**
+ * The owner's switch for who may OK phone_talk call cards (see GroupState.callApprovers). The
+ * caller must have checked isOwner on the sender's Telegram id; nothing else calls this.
+ */
+export function setCallApprovers(chatId: number, mode: 'managers' | 'members', changedBy: string): GroupState | undefined {
+  const s = load();
+  const group = s.groups[String(chatId)];
+  if (!group) return undefined;
+  if (mode === 'members') group.callApprovers = 'members';
+  else delete group.callApprovers;
+  group.callApproversChangedBy = changedBy.slice(0, 120);
+  group.callApproversChangedAt = new Date().toISOString();
   save();
   return group;
 }
