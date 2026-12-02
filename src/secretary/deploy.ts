@@ -15,6 +15,7 @@
  * for one specific commit, and only after the owner confirmed it in the chat.
  */
 
+import { reviewDeploy, type Reviewer } from './deploy-review.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import { config } from '../config.js';
@@ -68,7 +69,7 @@ export interface DeployPlan {
 }
 
 /** Files whose change alters the containers, the sandbox or the deploy itself, not just the bot's code. */
-const SENSITIVE = /^(Dockerfile|docker-compose\.yml|package(-lock)?\.json|sandbox\/|deploy\/|\.env\.example|src\/secretary\/(payments|lnbot|sats4ai|bolt11)\.ts)/;
+const SENSITIVE = /^(Dockerfile|docker-compose\.yml|package(-lock)?\.json|sandbox\/|deploy\/|\.env\.example|src\/secretary\/(payments|lnbot|sats4ai|bolt11|deploy-review)\.ts)/;
 const PLAN_TTL_MS = 15 * 60_000;
 
 const pendingPlans = new Map<number, DeployPlan & { expires: number }>();
@@ -335,7 +336,7 @@ const refuse = (reason: string): AutoDeployCheck => ({ ok: false, reason });
  * main-branch, newer-than-running, sensitive-files, kill switch and rate limit parts again itself,
  * and adds the full test suite and a dry boot.
  */
-export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHubFetch } = {}): Promise<AutoDeployCheck> {
+export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHubFetch; review?: Reviewer } = {}): Promise<AutoDeployCheck> {
   const now = opts.now ?? new Date();
   const gh: GitHubFetch = opts.gh ?? github;
   if (!deployEnabled()) return refuse('Deploying from the chat is not set up on this server.');
@@ -365,7 +366,7 @@ export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHu
   const current = currentVersion()?.sha;
   if (!current) return refuse("I don't know which version is running, so I can't check what would change. The owner deploys by hand once (/deploy main).");
   if (current === sha) return refuse(`PR #${pr} (${sha.slice(0, 7)}) is already running.`);
-  const compare = await gh<{ status: string; commits?: unknown[]; files?: Array<{ filename: string }> }>(`compare/${current}...${sha}`);
+  const compare = await gh<{ status: string; commits?: unknown[]; files?: Array<{ filename: string; status?: string; patch?: string }> }>(`compare/${current}...${sha}`);
   if (compare.status !== 'ahead') {
     return refuse(`${sha.slice(0, 7)} is not newer than the running ${current.slice(0, 7)} (${compare.status}). Self-deploys only go forward; going back is /deploy by the owner.`);
   }
@@ -385,6 +386,18 @@ export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHu
   const failedRuns = list.filter((r) => !['success', 'neutral', 'skipped'].includes(r.conclusion ?? ''));
   if (failedRuns.length) return refuse(`CI failed on ${sha.slice(0, 7)}: ${failedRuns.map((r) => `${r.name} (${r.conclusion})`).join(', ')}.`);
 
+  // Claude reads the whole change and must approve it (the host asks the running bot again).
+  const parts = compare.files ?? [];
+  const unseen = parts.filter((f) => f.patch === undefined && f.status !== 'removed');
+  if (!parts.length || unseen.length) {
+    return refuse(`The review needs the whole change, but GitHub does not show the diff of ${unseen.slice(0, 4).map((f) => f.filename).join(', ') || 'any file'}. The owner reviews and deploys it by hand (/deploy).`);
+  }
+  const diff = parts.map((f) => `--- ${f.filename} (${f.status ?? 'modified'})\n${f.patch ?? '(removed)'}`).join('\n\n');
+  const verdict = await (opts.review ?? reviewDeploy)(diff, `Self-deploy of PR #${pr} "${pull.title.slice(0, 200)}" (${current.slice(0, 7)} -> ${sha.slice(0, 7)}).`);
+  if (!verdict.approve) {
+    return refuse(`Claude's safety review did not approve PR #${pr}: ${[verdict.summary, ...verdict.concerns].filter(Boolean).join(' | ').slice(0, 500)}. The owner can read it and deploy by hand (/deploy).`);
+  }
+
   return {
     ok: true,
     sha,
@@ -392,12 +405,12 @@ export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHu
     title: pull.title.slice(0, 120),
     previous: current,
     commits: compare.commits?.length ?? 0,
-    checks: list.length ? `${list.length} CI check(s) passed` : 'no CI checks on GitHub; the host runs the full test suite',
+    checks: `${list.length ? `${list.length} CI check(s) passed` : 'no CI checks on GitHub; the host runs the full test suite'}; Claude's review approved it`,
   };
 }
 
 /** Checks a merged PR and, if everything holds, asks the host to deploy it. Returns what to tell the person. */
-export async function requestAutoDeploy(pr: number, requestedBy: string, opts: { now?: Date; gh?: GitHubFetch } = {}): Promise<AutoDeployCheck> {
+export async function requestAutoDeploy(pr: number, requestedBy: string, opts: { now?: Date; gh?: GitHubFetch; review?: Reviewer } = {}): Promise<AutoDeployCheck> {
   const check = await checkAutoDeploy(pr, opts);
   if (!check.ok || !check.sha) return check;
   const settings = autoDeploySettings();

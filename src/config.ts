@@ -128,6 +128,8 @@ const envSchema = z.object({
   CALL_PER_NUMBER_DAY: z.string().default('4').transform(toInt),
   // Longest a payment series (one OK for repeated or scheduled calls) may run before it needs a new OK
   PAY_SERIES_MAX_DAYS: z.string().default('7').transform(toInt),
+  // Model that reviews every self-deploy's diff (the bot and the host both ask it; no approval, no deploy)
+  DEPLOY_REVIEW_MODEL: z.string().default('claude-opus-5-5'),
   // Lightning address unused call time is refunded to (e.g. the ln.bot wallet's own address)
   PAY_REFUND_ADDRESS: z.string().optional(),
   // Phone numbers that may be called, as E.164 prefixes ("+65,+62"); "*" allows any

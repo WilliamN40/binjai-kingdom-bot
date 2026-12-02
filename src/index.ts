@@ -23,6 +23,19 @@ const ALLOWED_UPDATES = ['message', 'edited_message', 'callback_query', 'my_chat
 const SHUTDOWN_WAIT_MS = 150_000;
 
 async function main() {
+  // For the host deploy script: Claude reviews a self-deploy's diff (on stdin), run inside the
+  // RUNNING bot so the code under review never reviews itself. Prints one REVIEW-APPROVE or
+  // REVIEW-REJECT line; anything else counts as not approved. Starts nothing else.
+  if (process.argv.includes('--review-deploy')) {
+    const { reviewDeploy, verdictLine } = await import('./secretary/deploy-review.js');
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+    const label = process.argv[process.argv.indexOf('--review-deploy') + 1] ?? 'a self-deploy';
+    const verdict = await reviewDeploy(Buffer.concat(chunks).toString('utf8'), `Host check before deploying ${label}.`);
+    console.log(verdictLine(verdict));
+    process.exit(verdict.approve ? 0 : 1);
+  }
+
   console.log('🤖 Starting Claudegram...');
   console.log(`📝 Mode: ${config.STREAMING_MODE}`);
   console.log(`🧠 Model: ${config.CLAUDE_MODEL} (secretary: ${config.SECRETARY_MODEL || config.CLAUDE_MODEL}, effort ${config.SECRETARY_EFFORT})`);

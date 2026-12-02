@@ -38,7 +38,7 @@ SYSTEMD_DIR=${DEPLOY_SYSTEMD_DIR:-/etc/systemd/system}
 TMP_BASE=${DEPLOY_TMP_DIR:-/var/tmp}
 AUTO_MAX_PER_DAY=${AUTO_DEPLOY_MAX_PER_DAY:-3}
 # Files whose change needs the owner to read it and /deploy by hand (same list as the bot's).
-SENSITIVE_RE='^(Dockerfile|docker-compose\.yml|package(-lock)?\.json|sandbox/|deploy/|\.env\.example|\.dockerignore|src/secretary/(payments|lnbot|sats4ai|bolt11)\.ts)'
+SENSITIVE_RE='^(Dockerfile|docker-compose\.yml|package(-lock)?\.json|sandbox/|deploy/|\.env\.example|\.dockerignore|src/secretary/(payments|lnbot|sats4ai|bolt11|deploy-review)\.ts)'
 
 [ -f "$REQUEST" ] || exit 0
 mv -f "$REQUEST" "$WORK"
@@ -284,6 +284,17 @@ if [ "$AUTO" = "True" ]; then
   git_as_app merge-base --is-ancestor "$PREVIOUS" "$SHA" || refuse "${SHA:0:7} is not newer than the running ${PREVIOUS:0:7}; self-deploys only go forward."
   sensitive=$(git_as_app diff --name-only "$PREVIOUS" "$SHA" | grep -E "$SENSITIVE_RE" | head -n 6 | tr '\n' ' ')
   [ -z "$sensitive" ] || refuse "It changes files that need the owner's /deploy: ${sensitive% }."
+  # Claude reads the whole change and must approve it. It is asked through the RUNNING bot, so the
+  # code under review never reviews itself; no clear approval (or any error) means no deploy.
+  log "Claude review of ${PREVIOUS:0:7}..${SHA:0:7}"
+  review=$(git_as_app diff "$PREVIOUS" "$SHA" | timeout "${DEPLOY_REVIEW_TIMEOUT_SECONDS:-720}" docker exec -i binjaibot node dist/index.js --review-deploy "${SHA:0:7}" 2>> "$LOG" | grep -E '^REVIEW-(APPROVE|REJECT) ' | tail -n 1)
+  case "$review" in
+    REVIEW-APPROVE\ *) log "Claude review approved: ${review#REVIEW-APPROVE }" ;;
+    *)
+      why=${review#REVIEW-REJECT }
+      [ -n "$why" ] || why="no verdict (the review could not run)"
+      refuse "Claude's safety review did not approve ${SHA:0:7}: ${why}. The owner can read it and /deploy by hand." ;;
+  esac
   if ! preflight; then
     # The chat report shows only the last log line, so that line says what went wrong.
     log "pre-flight failed${R_DETAIL:+: $R_DETAIL}"

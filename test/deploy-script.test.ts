@@ -51,6 +51,13 @@ case "$1" in
       python3 -c 'import json,sys,datetime; open(sys.argv[1],"w").write(json.dumps({"startedAt": datetime.datetime.now(datetime.timezone.utc).isoformat()}))' "$APP_DIR/data/deploy/health.json"
     fi
     exit 0 ;;
+  exec)
+    # The running bot's Claude review of the diff on stdin (--review-deploy).
+    cat > /dev/null
+    echo "docker exec review" >> "$FAKE_LOG"
+    if [ -n "$FAKE_REVIEW_REJECT" ]; then echo "REVIEW-REJECT Adds a wallet payment path. | bypasses the Pay tap"; exit 1; fi
+    [ -n "$FAKE_REVIEW_SILENT" ] && exit 1
+    echo "REVIEW-APPROVE Logs skills."; exit 0 ;;
   inspect)
     if [[ "$*" == *StartedAt* ]]; then
       if [ -n "$FAKE_NOT_RECREATED" ]; then echo "2020-01-01T00:00:00.123456789Z"; else date -u +%Y-%m-%dT%H:%M:%S.123456789Z; fi
@@ -214,6 +221,8 @@ test('host: a healthy self-deploy goes live and reports its PR', { skip }, () =>
   assert.match(r.calls, /--self-check/);
   assert.match(r.calls, /--read-only .*-e HOME=\/tmp\/home|-e HOME=\/tmp\/home .*--read-only/, 'the dry boot gets a writable HOME (the image\'s is read-only there)');
   assert.ok(r.calls.indexOf('--self-check') < r.calls.indexOf('compose up'), 'the dry boot comes before the switch');
+  assert.match(r.calls, /docker exec -i binjaibot node dist\/index\.js --review-deploy/, 'the running bot reviews the diff');
+  assert.ok(r.calls.indexOf('--review-deploy') < r.calls.indexOf('--self-check'), 'the review comes before the pre-flight');
   assert.equal(r.settings.enabled, true, 'stays on');
   assert.equal(fs.readFileSync(path.join(dir, 'host-auto-history'), 'utf8').trim().split('\n').length, 1);
 });
@@ -245,4 +254,24 @@ test('host: when the image did not change (docs-only), the untouched running bot
   const r = deploy(app, { FAKE_NOT_RECREATED: '1' });
   assert.equal(r.result.ok, true, r.result.message);
   assert.equal(r.head, c2);
+});
+
+
+test("host: Claude's review must approve; a rejection or no verdict refuses before the pre-flight and changes nothing", { skip }, () => {
+  for (const [env, reason] of [[{ FAKE_REVIEW_REJECT: '1' }, /safety review did not approve .*Adds a wallet payment path\. \| bypasses the Pay tap/], [{ FAKE_REVIEW_SILENT: '1' }, /no verdict \(the review could not run\)/]] as const) {
+    const { app } = setup(auto(c2));
+    const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2}`, ...env });
+    assert.equal(r.result.ok, false);
+    assert.equal(r.result.refused, true);
+    assert.match(r.result.message, reason);
+    assert.equal(r.head, base, 'the running version is untouched');
+    assert.doesNotMatch(r.calls, /--self-check|compose up/, 'no pre-flight, no switch');
+  }
+});
+
+test('host: a manual /deploy is not reviewed (the owner deploys it)', { skip }, () => {
+  const { app } = setup({ sha: c2 });
+  const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2}`, FAKE_REVIEW_REJECT: '1' });
+  assert.equal(r.result.ok, true);
+  assert.doesNotMatch(r.calls, /--review-deploy/);
 });
