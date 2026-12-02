@@ -90,55 +90,77 @@ test('the callee name in the call prompt is plain text', () => {
   assert.doesNotMatch(p, /<x>/);
 });
 
-const approver = { userId: 1001, label: 'William N (@WilliamN40)', isMember: true };
-const member = { userId: 2002, label: 'Steven (@steven)', isMember: true };
-const outsider = { userId: 4004, label: 'Eve', isMember: false };
+const approver = { userId: 1001, label: 'William N (@WilliamN40)', isApprover: true };
+const member = { userId: 2002, label: 'Steven (@steven)', isApprover: false };
+// A plain member the caller found to have standing (old enough in the record, still in the group).
+const seasoned = { userId: 2003, label: 'Dmark (@dmark)', isApprover: false, hasStanding: true };
+const outsider = { userId: 4004, label: 'Eve', isApprover: false };
+
+const state = await import('../src/secretary/state.js');
+const { localTime } = await import('../src/secretary/transcript.js');
+
+/** A group whose owner switched /callok members on (or not), with its own member record. */
+function groupWith(chat: number, mode: 'managers' | 'members', members: Record<string, { firstSeen: string; messages: number }> = {}) {
+  state.enableGroup(chat, { title: `Talk ${chat}`, enabledBy: 1 });
+  state.setCallApprovers(chat, mode, 'William N (@WilliamN40)');
+  const dir = path.join(dataDir, 'groups', `group_${Math.abs(chat)}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const full = Object.fromEntries(Object.entries(members).map(([id, m]) => [id, { name: `m${id}`, lastSeen: m.firstSeen, ...m }]));
+  fs.writeFileSync(path.join(dir, 'members.json'), JSON.stringify(full));
+}
+const dayOffset = (now: number, days: number) => localTime(new Date(now - days * 86_400_000)).day;
 
 test('an outgoing call request is not a ticket: nothing can be called before an approver says OK', () => {
   const chat = -100790;
   const now = Date.now();
-  // Even when the asker is an approver, the request itself is not its OK.
   const p = talk.requestOutgoingCall(chat, { person: '@dmark', opening: 'Halo Dmark', purpose: 'ask him to finish mrtle', asker: 'William N', askerId: approver.userId }, now)!;
   assert.match(p.id, /^[0-9a-f]{16}$/);
+  assert.equal(p.approvers, 'managers', 'the default rule');
   assert.equal(talk.admitCall(chat, { user_id: 555101, direction: 'out', ticket: p.id }, now), undefined, 'the card id is never a ticket');
   assert.equal(talk.takeTicket(chat, p.id, now), undefined);
   assert.match(talk.renderPendingCall(p), /To: @dmark\nOpening line: «Halo Dmark»\nPurpose: ask him to finish mrtle/);
   assert.equal(talk.findPendingCall(chat, p.id, now)?.id, p.id, 'still waiting');
 });
 
-test("an OK from a non-member, or from the asker, is ignored", () => {
+test('an OK from someone who is not the owner or a manager is ignored (the default rule)', () => {
   const chat = -100791;
   const now = Date.now();
-  const p = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: member.userId }, now)!;
-  const d = talk.decideOutgoingCall(chat, p.id, outsider, true, now);
-  assert.equal(d.kind, 'refused');
-  assert.match(d.kind === 'refused' ? d.why : '', /Only members/);
-  const own = talk.decideOutgoingCall(chat, p.id, member, true, now);
-  assert.equal(own.kind, 'refused', "the asker's own OK does not count");
-  assert.match(own.kind === 'refused' ? own.why : '', /cannot OK it yourself/);
-  // Not even when the asker is the owner or a manager.
-  const q = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'William N', askerId: approver.userId }, now)!;
-  assert.equal(talk.decideOutgoingCall(chat, q.id, approver, true, now).kind, 'refused');
-  assert.equal(talk.findPendingCall(chat, q.id, now)?.id, q.id);
+  const p = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'sean', askerId: 3003 }, now)!;
+  for (const who of [member, seasoned, outsider]) {
+    const d = talk.decideOutgoingCall(chat, p.id, who, true, now);
+    assert.equal(d.kind, 'refused', who.label);
+    assert.match(d.kind === 'refused' ? d.why : '', /Only the owner or a manager can approve/);
+  }
   assert.equal(talk.findPendingCall(chat, p.id, now)?.id, p.id, 'the request is unchanged');
   assert.equal(talk.admitCall(chat, { user_id: 555102, direction: 'out', ticket: p.id }, now), undefined);
   // Another group's approver cannot answer this group's card.
   assert.equal(talk.decideOutgoingCall(chat - 1, p.id, approver, true, now).kind, 'refused');
 });
 
-test("another plain member's OK issues exactly one ticket, so one call", async () => {
+test("the asker can never OK their own call, not even the owner or a manager", () => {
+  const chat = -100798;
+  const now = Date.now();
+  const p = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'William N', askerId: approver.userId }, now)!;
+  const own = talk.decideOutgoingCall(chat, p.id, approver, true, now);
+  assert.equal(own.kind, 'refused');
+  assert.match(own.kind === 'refused' ? own.why : '', /cannot OK it yourself/);
+  assert.equal(talk.findPendingCall(chat, p.id, now)?.id, p.id, 'still waiting for someone else');
+  const other = talk.decideOutgoingCall(chat, p.id, { userId: 3003, label: 'sean', isApprover: true }, true, now);
+  assert.equal(other.kind, 'approved', 'another approver can');
+});
+
+test("an approver's OK issues exactly one ticket, so one call", async () => {
   const chat = -100792;
   const now = Date.now();
-  const p = talk.requestOutgoingCall(chat, { person: '@dmark', opening: 'Halo Dmark', purpose: 'ask   him\nto finish mrtle', asker: 'William N', askerId: approver.userId }, now)!;
-  const d = talk.decideOutgoingCall(chat, p.id, member, true, now);
+  const p = talk.requestOutgoingCall(chat, { person: '@dmark', opening: 'Halo Dmark', purpose: 'ask   him\nto finish mrtle', asker: 'Steven', askerId: member.userId }, now)!;
+  const d = talk.decideOutgoingCall(chat, p.id, approver, true, now);
   assert.equal(d.kind, 'approved');
   if (d.kind !== 'approved') return;
   assert.equal(d.placedByRun, false, 'no run waits, so the bot places it');
   assert.match(d.ticket, /^[0-9a-f]{32}$/);
-  assert.equal(talk.decideOutgoingCall(chat, p.id, member, true, now).kind, 'refused', 'a second OK on the same card does nothing');
-  assert.equal(talk.decideOutgoingCall(chat, p.id, { userId: 3003, label: 'sean', isMember: true }, true, now).kind, 'refused', "nor someone else's");
+  assert.equal(talk.decideOutgoingCall(chat, p.id, approver, true, now).kind, 'refused', 'a second OK on the same card does nothing');
   const admitted = talk.admitCall(chat, { user_id: 555103, direction: 'out', ticket: d.ticket }, now)!;
-  assert.deepEqual(admitted.outgoing, { purpose: 'ask him to finish mrtle', asker: 'William N', opening: 'Halo Dmark', approvedBy: 'Steven (@steven)' });
+  assert.deepEqual(admitted.outgoing, { purpose: 'ask him to finish mrtle', asker: 'Steven', opening: 'Halo Dmark', approvedBy: 'William N (@WilliamN40)' });
   assert.equal(talk.admitCall(chat, { user_id: 555103, direction: 'out', ticket: d.ticket }, now), undefined, 'one call only');
 
   // A run still waiting gets the ticket itself (and the bot does not place a second call).
@@ -165,16 +187,15 @@ test('an approval request expires after 3 hours and is then refused', () => {
   assert.equal(talk.decideOutgoingCall(chat, fresh.id, approver, true, now + talk.APPROVAL_TTL_MS + 1).kind, 'refused');
 });
 
-test('a "no" from a member or the asker cancels; from a non-member it changes nothing', () => {
+test('a "no" from an approver or the asker cancels; from anyone else it changes nothing', () => {
   const chat = -100794;
   const p = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: member.userId })!;
   assert.equal(talk.decideOutgoingCall(chat, p.id, outsider, false).kind, 'refused');
+  assert.equal(talk.decideOutgoingCall(chat, p.id, seasoned, false).kind, 'refused', 'a plain member under the default rule');
   assert.equal(talk.decideOutgoingCall(chat, p.id, member, false).kind, 'declined', 'the asker may withdraw');
   assert.equal(talk.decideOutgoingCall(chat, p.id, approver, true).kind, 'refused', 'gone after a no');
   const q = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: member.userId })!;
   assert.equal(talk.decideOutgoingCall(chat, q.id, approver, false).kind, 'declined');
-  const r = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'William N', askerId: approver.userId })!;
-  assert.equal(talk.decideOutgoingCall(chat, r.id, member, false).kind, 'declined', 'a plain member may say no too');
 });
 
 test('at most three call requests wait for an OK per group', () => {
@@ -194,24 +215,82 @@ test('typed answers to a call card', () => {
   for (const t of ['', 'lol', 'siapa yang mau ditelpon sih sebenernya ini panjang banget ok']) assert.equal(talk.replyVerdict(t), undefined, t);
 });
 
-test('who counts as a member for a call card: the bot\'s own member record plus a live "still in the group" check', () => {
+test("plain members count only after the owner's /callok members, and only with standing", () => {
+  const chat = -100800;
+  const now = Date.now();
+  groupWith(chat, 'members');
+  assert.equal(talk.callApproversOf(chat), 'members');
+  const p = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: member.userId }, now)!;
+  assert.equal(p.approvers, 'members');
+  assert.equal(talk.membersMayApprove(p), true);
+  // No standing (a fresh or second account), an outsider, or the asker: nothing happens.
+  for (const who of [{ ...seasoned, hasStanding: false }, outsider, { ...member, hasStanding: true }]) {
+    assert.equal(talk.decideOutgoingCall(chat, p.id, who, true, now).kind, 'refused', JSON.stringify(who));
+  }
+  assert.equal(talk.findPendingCall(chat, p.id, now)?.id, p.id);
+  const d = talk.decideOutgoingCall(chat, p.id, seasoned, true, now);
+  assert.equal(d.kind, 'approved');
+  assert.equal(d.kind === 'approved' && talk.admitCall(chat, { user_id: 555104, direction: 'out', ticket: d.ticket }, now)?.outgoing?.approvedBy, 'Dmark (@dmark)', 'the transcript names who OK\'d it');
+  // The owner and managers still can.
+  const q = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: member.userId }, now)!;
+  assert.equal(talk.decideOutgoingCall(chat, q.id, approver, true, now).kind, 'approved');
+});
+
+test('switching back to managers applies at once, and a card posted under the managers rule stays managers-only', () => {
+  const chat = -100801;
+  const now = Date.now();
+  groupWith(chat, 'members');
+  const open = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: member.userId }, now)!;
+  state.setCallApprovers(chat, 'managers', 'William N (@WilliamN40)');
+  assert.equal(talk.callApproversOf(chat), 'managers');
+  assert.equal(talk.membersMayApprove(open), false);
+  assert.equal(talk.decideOutgoingCall(chat, open.id, seasoned, true, now).kind, 'refused', 'an open card follows the stricter current rule');
+  assert.equal(talk.decideOutgoingCall(chat, open.id, seasoned, false, now).kind, 'refused', 'nor can they cancel it');
+  const early = talk.requestOutgoingCall(chat, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: member.userId }, now)!;
+  assert.equal(early.approvers, 'managers');
+  state.setCallApprovers(chat, 'members', 'William N (@WilliamN40)');
+  assert.equal(talk.decideOutgoingCall(chat, early.id, seasoned, true, now).kind, 'refused', 'a card posted as managers-only stays so');
+  assert.equal(talk.decideOutgoingCall(chat, early.id, approver, true, now).kind, 'approved');
+});
+
+test('group_settings (managers, runs) cannot widen who OKs calls: only setCallApprovers, behind the owner\'s /callok', () => {
+  const chat = -100802;
+  groupWith(chat, 'managers');
+  state.updateGroupSettings(chat, { callApprovers: 'members' } as never);
+  assert.equal(talk.callApproversOf(chat), 'managers');
+  assert.equal(state.getGroup(chat)?.callApprovers, undefined);
+  assert.equal(talk.callApproversOf(-100803), 'managers', 'a group the bot does not know is managers-only');
+});
+
+test('standing in the group: in the bot\'s own member record for 3+ days with 20+ messages, plus a live "still in the group" check', () => {
   const chat = -100796;
-  const dir = path.join(dataDir, 'groups', `group_${Math.abs(chat)}`);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'members.json'), JSON.stringify({ '2002': { name: 'Steven', username: 'steven', firstSeen: '2026-12-01', lastSeen: '2026-12-02', messages: 5 } }));
-  assert.equal(talk.knownMember(chat, 2002), true);
-  assert.equal(talk.knownMember(chat, 4004), false, 'someone who never wrote in the group (e.g. only pressed a button)');
-  assert.equal(talk.knownMember(chat, 0), false);
-  assert.equal(talk.knownMember(chat - 1, 2002), false, 'another group\'s member record does not count');
+  const now = Date.now();
+  groupWith(chat, 'members', {
+    '2002': { firstSeen: dayOffset(now, 6), messages: 400 },
+    '2005': { firstSeen: dayOffset(now, 3), messages: talk.MEMBER_MIN_MESSAGES },
+    '2006': { firstSeen: dayOffset(now, 2), messages: 400 },
+    '2007': { firstSeen: dayOffset(now, 30), messages: talk.MEMBER_MIN_MESSAGES - 1 },
+    '2008': { firstSeen: 'garbage', messages: 400 },
+  });
+  assert.equal(talk.memberHasStanding(chat, 2002, now), true);
+  assert.equal(talk.memberHasStanding(chat, 2005, now), true, 'exactly at both limits');
+  assert.equal(talk.memberHasStanding(chat, 2006, now), false, 'joined too recently');
+  assert.equal(talk.memberHasStanding(chat, 2007, now), false, 'too few messages (a second account that wrote once)');
+  assert.equal(talk.memberHasStanding(chat, 2008, now), false, 'unreadable record fails closed');
+  assert.equal(talk.memberHasStanding(chat, 4004, now), false, 'someone who never wrote in the group (e.g. only pressed a button)');
+  assert.equal(talk.memberHasStanding(chat, 0, now), false);
+  assert.equal(talk.memberHasStanding(chat - 100, 2002, now), false, 'another group\'s member record does not count');
   for (const status of ['creator', 'administrator', 'member']) assert.equal(talk.inGroupStatus({ status }), true, status);
   assert.equal(talk.inGroupStatus({ status: 'restricted', is_member: true }), true);
   for (const m of [{ status: 'restricted', is_member: false }, { status: 'left' }, { status: 'kicked' }, undefined]) assert.equal(talk.inGroupStatus(m), false, JSON.stringify(m));
 });
 
-test('the call card says any other member can OK it, never the asker', () => {
-  const p = talk.requestOutgoingCall(-100797, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: 2002 })!;
-  const card = talk.renderPendingCall(p);
-  assert.match(card, /Needs an OK from another member of this group/);
+test('the call card says who may OK it, and never the asker', () => {
+  const plain = talk.requestOutgoingCall(-100797, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: 2002 })!;
+  const card = talk.renderPendingCall(plain);
+  assert.match(card, /Needs an OK from the owner or a manager/);
   assert.match(card, /The person who asked cannot OK it themselves/);
-  assert.doesNotMatch(card, /owner or a manager/);
+  groupWith(-100804, 'members');
+  const wide = talk.requestOutgoingCall(-100804, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: 2002 })!;
+  assert.match(talk.renderPendingCall(wide), /another member of this group \(in it for 3\+ days with 20\+ messages\)/);
 });

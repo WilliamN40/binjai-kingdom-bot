@@ -317,6 +317,13 @@ export function memberName(chatId: number, userId: number): string {
   return member.username ? `${member.name} (@${member.username})` : member.name;
 }
 
+/** When a member was first seen writing in the group (local day) and how many messages they wrote. */
+export function memberHistory(chatId: number, userId: number): { firstSeen: string; messages: number } | undefined {
+  const member = loadMembers(chatId)[String(userId)];
+  if (!member) return undefined;
+  return { firstSeen: member.firstSeen, messages: member.messages };
+}
+
 function membersPath(chatId: number): string {
   return path.join(groupDir(chatId), 'members.json');
 }

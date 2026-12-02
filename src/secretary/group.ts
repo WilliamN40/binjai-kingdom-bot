@@ -84,6 +84,7 @@ import {
   removeGroup,
   sandboxUidFor,
   setAnswerTopic,
+  setCallApprovers,
   setGroupEffort,
   setGroupModel,
   setWelcome,
@@ -115,9 +116,13 @@ import {
 import { detectTrigger } from './trigger.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
 import {
+  MEMBER_MIN_DAYS,
+  MEMBER_MIN_MESSAGES,
+  callApproversOf,
   decideOutgoingCall,
   inGroupStatus,
-  knownMember,
+  memberHasStanding,
+  membersMayApprove,
   pendingCallByMessage,
   placeOutgoingCall,
   renderPendingCall,
@@ -194,6 +199,7 @@ export const GROUP_COMMANDS = [
   { command: 'manager', description: 'Owner: /manager add|remove @username (managers can change settings)' },
   { command: 'deploy', description: 'Owner: deploy a new version of the bot (/deploy [branch], then confirm)' },
   { command: 'autodeploy', description: 'Owner: let the bot deploy its own merged PRs (/autodeploy on|off)' },
+  { command: 'callok', description: 'Owner: who may OK phone_talk call cards (/callok managers|members)' },
   { command: 'version', description: 'Which version of the bot is running' },
   { command: 'machine', description: "Status of this group's own machine; /machine reset rebuilds it" },
   { command: 'secret', description: 'List secrets, or add a key: /secret NAME value (owner/managers; best in DM)' },
@@ -817,18 +823,25 @@ async function applyCallDecision(api: Api, chatId: number, decision: CallDecisio
 }
 
 /**
- * Whether this user counts as a member for a call card: the owner or a manager, or someone in the
- * bot's own member record who getChatMember says is still in the group. Bots never count; if
+ * Who is answering a call card, from their Telegram id only. isApprover = the owner or a manager
+ * (canManage), as always. hasStanding is looked up only when this card and the group's current
+ * rule both allow plain members (the owner's /callok members): someone with standing in the bot's
+ * own member record whom getChatMember reports as still in the group. Bots never count; if
  * Telegram cannot be asked, a plain member does not count (fail closed).
  */
-async function mayAnswerCallCard(api: Api, group: GroupState, user: { id: number; is_bot?: boolean }): Promise<boolean> {
-  if (user.is_bot) return false;
-  if (canManage(group, user.id)) return true;
-  if (!knownMember(group.chatId, user.id)) return false;
+async function callCardRights(
+  api: Api,
+  group: GroupState,
+  pending: PendingCall,
+  user: { id: number; is_bot?: boolean },
+): Promise<{ isApprover: boolean; hasStanding: boolean }> {
+  if (user.is_bot) return { isApprover: false, hasStanding: false };
+  const isApprover = canManage(group, user.id);
+  if (isApprover || !membersMayApprove(pending) || !memberHasStanding(group.chatId, user.id)) return { isApprover, hasStanding: false };
   try {
-    return inGroupStatus((await api.getChatMember(group.chatId, user.id)) as { status?: string; is_member?: boolean });
+    return { isApprover, hasStanding: inGroupStatus((await api.getChatMember(group.chatId, user.id)) as { status?: string; is_member?: boolean }) };
   } catch {
-    return false;
+    return { isApprover, hasStanding: false };
   }
 }
 
@@ -849,8 +862,8 @@ async function handleCallApprovalCallback(ctx: Context): Promise<void> {
     return void (await answer('This card was changed since it was posted. Nothing was approved.', true));
   }
   const who = senderLabel({ id: query.from.id, name: [query.from.first_name, query.from.last_name].filter(Boolean).join(' '), username: query.from.username });
-  const isMember = await mayAnswerCallCard(ctx.api, group, query.from);
-  const decision = decideOutgoingCall(chatId, pending.id, { userId: query.from.id, label: who, isMember }, m[2] === 'ok');
+  const rights = await callCardRights(ctx.api, group, pending, query.from);
+  const decision = decideOutgoingCall(chatId, pending.id, { userId: query.from.id, label: who, ...rights }, m[2] === 'ok');
   if (decision.kind === 'refused') return void (await answer(decision.why, true));
   await answer(decision.kind === 'approved' ? 'Approved: one call.' : 'Cancelled.');
   void applyCallDecision(ctx.api, chatId, decision, who);
@@ -869,8 +882,8 @@ async function handleCallApprovalReply(ctx: Context, group: GroupState, msg: Mes
   const flat = (t: string) => t.replace(/\s+/g, ' ').trim();
   if (verdict === 'ok' && flat(repliedTo.text ?? '') !== flat(renderPendingCall(pending))) return true;
   const who = senderLabel(senderOf(msg));
-  const isMember = await mayAnswerCallCard(ctx.api, group, msg.from);
-  const decision = decideOutgoingCall(group.chatId, pending.id, { userId: msg.from.id, label: who, isMember }, verdict === 'ok');
+  const rights = await callCardRights(ctx.api, group, pending, msg.from);
+  const decision = decideOutgoingCall(group.chatId, pending.id, { userId: msg.from.id, label: who, ...rights }, verdict === 'ok');
   if (decision.kind !== 'refused') void applyCallDecision(ctx.api, group.chatId, decision, who);
   return true;
 }
@@ -2905,6 +2918,36 @@ async function handleGroupCommand(
         return;
       }
       await say(describeAutoDeploy());
+      return;
+    }
+
+    case 'callok': {
+      const wanted = args.trim().toLowerCase();
+      const mode = wanted === 'members' || wanted === 'member' ? 'members' : wanted === 'managers' || wanted === 'manager' ? 'managers' : undefined;
+      if (mode) {
+        // Widening who can authorize a call is the owner's own decision, by Telegram id only:
+        // never a manager, a hook, a run or anything in the workspace.
+        if (!isOwner(msg.from?.id)) {
+          await say("Only the bot's owner can change who may OK call cards.");
+          return;
+        }
+        setCallApprovers(chatId, mode, senderLabel(senderOf(msg)));
+        console.log(`[Talk] ${chatId}: call cards now OK'd by ${mode} (set by ${msg.from?.id})`);
+        await say(
+          mode === 'members'
+            ? `🟨 Call cards (phone_talk) can now be OK'd by the owner, a manager, or any other member who has been in this group for ${MEMBER_MIN_DAYS}+ days with ${MEMBER_MIN_MESSAGES}+ messages and is still in it. The asker can never OK their own call, one OK = one call, and the transcript names who OK'd it. /callok managers switches back at once, open cards included.`
+            : '🟩 Call cards (phone_talk) can only be OK\'d by the owner or a manager again (the asker never their own). This applies to cards already waiting too.',
+        );
+        return;
+      }
+      const g = getGroup(chatId);
+      await say(
+        (callApproversOf(chatId) === 'members'
+          ? `Call cards (phone_talk) can be OK'd by the owner, a manager, or another member with ${MEMBER_MIN_DAYS}+ days and ${MEMBER_MIN_MESSAGES}+ messages in this group.`
+          : 'Call cards (phone_talk) can be OK\'d only by the owner or a manager (the default).') +
+          (g?.callApproversChangedBy ? ` Last changed by ${g.callApproversChangedBy}.` : '') +
+          '\nOwner: /callok members · /callok managers',
+      );
       return;
     }
 

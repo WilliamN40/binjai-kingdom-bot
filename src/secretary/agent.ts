@@ -58,7 +58,7 @@ import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { isErrorResponse, RunTrace } from './run-trace.js';
 import { RunInbox, userMessage, type SteerTarget } from './steering.js';
-import { cancelPendingCall, placeOutgoingCall, requestOutgoingCall, waitForCallDecision, type PendingCall } from './talk.js';
+import { callApproversOf, cancelPendingCall, placeOutgoingCall, requestOutgoingCall, waitForCallDecision, type PendingCall } from './talk.js';
 import {
   approverOf,
   describeStatus,
@@ -1300,16 +1300,21 @@ function secretaryTools(params: AskParams) {
     }
 
     // Outgoing live talk on the group's Telegram account: the bot issues the call's ticket itself
-    // (talk.ts), so the machine cannot invent an outgoing call or its purpose, and only after
-    // another member of the group said OK on the call's card (one OK = one call).
+    // (talk.ts), so the machine cannot invent an outgoing call or its purpose, and only after the
+    // owner or a manager (or, only if the owner switched /callok members on, another member with
+    // standing) said OK on the call's card (one OK = one call; never the asker's own OK).
     if (sandboxEnabled() && config.TALK_ENABLED && params.askerId !== undefined && !params.scheduled && params.showCallApproval) {
       const askerLabel = params.asker;
       const askerId = params.askerId;
       const showCallApproval = params.showCallApproval;
+      const whoOks =
+        callApproversOf(chatId) === 'members'
+          ? 'the owner, a manager or another member with standing in the group (the owner switched /callok members on)'
+          : 'the owner or a manager';
       tools.push(
         tool(
           'phone_talk',
-          'Call a person from the group\'s Telegram account and hold a live conversation for the asker (e.g. "call Steven to ask where we eat and tell me"). Confirm the opening line and the person with the asker first. Every call needs an OK from another member of the group: this posts a card with the callee, opening and purpose and waits up to 2 minutes for the OK (the asker can never OK their own request, even the owner or a manager; any other member can). Same rules as tg calls: only people who wrote to the account first, one call per person per day, needs TG_MODE reply. Returns the transcript (also posted in the group): then reply with just the answer in one line. If the OK has not come yet, the bot places the call by itself once it comes (within 3 hours): tell the asker that in one line and never request the same call again.',
+          `Call a person from the group's Telegram account and hold a live conversation for the asker (e.g. "call Steven to ask where we eat and tell me"). Confirm the opening line and the person with the asker first. Every call needs an OK from ${whoOks}: this posts a card with the callee, opening and purpose and waits up to 2 minutes for the OK (the asker can never OK their own request, even the owner or a manager). Same rules as tg calls: only people who wrote to the account first, one call per person per day, needs TG_MODE reply. Returns the transcript (also posted in the group): then reply with just the answer in one line. If the OK has not come yet, the bot places the call by itself once it comes (within 3 hours): tell the asker that in one line and never request the same call again.`,
           {
             person: z.string().min(2).max(80).describe('@username, chat id or name as tg knows it'),
             opening: z.string().min(5).max(400).describe('First thing said when they pick up: who is calling, for whom, the question'),
@@ -1317,7 +1322,7 @@ function secretaryTools(params: AskParams) {
           },
           async ({ person, opening, purpose }) => {
             const pending = requestOutgoingCall(chatId, { person, opening, purpose, asker: askerLabel, askerId, threadId: params.threadId });
-            if (!pending) return failed('Too many call requests are already waiting for an OK in this group. Ask the members to answer those cards first.');
+            if (!pending) return failed('Too many call requests are already waiting for an OK in this group. Ask whoever may OK them to answer those cards first.');
             try {
               await showCallApproval(pending);
             } catch (error) {
@@ -1327,7 +1332,7 @@ function secretaryTools(params: AskParams) {
             const decision = await waitForCallDecision(chatId, pending.id, 110_000);
             if (!decision.ticket) {
               if (decision.why === 'still waiting for an OK') {
-                return ok(`The call request card (${pending.id}) is posted and waits for an OK from another member of the group (not the asker). Nothing has been called. If someone approves within 3 hours, the bot places the call by itself and posts the transcript; tell the asker that in one line and do not request this call again.`);
+                return ok(`The call request card (${pending.id}) is posted and waits for an OK from ${whoOks}, never the asker. Nothing has been called. If someone approves within 3 hours, the bot places the call by itself and posts the transcript; tell the asker that in one line and do not request this call again.`);
               }
               return failed(`Not called: ${decision.why}`);
             }

@@ -1858,7 +1858,7 @@
                     <div class="feature-card" data-category="voice">
             <div class="feature-icon">☎️</div>
             <h3>Live Phone Talk</h3>
-            <p>Group members can call the group's Telegram account and talk with the bot: it answers after a few seconds, listens, transcribes on the server and replies by voice, then posts the transcript in the group. Others get a recorded voicemail instead. A member can also have the bot call someone and talk on a stated purpose (tool <code>phone_talk</code>): the bot first posts a card with the callee, opening line and purpose, and nothing is called until another member of the group taps OK on it (or replies "OK" to it) within 3 hours; the asker cannot OK their own request. One OK = one call. Only then does the bot issue a one-time ticket and takes the purpose, opening and asker from it, never from the group's machine, and posts that call's transcript too. No Claude login ever enters the group's machine.</p>
+            <p>Group members can call the group's Telegram account and talk with the bot: it answers after a few seconds, listens, transcribes on the server and replies by voice, then posts the transcript in the group. Others get a recorded voicemail instead. A member can also have the bot call someone and talk on a stated purpose (tool <code>phone_talk</code>): the bot first posts a card with the callee, opening line and purpose, and nothing is called until the owner or a manager taps OK on it (or replies "OK" to it) within 3 hours; the asker can never OK their own request. The owner alone can widen this per group with <code>/callok members</code>: then another member who has been in the group for 3+ days with 20+ messages and is still in it may OK too (<code>/callok managers</code> switches back at once, open cards included). One OK = one call. Only then does the bot issue a one-time ticket and takes the purpose, opening and asker from it, never from the group's machine, and posts that call's transcript too. No Claude login ever enters the group's machine.</p>
           </div>
 <div class="feature-card" data-category="core">
             <div class="feature-icon">📞</div>
@@ -2108,6 +2108,10 @@
             <div class="command-row">
               <code class="command-code">/autodeploy [on|off]</code>
               <span class="command-desc">Owner: let the bot deploy pull requests it merged, after the server's own tests, dry start and health check with automatic rollback (off by default; no argument shows the status)</span>
+            </div>
+            <div class="command-row">
+              <code class="command-code">/callok [managers|members]</code>
+              <span class="command-desc">Owner: who may OK the bot's outgoing call cards (phone_talk). Default: only the owner or a manager. <code>members</code> also lets another member with 3+ days and 20+ messages in the group OK; never the asker (no argument shows the status)</span>
             </div>
             <div class="command-row">
               <code class="command-code">/version</code>
