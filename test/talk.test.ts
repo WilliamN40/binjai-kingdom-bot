@@ -34,3 +34,12 @@ test('the bot decides who may talk: known members only, within its own daily lim
   assert.equal(talk.allowCall(chat, 0), undefined);
   assert.equal(talk.allowCall(chat, Number.NaN), undefined);
 });
+
+test('an outgoing call keeps the bot on its purpose and lets incoming-only rules relax for the callee', () => {
+  const p = talk.talkSystemPrompt({ title: 'Mahoyo' }, 'Steven', { purpose: 'ask where to eat tonight, for William', asker: 'William', opening: 'Halo Steven, William mau tanya, makan di mana?' });
+  assert.match(p, /You called Steven on behalf of the group \(asked by William\)/);
+  assert.match(p, /ask where to eat tonight, for William/);
+  assert.match(p, /\[END\]/);
+  assert.equal(talk.allowCall(-100778, 999001, Date.now(), true), 'user 999001', 'outgoing: someone outside the record may be the callee');
+  assert.equal(talk.allowCall(-100778, 999001), undefined, 'incoming: not without the record');
+});
