@@ -122,6 +122,10 @@ const envSchema = z.object({
   // Which Sats4AI call services may be paid for: voice_bridge (cheapest: the bot talks),
   // place_call (one-way message), ai_call (Sats4AI's agent talks)
   CALL_ALLOWED_SERVICES: z.string().default('voice_bridge'),
+  // Paid calls to one number: Sats4AI caps calls per number (about 3 an hour) and keeps the money
+  // of calls it flags as repeated; this keeps the group well below that.
+  CALL_PER_NUMBER_HOUR: z.string().default('2').transform(toInt),
+  CALL_PER_NUMBER_DAY: z.string().default('4').transform(toInt),
   // Lightning address unused call time is refunded to (e.g. the ln.bot wallet's own address)
   PAY_REFUND_ADDRESS: z.string().optional(),
   // Phone numbers that may be called, as E.164 prefixes ("+65,+62"); "*" allows any

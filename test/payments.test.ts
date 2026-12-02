@@ -127,6 +127,8 @@ function deps(f: Fake, mode: 'off' | 'mock' | 'live', over: Partial<pay.PaymentS
       maxSeconds: 30,
       prefixes: ['+65', '+62'],
       services: ['voice_bridge'],
+      perNumberHour: 2,
+      perNumberDay: 4,
       ...over,
     },
     now: () => now,
@@ -403,4 +405,24 @@ test('only the owner can let someone pay; that person can then pay, and the owne
   assert.throws(() => pay.revokeApprover(-100, 5, 5, owner), /Only the bot's owner/);
   assert.equal(pay.revokeApprover(-100, 5, 1, owner), true);
   assert.equal(pay.approverOf(-100, 5), undefined);
+});
+
+
+test('at most 2 paid calls per number an hour (and 4 a day), whoever paid', async () => {
+  const f = makeFake();
+  const d = deps(f, 'mock');
+  const r = await pay.requestPayment(input(), d);
+  // Two earlier calls to this number in the last hour (15 and 30 minutes ago), paid by someone's own wallet.
+  const file = path.join(dataDir, 'payments.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const first = saved.requests[0];
+  saved.requests = [
+    { ...first, id: 'aaaaaaa1', status: 'paid_external', decidedAt: now - 15 * 60_000 },
+    { ...first, id: 'aaaaaaa2', status: 'paid_external', decidedAt: now - 30 * 60_000 },
+  ];
+  fs.writeFileSync(file, JSON.stringify(saved));
+  pay.resetPaymentsForTest();
+  await assert.rejects(pay.requestPayment(input(), d), /already called 2 time\(s\) in the last hour \(limit 2 an hour, 4 a day\)/);
+  await pay.requestPayment(input('+6598765432'), d); // other numbers are fine
+  assert.ok(r.id);
 });

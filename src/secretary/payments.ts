@@ -172,6 +172,9 @@ export interface PaymentSettings {
   maxSeconds: number;
   prefixes: string[];
   services: PayService[];
+  /** Paid calls to one number per rolling hour and day (requests that were not cancelled, failed or expired). */
+  perNumberHour: number;
+  perNumberDay: number;
   /** Lightning address unused call time is refunded to (the wallet's own), if set. */
   refundAddress?: string;
 }
@@ -193,6 +196,8 @@ export function paymentSettings(): PaymentSettings {
     monthlyLimit: limit(config.PAY_MONTHLY_LIMIT_SATS),
     maxFee: limit(config.PAY_MAX_FEE_SATS),
     maxSeconds: limit(config.CALL_MAX_SECONDS),
+    perNumberHour: limit(config.CALL_PER_NUMBER_HOUR),
+    perNumberDay: limit(config.CALL_PER_NUMBER_DAY),
     prefixes: config.CALL_ALLOWED_PREFIXES.split(',').map((p) => p.trim()).filter(Boolean),
     services,
     refundAddress: refund && /^[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(refund) ? refund : undefined,
@@ -380,6 +385,16 @@ export async function requestPayment(input: PaymentInput, deps: PaymentDeps = pa
   const same = load().filter((r) => r.chatId === input.chatId && r.phone === phone);
   const open = same.find((r) => r.status === 'awaiting' || r.status === 'paying');
   if (open) throw new Error(`A payment for a call to ${phone} is already waiting (#${open.id}). Use that one, or cancel it first.`);
+  const counted = same.filter((r) => ['paid', 'paid_external', 'unknown', 'mock_paid'].includes(r.status));
+  const inHour = counted.filter((r) => now - (r.decidedAt ?? r.createdAt) < 3_600_000).length;
+  const inDay = counted.filter((r) => now - (r.decidedAt ?? r.createdAt) < DAY).length;
+  if (inHour >= s.perNumberHour || inDay >= s.perNumberDay) {
+    throw new Error(
+      `${phone} was already called ${inHour >= s.perNumberHour ? `${inHour} time(s) in the last hour` : `${inDay} time(s) today`} ` +
+        `(limit ${s.perNumberHour} an hour, ${s.perNumberDay} a day). Sats4AI caps calls per number and keeps the money of calls it ` +
+        'flags as repeated, and repeated calls are harassment territory. Offer a group reminder instead.',
+    );
+  }
   const recent = same.find((r) => ['paid', 'paid_external', 'unknown'].includes(r.status) && now - (r.decidedAt ?? r.createdAt) < 10 * 60_000);
   if (recent) throw new Error(`A call to ${phone} was paid ${Math.round((now - (recent.decidedAt ?? recent.createdAt)) / 60_000)} min ago (#${recent.id}); not paying again so soon.`);
 
@@ -664,7 +679,7 @@ export async function walletSummary(chatId: number, deps: PaymentDeps = paymentD
   }
   lines.push(
     `Spent from the wallet: ${walletSpent(now, DAY, s.maxFee)} / ${s.dailyLimit} sats today (24 h), ${walletSpent(now, 30 * DAY, s.maxFee)} / ${s.monthlyLimit} this month (30 days)`,
-    `Limits: ${s.maxPerPayment} sats per payment, fee ≤ ${s.maxFee}, calls ≤ ${s.maxSeconds} s, only ${s.services.join(', ') || 'no'} calls, numbers ${s.prefixes.join(', ')}`,
+    `Limits: ${s.maxPerPayment} sats per payment, fee ≤ ${s.maxFee}, calls ≤ ${s.maxSeconds} s, ≤ ${s.perNumberHour}/hour and ${s.perNumberDay}/day per number, only ${s.services.join(', ') || 'no'} calls, numbers ${s.prefixes.join(', ')}`,
     `Unused call time is refunded to: ${s.refundAddress ?? 'not set (PAY_REFUND_ADDRESS); Sats4AI gives a refund link at the end of each call'}`,
   );
   const allowed = listApprovers(chatId);
