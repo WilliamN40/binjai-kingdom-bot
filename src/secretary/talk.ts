@@ -586,21 +586,57 @@ function isKnownMember(chatId: number, userId: number): boolean {
   return Number.isSafeInteger(userId) && userId > 0 && memberName(chatId, userId) !== `user ${userId}`;
 }
 
-async function postInAnswerTopic(api: Api, group: GroupState, text: string): Promise<Message> {
+async function postInAnswerTopic(api: Api, group: GroupState, text: string, replyTo?: number): Promise<Message> {
   const moved = quietRedirect(group, group.answerTopic ?? undefined);
   const threadId = moved ? moved.threadId : (group.answerTopic ?? undefined);
-  return api.sendMessage(group.chatId, text, { ...(threadId !== undefined ? { message_thread_id: threadId } : {}), link_preview_options: { is_disabled: true } });
+  return api.sendMessage(group.chatId, text, {
+    ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+    ...(replyTo !== undefined ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
+    link_preview_options: { is_disabled: true },
+  });
+}
+
+/** Most messages one call's transcript may take (a 10-minute call fits in about four). */
+const TRANSCRIPT_PARTS = 6;
+
+/**
+ * A call's transcript as Telegram messages: the header, then the turns, split at line ends so
+ * no message passes `max` characters (Telegram's limit is 4096). It was one message clipped at
+ * 3500 characters, which cut long calls off mid-name (Steven, 3 Dec). Past TRANSCRIPT_PARTS
+ * messages the rest is left out, and the last one says how many lines.
+ */
+export function transcriptParts(head: string, lines: string[], max = 3800): string[] {
+  const parts: string[] = [];
+  let current = `${head}\n\n`;
+  const all = lines.length ? lines : ['(nothing was said)'];
+  for (let i = 0; i < all.length; i++) {
+    const line = all[i].length > max - 200 ? `${all[i].slice(0, max - 201)}…` : all[i];
+    if (current.length + line.length + 1 > max) {
+      if (parts.length === TRANSCRIPT_PARTS - 1) {
+        parts.push(`${current.trimEnd()}\n(${all.length - i} more line(s) left out)`);
+        return parts;
+      }
+      parts.push(current.trimEnd());
+      current = '(call transcript, continued)\n';
+    }
+    current += `${line}\n`;
+  }
+  parts.push(current.trimEnd());
+  return parts;
 }
 
 async function postTranscript(api: Api, group: GroupState, call: Call, seconds: number, reason: string, onPosted?: CallRecordHandler): Promise<void> {
   const m = Math.floor(seconds / 60);
-  const body = call.lines.join('\n').slice(0, 3500) || '(nothing was said)';
   const head = call.outgoing
     ? `Call to ${call.who} (Telegram id ${call.userId}) for ${call.outgoing.asker || 'the group'}${call.outgoing.approvedBy ? `, OK by ${call.outgoing.approvedBy}` : ''}`
     : `Call with ${call.who}`;
   const purpose = call.outgoing ? `\nPurpose: ${call.outgoing.purpose}` : '';
-  const text = `📞 ${head} (${m ? `${m}m ` : ''}${seconds % 60}s, ${reason}; their words via speech-to-text, may contain errors)${purpose}\n\n${body}`;
-  const sent = await postInAnswerTopic(api, group, text);
+  const header = `📞 ${head} (${m ? `${m}m ` : ''}${seconds % 60}s, ${reason}; their words via speech-to-text, may contain errors)${purpose}`;
+  const [first, ...rest] = transcriptParts(header, call.lines);
+  const sent = await postInAnswerTopic(api, group, first);
+  for (const part of rest) await postInAnswerTopic(api, group, part, sent.message_id);
+  // The group's history keeps the whole call under the first message.
+  const text = `${header}\n\n${call.lines.join('\n') || '(nothing was said)'}`;
   onPosted?.(group, sent, text, {
     kind: 'call',
     who: call.who,

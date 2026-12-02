@@ -395,3 +395,20 @@ test('the call prompt tells the bot to set its tone with words and punctuation (
   assert.match(p, /takes its tone from your words and punctuation/);
   assert.match(p, /match the caller and the moment/);
 });
+
+test('a long call transcript is split at line ends into several messages, never cut mid-line (Steven, 3 Dec)', () => {
+  const head = '📞 Call with Steven (3m 28s, hung up; their words via speech-to-text, may contain errors)';
+  const lines = Array.from({ length: 40 }, (_, i) => `🗣 Steven (@stevennoctavianus): turn ${i} ${'teng '.repeat(30).trim()}`);
+  const parts = talk.transcriptParts(head, lines);
+  assert.ok(parts.length > 1);
+  assert.ok(parts.every((p: string) => p.length <= 3800));
+  assert.ok(parts[0].startsWith(head));
+  assert.ok(parts.slice(1).every((p: string) => p.startsWith('(call transcript, continued)')));
+  const joined = parts.join('\n');
+  for (const line of lines) assert.ok(joined.includes(line), 'every turn is posted whole');
+  assert.deepEqual(talk.transcriptParts(head, ['🗣 Steven: Halo?']), [`${head}\n\n🗣 Steven: Halo?`], 'a short call stays one message');
+  assert.match(talk.transcriptParts(head, [])[0], /nothing was said/);
+  const huge = talk.transcriptParts(head, Array.from({ length: 400 }, (_, i) => `line ${i} ${'x'.repeat(200)}`));
+  assert.equal(huge.length, 6);
+  assert.match(huge[5], /more line\(s\) left out\)$/);
+});
