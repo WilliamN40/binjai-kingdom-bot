@@ -578,7 +578,7 @@ export function describeAutoDeploy(now = new Date()): string {
   }
   lines.push(
     '',
-    'When on, I may deploy a pull request I merged into main, but only if: it is newer than what runs, it does not touch Dockerfile, docker-compose, package files, sandbox/, deploy/ or the payment and review code, CI on GitHub (if any) passed, Claude's safety review (reading the whole new code) approves every new commit, and the server itself passes the full test suite and a dry start of the new code. If the review is not sure or finds a problem, the owner gets a card: deploy anyway, ask me to fix it, or keep it out. If the new version does not come up healthy, the server rolls back and auto-deploy turns itself off.',
+    'When on, I may deploy a pull request I merged into main, but only if: it is newer than what runs, it does not touch Dockerfile, docker-compose, package files, sandbox/, deploy/ or the payment and review code, CI on GitHub (if any) passed, the Claude safety review (reading the whole new code) approves every new commit, and the server itself passes the full test suite and a dry start of the new code. If the review is not sure or finds a problem, the owner gets a card: deploy anyway, ask me to fix it, or keep it out. If the new version does not come up healthy, the server rolls back and auto-deploy turns itself off.',
     'Owner: /autodeploy on (reports go to the topic you send it in) · /autodeploy off',
   );
   return lines.join('\n');
