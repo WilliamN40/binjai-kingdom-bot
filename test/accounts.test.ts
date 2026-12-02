@@ -237,3 +237,16 @@ test('plan labels: /usage shows which account is Pro or Max; a new token clears 
   fs.rmSync(path.join(dataDir, 'claude-accounts.json'), { force: true });
   fs.rmSync(path.join(dataDir, 'claude-account-plans.json'), { force: true });
 });
+
+test('plan seed: fills unlabelled accounts once, keeps /secret labels, does not come back after clearing', () => {
+  fs.rmSync(path.join(dataDir, 'claude-account-plans.json'), { force: true });
+  fs.rmSync(path.join(dataDir, 'claude-account-plans.seeded'), { force: true });
+  accounts.setAccountPlan(2, 'Max 20x');
+  const seed = { id: 't1', plans: { 1: 'max', 2: 'Max', 3: 'pro' } };
+  assert.deepEqual(accounts.seedAccountPlans(seed), [1, 3]);
+  assert.deepEqual(accounts.accountPlans(), { 1: 'Max', 2: 'Max 20x', 3: 'Pro' });
+  accounts.setAccountPlan(3, undefined);
+  assert.deepEqual(accounts.seedAccountPlans(seed), [], 'the same seed runs once');
+  assert.equal(accounts.accountPlans()[3], undefined, 'a cleared label stays cleared');
+  assert.deepEqual(Object.keys(accounts.PLAN_SEED.plans).map(Number), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+});

@@ -12,6 +12,7 @@ import { sandboxEnabled } from './secretary/sandbox.js';
 import { startDigests, stopDigests } from './secretary/digest.js';
 import { startBackups, stopBackups } from './secretary/backup.js';
 import { markStarted } from './secretary/deploy.js';
+import { seedAccountPlans } from './secretary/accounts.js';
 
 // Telegram remembers the update types of whoever configured the bot last, so
 // ask for ours explicitly. edited_message is needed to record edits, and
@@ -41,6 +42,14 @@ async function main() {
     await createBot();
     console.log('SELF-CHECK OK');
     process.exit(0);
+  }
+
+  // Plan labels the owner gave in chat (once; labels set with /secret are kept).
+  try {
+    const seeded = seedAccountPlans();
+    if (seeded.length) console.log(`🏷️ Plan labels set for account(s) ${seeded.join(', ')}`);
+  } catch (error) {
+    console.warn('⚠️ Could not seed plan labels:', (error as Error).message);
   }
 
   // Prevent system sleep on macOS
