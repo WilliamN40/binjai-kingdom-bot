@@ -129,6 +129,40 @@ export function setAccountPlan(index: number, plan: string | undefined): string 
   return label;
 }
 
+/**
+ * The owner's plan labels, given in chat instead of ten /secret CLAUDE_PLAN_<n> messages
+ * (William, 2 Dec 2026, msg 33784: accounts 1 and 2 are Max, 3 to 10 are Pro).
+ */
+export const PLAN_SEED: { id: string; plans: Record<number, string> } = {
+  id: '2026-12-02-william',
+  plans: { 1: 'Max', 2: 'Max', 3: 'Pro', 4: 'Pro', 5: 'Pro', 6: 'Pro', 7: 'Pro', 8: 'Pro', 9: 'Pro', 10: 'Pro' },
+};
+
+/**
+ * Applies a plan seed once: fills in accounts that have no label yet, never overwrites one set
+ * with /secret, and remembers the seed's id so a label cleared later is not brought back.
+ * Returns the accounts it labelled.
+ */
+export function seedAccountPlans(seed = PLAN_SEED): number[] {
+  const marker = path.join(config.DATA_DIR, 'claude-account-plans.seeded');
+  let done: string[] = [];
+  try {
+    done = fs.readFileSync(marker, 'utf8').split('\n').filter(Boolean);
+  } catch {
+    // never seeded
+  }
+  if (done.includes(seed.id)) return [];
+  const plans = accountPlans();
+  const added = Object.entries(seed.plans)
+    .map(([k, v]) => [Number(k), normalizePlan(v)] as const)
+    .filter(([index]) => !plans[index]);
+  for (const [index, label] of added) plans[index] = label;
+  fs.mkdirSync(config.DATA_DIR, { recursive: true });
+  if (added.length) atomicWriteFileSync(plansPath(), JSON.stringify(plans, null, 2), { mode: 0o600 });
+  fs.writeFileSync(marker, [...done, seed.id].join('\n') + '\n', { mode: 0o600 });
+  return added.map(([index]) => index);
+}
+
 /** Removes a token set from chat; the account falls back to its .env token, if any. */
 export function unsetAccountToken(index: number): boolean {
   const store = readStore();
