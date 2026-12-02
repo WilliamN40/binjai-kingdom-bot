@@ -8,11 +8,13 @@ FROM node:24-bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git python3 \
  && rm -rf /var/lib/apt/lists/*
+# Everything as the node user from the start: a `chown -R` after `COPY . .` rewrote all of
+# node_modules on every deploy (about a minute), even when the dependencies came from the cache.
 WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --no-audit --no-fund
-COPY . .
-RUN chown -R node:node /app
+RUN chown node:node /app
 USER node
 ENV HOME=/tmp
+COPY --chown=node:node package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY --chown=node:node . .
 CMD ["sh", "-c", "npm run typecheck && npm test && npm run build"]

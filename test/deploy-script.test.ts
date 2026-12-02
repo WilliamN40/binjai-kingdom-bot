@@ -44,7 +44,11 @@ case "$1" in
   build) exit 0 ;;
   run)
     if [[ "$*" == *--self-check* ]]; then [ -n "$FAKE_BOOT_FAIL" ] && { echo "Error: boom"; exit 1; }; echo "SELF-CHECK OK"; exit 0; fi
-    if [[ "$*" == *binjaibot-preflight-test:* ]]; then echo "tests ran"; exit "\${FAKE_TESTS_RC:-0}"; fi
+    if [[ "$*" == *binjaibot-preflight-test:* ]]; then
+      touch "$APP_DIR/tests-started"
+      [ -n "$FAKE_TESTS_SLEEP" ] && sleep "$FAKE_TESTS_SLEEP"
+      echo "tests ran"; exit "\${FAKE_TESTS_RC:-0}"
+    fi
     exit 0 ;;
   compose)
     if [ "$2" = "up" ] && healthy; then
@@ -57,6 +61,12 @@ case "$1" in
     cat > /dev/null
     label="$*"
     mode="\${FAKE_REVIEW:-approve}"
+    if [ "$mode" = "approve-after-tests-start" ]; then
+      # Approves only once the pre-flight tests have started: proves they run during the review.
+      for _ in $(seq 100); do [ -f "$APP_DIR/tests-started" ] && break; sleep 0.1; done
+      [ -f "$APP_DIR/tests-started" ] || { echo "REVIEW-UNSURE tests never started during the review"; exit 2; }
+      mode=approve
+    fi
     if [ "$mode" = "reject-commit" ]; then
       case "$label" in *"the span of"*) mode=approve ;; *) mode=reject ;; esac
     fi
@@ -213,7 +223,7 @@ test('host: failing pre-flight tests or dry boot leave the running bot untouched
   assert.equal(tests.settings.enabled, false);
   assert.match(tests.settings.pausedReason, /pre-flight tests/);
   assert.deepEqual(tests.bad, [c2]);
-  assert.match(tests.calls, /run --rm --network none .*binjaibot-preflight-test/, 'tests run without network');
+  assert.match(tests.calls, /run --rm --name binjaibot-pf-\w+-test --network none .*binjaibot-preflight-test/, 'tests run without network');
 
   const boot = deploy(setup(auto(c2)).app, { FAKE_BOOT_FAIL: '1', FAKE_HEALTHY: `${base} ${c2}` });
   assert.equal(boot.result.stage, 'the dry boot');
@@ -315,6 +325,29 @@ test('host: a commit rejected on its own is cleared when the span review (net ch
   const cache = JSON.parse(fs.readFileSync(path.join(app, 'review-state', 'reviews.json'), 'utf8'));
   assert.equal(cache[c2].verdict, 'span');
   assert.equal(cache[c2b].verdict, 'approve');
+});
+
+test('host: the pre-flight tests run while Claude reviews; the dry boot (real .env) waits for the approval', { skip }, () => {
+  const { app } = setup(auto(c2));
+  const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2}`, FAKE_REVIEW: 'approve-after-tests-start' });
+  assert.equal(r.result.ok, true, `the review answers only once the tests have started: ${r.result.message}`);
+  assert.ok(r.calls.lastIndexOf('--review-deploy') < r.calls.indexOf('--self-check'), 'the dry boot comes after the review');
+  assert.match(r.calls, /compose -f \S+\.boot\.yml -p binjaibot-pf-boot build -q/, 'images are built with the cached builder');
+  assert.equal(fs.readdirSync(root).filter((f) => f.startsWith('binjaibot-preflight.')).length, 0, 'pre-flight files cleaned up');
+});
+
+test('host: a rejection stops the pre-flight that runs beside the review (nothing left running)', { skip }, () => {
+  const { app } = setup(auto(c2));
+  const started = Date.now();
+  const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2}`, FAKE_REVIEW: 'reject', FAKE_TESTS_SLEEP: '30' });
+  assert.ok(Date.now() - started < 20_000, 'did not wait for the 30 s tests');
+  assert.equal(r.result.refused, true);
+  assert.equal(r.result.review.outcome, 'reject');
+  assert.equal(r.head, base);
+  assert.doesNotMatch(r.calls, /--self-check|compose up/, 'no dry boot, no switch');
+  assert.match(r.calls, /rm -f binjaibot-pf-\w+-test binjaibot-pf-\w+-boot/, 'its containers are removed');
+  assert.deepEqual(r.bad, [], 'a refusal is not a failed commit');
+  assert.notEqual(r.settings.enabled, false, 'auto-deploy stays on');
 });
 
 test('host: a single rejected commit is not reviewed a second time as a "span" of itself', { skip }, () => {

@@ -235,6 +235,8 @@ fi
 
 # refuse <message>: a self-deploy the host's rules do not allow. Nothing was changed.
 refuse() {
+  # A pre-flight running beside the review is stopped (no-op before it started).
+  [ -z "${PF_PID:-}" ] || stop_preflight
   log "refused: $1"
   R_REFUSED=true
   R_ROLLED_BACK=false
@@ -308,39 +310,65 @@ PF=""
 R_DETAIL=""
 PF_TEST_IMAGE=""
 PF_BOOT_IMAGE=""
+PF_PID=""
+PF_STATUS=""
+PF_NAME=""
 cleanup_preflight() {
-  [ -n "$PF" ] && rm -rf "$PF" "$PF-test" "$PF.env"
+  [ -n "$PF" ] && rm -rf "$PF" "$PF-test" "$PF.env" "$PF.status" "$PF".*.yml
+  [ -n "$PF_NAME" ] && docker rm -f "$PF_NAME-test" "$PF_NAME-boot" >/dev/null 2>&1
   [ -n "$PF_TEST_IMAGE" ] && docker image rm -f "$PF_TEST_IMAGE" >/dev/null 2>&1
   [ -n "$PF_BOOT_IMAGE" ] && docker image rm -f "$PF_BOOT_IMAGE" >/dev/null 2>&1
   return 0
 }
 
+# build_image <context> <dockerfile> <tag> <name>: through compose's BuildKit builder when there is
+# one, which keeps a layer cache between deploys (the legacy `docker build` here re-ran apt-get and
+# npm ci every time, about two minutes); plain `docker build` otherwise.
+build_image() {
+  if docker compose version >/dev/null 2>&1; then
+    local yml="$PF.$4.yml"
+    printf 'services:\n  image:\n    build:\n      context: "%s"\n      dockerfile: "%s"\n    image: "%s"\n' "$1" "$2" "$3" > "$yml"
+    docker compose -f "$yml" -p "binjaibot-pf-$4" build -q
+  else
+    docker build -q -f "$2" -t "$3" "$1"
+  fi
+}
+
 # Typecheck, full tests and build of the exact commit, then a dry boot of its production image.
 # Runs beside the live bot, which keeps running untouched; nothing here can reach the network.
+# Runs in the background while Claude reviews the same commits (start_preflight); its failure
+# reason goes to $PF_STATUS for the main script.
 preflight() {
-  local short=${SHA:0:12}
-  PF=$(mktemp -d "$TMP_BASE/binjaibot-preflight.XXXXXX") || return 1
-  PF_TEST_IMAGE="binjaibot-preflight-test:$short"
-  PF_BOOT_IMAGE="binjaibot-preflight:$short"
   git_as_app archive "$SHA" | tar -x -C "$PF" || { R_STAGE="in the pre-flight (could not unpack the commit)"; return 1; }
   # The test image sees the whole tree (tests, sandbox scripts), not what .dockerignore leaves for production.
   cp -a "$PF" "$PF-test" && rm -f "$PF-test/.dockerignore"
 
-  log "pre-flight: building the test image"
-  if ! docker build -q -f "$APP_DIR/deploy/preflight.Dockerfile" -t "$PF_TEST_IMAGE" "$PF-test" >> "$LOG" 2>&1; then
+  # The production image builds while the tests run (the tests are held to their own CPU share).
+  log "pre-flight: building the test and production images"
+  build_image "$PF" "$PF/Dockerfile" "$PF_BOOT_IMAGE" boot >> "$LOG" 2>&1 &
+  local boot_build=$!
+  if ! build_image "$PF-test" "$APP_DIR/deploy/preflight.Dockerfile" "$PF_TEST_IMAGE" test >> "$LOG" 2>&1; then
+    wait "$boot_build"
     R_STAGE="in the pre-flight (test image build)"; return 1
   fi
   log "pre-flight: typecheck, full test suite and build (no network, no secrets)"
-  if ! timeout "${PREFLIGHT_TEST_TIMEOUT_SECONDS:-1500}" docker run --rm --network none --memory 2g --cpus 1 --cpu-shares 256 --pids-limit 1024 \
+  if ! timeout "${PREFLIGHT_TEST_TIMEOUT_SECONDS:-1500}" docker run --rm --name "$PF_NAME-test" --network none --memory 2g --cpus 2 --cpu-shares 256 --pids-limit 1024 \
       --cap-drop ALL --security-opt no-new-privileges "$PF_TEST_IMAGE" >> "$LOG" 2>&1; then
+    wait "$boot_build"
     R_STAGE="the pre-flight tests"
     R_DETAIL=$(grep -m1 -E '^[[:space:]]*not ok|error TS[0-9]+' "$LOG" | sed 's/^[[:space:]]*//' | cut -c1-180)
     return 1
   fi
-  log "pre-flight: building the production image"
-  if ! docker build -q -t "$PF_BOOT_IMAGE" "$PF" >> "$LOG" 2>&1; then
+  if ! wait "$boot_build"; then
     R_STAGE="in the pre-flight (production image build)"; return 1
   fi
+  log "pre-flight: tests passed, production image built"
+  return 0
+}
+
+# The dry boot of the new production image. It gets the real .env (no network), so unlike the
+# tests it runs only after Claude's review approved the commits; it takes about a second.
+dry_boot() {
   log "pre-flight: dry boot (--self-check, no network, scratch data)"
   # HOME too: the image's /home/node is read-only here (--read-only), and the bot creates
   # ~/.claudegram while its modules load, so without a writable HOME every dry boot crashed.
@@ -370,7 +398,7 @@ os.write(fd, ('\n'.join(out) + '\n').encode())
 os.close(fd)
 EOF
   local out
-  out=$(timeout "${PREFLIGHT_BOOT_TIMEOUT_SECONDS:-120}" docker run --rm --network none --env-file "$PF.env" \
+  out=$(timeout "${PREFLIGHT_BOOT_TIMEOUT_SECONDS:-120}" docker run --rm --name "$PF_NAME-boot" --network none --env-file "$PF.env" \
       -e DATA_DIR=/tmp/data -e WORKSPACE_DIR=/tmp/workspace -e BOT_MODE=prod -e CLAUDE_CONFIG_DIR=/tmp/claude -e HOME=/tmp/home \
       --read-only --tmpfs /tmp --memory 1g --cap-drop ALL --security-opt no-new-privileges \
       "$PF_BOOT_IMAGE" node dist/index.js --self-check 2>&1)
@@ -384,6 +412,53 @@ EOF
   fi
   log "pre-flight passed"
   return 0
+}
+
+# kill_tree <pid>: that process and everything it started (children are listed before each kill,
+# so a killed step cannot start the next one unseen).
+kill_tree() {
+  local child children
+  children=$(cat /proc/"$1"/task/*/children 2>/dev/null)
+  kill "$1" 2>/dev/null
+  for child in $children; do kill_tree "$child"; done
+  return 0
+}
+
+# The pre-flight in the background, so it runs while Claude reviews the commits.
+start_preflight() {
+  PF_NAME="binjaibot-pf-${SHA:0:12}"
+  PF_TEST_IMAGE="binjaibot-preflight-test:${SHA:0:12}"
+  PF_BOOT_IMAGE="binjaibot-preflight:${SHA:0:12}"
+  PF=$(mktemp -d "$TMP_BASE/binjaibot-preflight.XXXXXX") || { PF=""; return 1; }
+  PF_STATUS="$PF.status"
+  ( preflight; rc=$?; printf '%s\n%s\n' "$R_STAGE" "$R_DETAIL" > "$PF_STATUS"; exit "$rc" ) &
+  PF_PID=$!
+}
+
+# finish_preflight: waits for it; on failure sets R_STAGE / R_DETAIL from it.
+finish_preflight() {
+  local rc=0
+  if [ -z "$PF_PID" ]; then
+    R_STAGE="in the pre-flight (could not create its folder)"; return 1
+  fi
+  wait "$PF_PID" || rc=$?
+  PF_PID=""
+  if [ "$rc" -ne 0 ] && [ -f "$PF_STATUS" ]; then
+    R_STAGE=$(sed -n 1p "$PF_STATUS")
+    R_DETAIL=$(sed -n 2p "$PF_STATUS")
+  fi
+  return "$rc"
+}
+
+# stop_preflight: the review refused, so the pre-flight's work is not needed: stop it and clean up.
+stop_preflight() {
+  if [ -n "$PF_PID" ]; then
+    kill_tree "$PF_PID"
+    wait "$PF_PID" 2>/dev/null
+    PF_PID=""
+    log "pre-flight stopped"
+  fi
+  cleanup_preflight
 }
 
 if [ "$AUTO" = "True" ]; then
@@ -418,7 +493,10 @@ if [ "$AUTO" = "True" ]; then
   # through the RUNNING bot so the code under review never reviews itself. Verdicts are kept in a
   # file only root can write (the bot cannot forge an approval). Reject blocks; unsure goes to the
   # owner as a card in the chat; commits the owner approved there count as approved.
-  log "Claude review of ${PREVIOUS:0:7}..${SHA:0:7}"
+  # The tests and image builds (no secrets, no network) run meanwhile; a refusal stops them. The
+  # dry boot, which gets the real .env, waits for the approval.
+  start_preflight
+  log "Claude review of ${PREVIOUS:0:7}..${SHA:0:7} (pre-flight tests running alongside)"
   review_rc=0
   review_commits || review_rc=$?
   case "$review_rc" in
@@ -426,7 +504,7 @@ if [ "$AUTO" = "True" ]; then
     1) refuse "Claude's safety review found a problem; see the review card." ;;
     *) refuse "Claude's safety review could not confirm it is safe; the owner decides on the review card." ;;
   esac
-  if ! preflight; then
+  if ! finish_preflight || ! dry_boot; then
     # The chat report shows only the last log line, so that line says what went wrong.
     log "pre-flight failed${R_DETAIL:+: $R_DETAIL}"
     FAILURE=$(tail_log)
