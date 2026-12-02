@@ -131,6 +131,7 @@ function deps(f: Fake, mode: 'off' | 'mock' | 'live', over: Partial<pay.PaymentS
     },
     now: () => now,
     sleep: async () => undefined,
+    btcSgd: async () => 115_000,
   };
 }
 
@@ -361,4 +362,22 @@ test('mock mode with a wallet key: read-only preview of what would be paid, noth
   assert.match(res.request?.note ?? '', /would pay 864 sats \+ 4 fee, from 5000 sats available/);
   assert.equal(f.lnbotCalls.filter((c) => c.method === 'POST').length, 0);
   assert.equal(pay.walletSpent(now, 86_400_000, 20), 0);
+});
+
+
+test('the card shows the real cost (one billed minute + fees) in sats and Singapore dollars', async () => {
+  const f = makeFake();
+  f.invoice = INV_124;
+  f.quotedSats = 124;
+  const d = deps(f, 'live');
+  now = decodeBolt11(INV_124).timestamp * 1000 + 5_000;
+  f.expiresAt = now + 600_000;
+  const r = await pay.requestPayment(input(), d);
+  assert.deepEqual(pay.expectedCost(r), { sats: 66, refundSats: 62 });
+  assert.equal(r.sgdPerBtc, 115_000);
+  const shown = pay.renderPayment(r, d);
+  assert.match(shown.text, /Real cost: about 66 sats ≈ S\$0\.076, even if nobody answers; the other 62 sats come back/);
+  assert.match(shown.text, /Deposit: 124 sats ≈ S\$0\.14\n/);
+  assert.equal(shown.buttons?.[0][0].text, '✅ Pay (costs ~66 sats ≈ S$0.076)');
+  assert.equal(pay.sgdText(66, undefined), '');
 });

@@ -72,6 +72,8 @@ export interface PayRequest {
   invoice: string;
   paymentHash: string;
   amountSats: number;
+  /** Singapore dollars per bitcoin when the request was made (for showing costs), if known. */
+  sgdPerBtc?: number;
   expiresAt: number;
   status: PayStatus;
   createdAt: number;
@@ -129,6 +131,44 @@ export interface PaymentDeps {
   settings: PaymentSettings;
   now: () => number;
   sleep: (ms: number) => Promise<void>;
+  /** Singapore dollars per bitcoin, or undefined when no price source answers. */
+  btcSgd?: () => Promise<number | undefined>;
+}
+
+let priceCache: { at: number; value: number } | undefined;
+/** BTC price in SGD from CoinGecko (cached 10 minutes); undefined if it cannot be read. */
+async function fetchBtcSgd(): Promise<number | undefined> {
+  if (priceCache && Date.now() - priceCache.at < 600_000) return priceCache.value;
+  try {
+    const res = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=sgd', { signal: AbortSignal.timeout(8000) });
+    const value = Number(((await res.json()) as { bitcoin?: { sgd?: number } }).bitcoin?.sgd);
+    if (!Number.isFinite(value) || value <= 0) return undefined;
+    priceCache = { at: Date.now(), value };
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Typical wallet fees for one call payment (ln.bot service fee + routing), seen in real payments. */
+const TYPICAL_FEE_SATS = 4;
+
+/**
+ * What a call really costs: the minutes billed for a call of at most maxSeconds (Sats4AI bills
+ * every started minute, also when nobody answers) plus typical fees. The rest of the deposit is refunded.
+ */
+export function expectedCost(r: Pick<PayRequest, 'amountSats' | 'minutes' | 'maxSeconds'>): { sats: number; refundSats: number } {
+  const perMinute = r.amountSats / Math.max(1, r.minutes);
+  const billed = Math.min(r.minutes, Math.max(1, Math.ceil(r.maxSeconds / 60)));
+  const used = Math.ceil(perMinute * billed);
+  return { sats: used + TYPICAL_FEE_SATS, refundSats: Math.max(0, r.amountSats - used) };
+}
+
+/** "≈ S$0.05", or '' when the rate is unknown. */
+export function sgdText(sats: number, sgdPerBtc?: number): string {
+  if (!sgdPerBtc) return '';
+  const sgd = (sats / 1e8) * sgdPerBtc;
+  return ` ≈ S$${sgd < 0.1 ? sgd.toFixed(3) : sgd.toFixed(2)}`;
 }
 
 let defaultDeps: PaymentDeps | undefined;
@@ -142,6 +182,7 @@ export function paymentDeps(): PaymentDeps {
       settings,
       now: () => Date.now(),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      btcSgd: fetchBtcSgd,
     };
   }
   return defaultDeps;
@@ -268,6 +309,7 @@ export async function requestPayment(input: PaymentInput, deps: PaymentDeps = pa
 
   const inv = await deps.sats4ai.createPayment(service.tool, phone, input.service === 'place_call' ? undefined : minutes);
   if (inv.expiresAt - deps.now() < 60_000) throw new Error('Sats4AI gave an invoice that is about to expire; try again.');
+  const sgdPerBtc = deps.btcSgd ? await deps.btcSgd().catch(() => undefined) : undefined;
   const req: PayRequest = {
     id: crypto.randomBytes(4).toString('hex'),
     chatId: input.chatId,
@@ -283,6 +325,7 @@ export async function requestPayment(input: PaymentInput, deps: PaymentDeps = pa
     invoice: inv.invoice,
     paymentHash: decodeBolt11(inv.invoice).paymentHash,
     amountSats: inv.amountSats,
+    ...(sgdPerBtc ? { sgdPerBtc } : {}),
     expiresAt: inv.expiresAt,
     status: 'awaiting',
     createdAt: now,
@@ -500,7 +543,8 @@ export function renderPayment(r: PayRequest, deps: PaymentDeps = paymentDeps()):
   const lines = [
     `${icon} Call payment #${r.id}: ${describeStatus(r.status)}`,
     `${PAY_SERVICES[r.service].label} to ${r.phone}, at most ${r.maxSeconds} s (Sats4AI deposit ${r.minutes} min; unused time is refunded)`,
-    `Price: ${r.amountSats} sats${r.feeSats ? ` + ${r.feeSats} fee` : ''}`,
+    `Deposit: ${r.amountSats} sats${sgdText(r.amountSats, r.sgdPerBtc)}${r.feeSats ? ` + ${r.feeSats} fee` : ''}`,
+    `Real cost: about ${expectedCost(r).sats} sats${sgdText(expectedCost(r).sats, r.sgdPerBtc)}, even if nobody answers; the other ${expectedCost(r).refundSats} sats come back after the call`,
     `Asked by ${r.asker}`,
     `Purpose (written by the bot, check it): ${r.purpose}`,
   ];
@@ -510,7 +554,8 @@ export function renderPayment(r: PayRequest, deps: PaymentDeps = paymentDeps()):
   if (r.status === 'awaiting') {
     const problem = s.mode === 'live' || s.mode === 'mock' ? walletProblem(r, deps) : 'off';
     const row: { text: string; callback_data: string }[] = [];
-    if (!problem) row.push({ text: r.mode === 'live' ? `✅ Pay ${r.amountSats} sats from wallet` : `🧪 Approve (MOCK, pays nothing)`, callback_data: `pay:${r.id}:ok` });
+    const cost = `~${expectedCost(r).sats} sats${sgdText(expectedCost(r).sats, r.sgdPerBtc)}`;
+    if (!problem) row.push({ text: r.mode === 'live' ? `✅ Pay (costs ${cost})` : `🧪 Approve (MOCK, pays nothing)`, callback_data: `pay:${r.id}:ok` });
     row.push({ text: '🚫 Cancel', callback_data: `pay:${r.id}:no` });
     buttons = [row];
     if (problem && problem !== 'off') lines.push(`Wallet: ${problem}`);

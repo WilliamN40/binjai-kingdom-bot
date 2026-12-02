@@ -58,7 +58,7 @@ import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { isErrorResponse, RunTrace } from './run-trace.js';
 import { RunInbox, userMessage, type SteerTarget } from './steering.js';
-import { describeStatus, findPayment, paymentSettings, refreshPayment, requestPayment, type PayRequest } from './payments.js';
+import { describeStatus, expectedCost, findPayment, paymentSettings, refreshPayment, requestPayment, sgdText, type PayRequest } from './payments.js';
 import { accountEnv, allLimitedMessage, isLimitText, noteLimitHit, pickAccount, PlanLimitError } from './accounts.js';
 import {
   changingTools,
@@ -1270,7 +1270,7 @@ function secretaryTools(params: AskParams) {
               const req = await requestPayment({ chatId, threadId: params.threadId, asker: params.asker, askerId: params.askerId, service, phone, purpose });
               await showPayment(req);
               return ok(
-                `Payment request #${req.id} posted: ${req.amountSats} sats (deposit ${req.minutes} min; the call may last at most ${req.maxSeconds} s) to ${req.phone} (${req.mode === 'live' ? 'live' : 'MOCK mode: approving it pays nothing, so no real call can follow unless someone pays the invoice from their own wallet'}). ` +
+                `Payment request #${req.id} posted: deposit ${req.amountSats} sats for ${req.minutes} min; the real cost is about ${expectedCost(req).sats} sats${sgdText(expectedCost(req).sats, req.sgdPerBtc)} even if nobody answers (tell the asker that); the call may last at most ${req.maxSeconds} s; to ${req.phone} (${req.mode === 'live' ? 'live' : 'MOCK mode: approving it pays nothing, so no real call can follow unless someone pays the invoice from their own wallet'}). ` +
                   `It expires at ${new Date(req.expiresAt).toISOString()}. Tell the asker it is waiting for a manager's tap or a payment, then call call_payment_status with request_id "${req.id}".`,
               );
             } catch (error) {
