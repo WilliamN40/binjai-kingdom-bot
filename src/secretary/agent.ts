@@ -72,6 +72,7 @@ import {
   sgdText,
   type PayRequest,
 } from './payments.js';
+import { selfCheck, type CheckModel, type SelfCheckContext } from './self-check.js';
 import { accountEnv, allLimitedMessage, isLimitText, noteLimitHit, pickAccount, PlanLimitError } from './accounts.js';
 import {
   changingTools,
@@ -79,6 +80,7 @@ import {
   describeModelSetting,
   escalationModel,
   FAST_MODEL_NOTE,
+  fastModel,
   handoverNote,
   routeModel,
   type ModelRoute,
@@ -1567,12 +1569,25 @@ async function runSecretary(
   const answers: string[] = [];
   // Set while the small model is handing the question over: nothing it still says gets posted.
   let handingOver: { reason: string; model: string } | undefined;
+  // Log-mode self-checks run beside the post; the run waits for them only before it returns.
+  const checks: Promise<void>[] = [];
   const onAnswer = async (text: string, index: number) => {
     if (handingOver) throw new HandedOver();
     // An empty answer is never posted: the prompt tells the model an empty final answer posts
     // nothing (after a poll, a reaction, or an answer sent to another topic), so a stand-in text
     // like "I have nothing to say to that." would land exactly where it was meant to stay quiet.
-    const final = text.trim();
+    let final = text.trim();
+    const mode = config.SECRETARY_SELF_CHECK;
+    if (final && mode !== 'off') {
+      const check = selfCheck(final, selfCheckContext(params, toolsUsed), { mode, timeoutMs: config.SECRETARY_SELF_CHECK_TIMEOUT_MS, model: selfCheckRuntime.model });
+      if (mode === 'fix') {
+        const result = await check;
+        trace.noteSelfCheck(result);
+        final = result.text;
+      } else {
+        checks.push(check.then((result) => trace.noteSelfCheck(result)));
+      }
+    }
     if (final) trace.postedAnswers++;
     if (params.onAnswer) {
       if (final) await params.onAnswer(final, index);
@@ -1677,6 +1692,9 @@ async function runSecretary(
     inbox.close();
   }
 
+  // Never longer than the self-check timeout, and they never throw.
+  await Promise.allSettled(checks);
+
   return {
     text: answers.join('\n\n'),
     toolsUsed,
@@ -1686,6 +1704,53 @@ async function runSecretary(
     durationMs: Date.now() - started,
   };
 }
+
+/** What the self-check is told about a run (self-check.ts). */
+function selfCheckContext(params: AskParams, toolsUsed: string[]): SelfCheckContext {
+  return {
+    houseRules: [config.SECRETARY_INSTRUCTIONS, params.group.houseRules].filter(Boolean).join('\n\n'),
+    question: params.question,
+    asker: params.asker,
+    kind: params.background ? 'job' : params.scheduled ? 'task' : 'answer',
+    toolsUsed: [...toolsUsed],
+  };
+}
+
+/** One short call to the small model with no tools: the self-check's judge. */
+const runCheckModel: CheckModel = async (system, prompt, signal) => {
+  const account = pickAccount();
+  if (!account) throw new Error('no Claude account has room');
+  const controller = new AbortController();
+  if (signal.aborted) controller.abort();
+  else signal.addEventListener('abort', () => controller.abort(), { once: true });
+  const response = sdkRuntime.query({
+    prompt,
+    options: {
+      model: fastModel(),
+      systemPrompt: system,
+      effort: 'low',
+      tools: [],
+      allowedTools: [],
+      permissionMode: 'dontAsk',
+      mcpServers: {},
+      strictMcpConfig: true,
+      settingSources: [],
+      skills: [],
+      persistSession: false,
+      maxTurns: 1,
+      abortController: controller,
+      env: accountEnv(subprocessEnv(), account),
+      ...(config.CLAUDE_USE_BUNDLED_EXECUTABLE ? {} : { pathToClaudeCodeExecutable: config.CLAUDE_EXECUTABLE_PATH }),
+    },
+  });
+  for await (const message of response) {
+    if (message.type === 'result') return message.subtype === 'success' && !message.is_error ? message.result : '';
+  }
+  return '';
+};
+
+/** The self-check's model, replaceable in tests. */
+export const selfCheckRuntime: { model: CheckModel } = { model: runCheckModel };
 
 /** Why the small model's run was aborted when it handed the question to a larger model. */
 const HANDOVER = 'handed over';

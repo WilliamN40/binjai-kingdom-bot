@@ -49,6 +49,11 @@ const envSchema = z.object({
   SECRETARY_ROUTER_FAST_MODEL: z.string().default('haiku'),
   // Extra house rules for the secretary's replies (tone, words to avoid, language), in plain words
   SECRETARY_INSTRUCTIONS: z.string().default(''),
+  // Self-check before posting (self-check.ts): the small model checks each draft final answer
+  // against the house rules. off; log = check beside the post and only log the verdict (default,
+  // so the judge can be validated first); fix = wait for it (at most the timeout) and post its fix.
+  SECRETARY_SELF_CHECK: z.enum(['off', 'log', 'fix']).default('log'),
+  SECRETARY_SELF_CHECK_TIMEOUT_MS: z.string().default('5000').transform(toInt),
   // Timezone used for transcript timestamps and daily file boundaries
   SECRETARY_TIMEZONE: z.string().default('Asia/Singapore'),
   // Let the secretary search the web for questions that are not about the group

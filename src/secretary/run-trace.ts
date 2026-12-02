@@ -28,6 +28,12 @@ export interface RunTraceFields {
   routeReason?: string;
   /** The small model the run started on before it handed the question to `model`. */
   escalatedFrom?: string;
+  /** Self-check verdicts of its answers (pass, fixed, flagged, error, timeout), one per answer. */
+  selfCheck?: string[];
+  /** Issue codes the self-check found (language, format, note_number, markdown, outside_contact, other). */
+  selfCheckIssues?: string[];
+  /** Longest self-check in milliseconds. */
+  selfCheckMs?: number;
 }
 
 const SKILL_PREFIX = /^group-skills:/;
@@ -56,11 +62,22 @@ export class RunTrace {
   route?: string;
   routeReason?: string;
   escalatedFrom?: string;
+  readonly selfChecks: string[] = [];
+  readonly selfCheckIssues = new Set<string>();
+  selfCheckMs?: number;
   /** Answers that actually went out with text in them (an empty final answer posts nothing). */
   postedAnswers = 0;
   /** Set by the run once it is known (collectAnswers), kept even when the run then fails. */
   turns?: number;
   costUsd?: number;
+
+  /** One answer's self-check result (verdict, issue codes, time), for the usage log. */
+  noteSelfCheck(result: { verdict: string; issues: string[]; ms: number }): void {
+    if (result.verdict === 'skipped') return;
+    this.selfChecks.push(result.verdict);
+    for (const issue of result.issues) this.selfCheckIssues.add(issue);
+    this.selfCheckMs = Math.max(this.selfCheckMs ?? 0, result.ms);
+  }
 
   /** A tool call the guard let through. */
   allowed(toolName: string, input?: Record<string, unknown>): void {
@@ -109,6 +126,9 @@ export class RunTrace {
     if (this.route) out.route = this.route;
     if (this.routeReason) out.routeReason = this.routeReason;
     if (this.escalatedFrom) out.escalatedFrom = this.escalatedFrom;
+    if (this.selfChecks.length) out.selfCheck = [...this.selfChecks];
+    if (this.selfCheckIssues.size) out.selfCheckIssues = [...this.selfCheckIssues].sort();
+    if (this.selfCheckMs !== undefined) out.selfCheckMs = this.selfCheckMs;
     return out;
   }
 }
