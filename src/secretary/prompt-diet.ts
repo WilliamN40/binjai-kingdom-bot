@@ -31,7 +31,7 @@ const STUB_CHARS = 110;
  * these could make an answer break a rule, so they are never shortened.
  */
 const ALWAYS_NOTE =
-  /outbound|outsider|outside the group|outside (?:of )?this group|never contact|never message|do(?:n't| not) contact|blocklist|bot-free|house rule|answer format|callout|quote\/reply|don't pad|tag ALL|no duplicate|owner only|owner-only|for everyone|group default|group-wide/i;
+  /outbound|outsider|outside the group|outside (?:of )?this group|never contact|never message|do(?:n't| not) contact|blocklist|bot-free|house rule|answer format|callout|quote\/reply|don't pad|tag ALL|no duplicate|owner only|owner-only|for everyone|group default|group-wide|\brule \([^)]{0,40}\b(?:owner|manager)\b/i;
 
 /** A note that is someone's preference for their own answers. */
 const PREFERENCE = /answers? (?:to|for)|repl(?:y|ies) to|replies|style|language|bahasa|gaya|caveman|voice|short|kept short|bullet|sentences|paragraph|mahiru/i;
@@ -63,6 +63,62 @@ function scoreNotes(notes: Note[], query: string): Map<number, number> {
   return scores;
 }
 
+/** What a preference note is about, so a later group-wide rule on the same point can override it. */
+const PREFERENCE_POINTS: [point: string, pattern: RegExp][] = [
+  ['language', /\blanguages?\b|\bbahasa\b|chinese|中文|mandarin|javanese|\bjawa\b|\bjawi\b|hokkien|\benglish\b|\binggris\b|translation|terjemah/i],
+  ['length', /\bsentences?\b|\bkalimat\b|\bparagraph|\bparagraf|\bmax(?:imum)?\s+\d|caveman/i],
+];
+/** A note that sets a rule for the whole group (as opposed to one person's own answers). */
+const GROUP_WIDE = /for everyone|everyone's|group default|group-wide|house rule|buat semua/i;
+/** A note that is one person's own preference (it says it applies only to them). */
+const OWN_ONLY = /applies only to|only to \w+(?:'s)? (?:own )?(?:questions|answers)|not the whole group|only for \w+|this applies only/i;
+
+const NOTE_TIME = /^(?:- )?\[(\d{4}-\d\d-\d\d \d\d:\d\d)\]/;
+function noteTime(n: Note): string {
+  return NOTE_TIME.exec(n.line)?.[1] ?? '';
+}
+function pointsOf(text: string): string[] {
+  return PREFERENCE_POINTS.filter(([, pattern]) => pattern.test(text)).map(([point]) => point);
+}
+
+export interface Override {
+  /** The later group-wide note that overrides it. */
+  by: number;
+  /** The points it overrides; when that is all of the note's points, the note no longer applies. */
+  points: string[];
+  whole: boolean;
+}
+
+/**
+ * Personal preference notes that a LATER group-wide note overrides on the same point (language,
+ * length). Example: "answer sean in Chinese" (27 Nov 12:26) is overridden by William's "English for
+ * everyone" (27 Nov 14:47); sean's "max 2 sentences" keeps its length part. Notes stay in
+ * notes.md; this only changes how they are shown, so an old preference is not pinned in full next
+ * to the rule that replaced it.
+ */
+export function overriddenNotes(notes: Note[]): Map<number, Override> {
+  const groupRules = notes.filter((n) => GROUP_WIDE.test(n.text) && !OWN_ONLY.test(n.text)).map((n) => ({ n, t: noteTime(n), points: pointsOf(n.text) }));
+  const out = new Map<number, Override>();
+  for (const note of notes) {
+    if (!OWN_ONLY.test(note.text) && !/\basked (?:on \S+ )?(?:for|that)\b/i.test(note.text)) continue;
+    if (GROUP_WIDE.test(note.text) && !OWN_ONLY.test(note.text)) continue;
+    const points = pointsOf(note.text);
+    const t = noteTime(note);
+    if (!points.length || !t) continue;
+    let by = 0;
+    const covered = new Set<string>();
+    for (const rule of groupRules) {
+      if (rule.n.number === note.number || !(rule.t > t)) continue;
+      const shared = points.filter((p) => rule.points.includes(p));
+      if (!shared.length) continue;
+      for (const p of shared) covered.add(p);
+      by = Math.max(by, rule.n.number);
+    }
+    if (by) out.set(note.number, { by, points: [...covered], whole: points.every((p) => covered.has(p)) });
+  }
+  return out;
+}
+
 export interface NoteSelection {
   text: string;
   full: number[];
@@ -78,25 +134,36 @@ export function selectNotes(notes: Note[], query: string, asker = ''): NoteSelec
   if (all.join('\n').length <= NOTES_FULL_CHARS) return { text: all.join('\n'), full: notes.map((n) => n.number), shortened: [] };
 
   const keep = new Set<number>();
-  for (const n of notes) if (ALWAYS_NOTE.test(n.text)) keep.add(n.number);
-  // The asker's own preferences (language, length, style) apply to this answer: never shorten them.
+  const overridden = overriddenNotes(notes);
+  for (const n of notes) if (ALWAYS_NOTE.test(n.text) && !overridden.get(n.number)?.whole) keep.add(n.number);
+  // The asker's own preferences (language, length, style) apply to this answer: never shorten them,
+  // unless a later group-wide note replaced them entirely.
   const handle = /@\w+/.exec(asker)?.[0]?.toLowerCase();
-  if (handle) for (const n of notes) if (n.text.toLowerCase().includes(handle) && PREFERENCE.test(n.text)) keep.add(n.number);
-  for (const n of notes.slice(-RECENT_NOTES)) keep.add(n.number);
+  if (handle) for (const n of notes) if (n.text.toLowerCase().includes(handle) && PREFERENCE.test(n.text) && !overridden.get(n.number)?.whole) keep.add(n.number);
+  for (const n of notes.slice(-RECENT_NOTES)) if (!overridden.get(n.number)?.whole) keep.add(n.number);
   const ranked = [...scoreNotes(notes, query).entries()].sort((a, b) => b[1] - a[1]);
   let added = 0;
   for (const [number] of ranked) {
     if (added >= RELEVANT_NOTES) break;
+    // A preference a later group-wide note fully replaced stays a marked one-liner even when it matches.
+    if (overridden.get(number)?.whole) continue;
     if (!keep.has(number)) added++;
     keep.add(number);
   }
 
   const shortened: number[] = [];
+  const tag = (n: Note) => {
+    const o = overridden.get(n.number);
+    if (!o) return '';
+    return o.whole
+      ? ` [older preference: the later group-wide note #${o.by} overrides it; follow #${o.by}]`
+      : ` [its ${o.points.join(' and ')} part is overridden by the later group-wide note #${o.by}; the rest still applies]`;
+  };
   const lines = notes.map((n) => {
-    if (keep.has(n.number)) return `#${n.number} ${n.line}`;
+    if (keep.has(n.number)) return `#${n.number} ${n.line}${tag(n)}`;
     shortened.push(n.number);
     const body = n.text.replace(/\s+/g, ' ');
-    return `#${n.number} ${body.length > STUB_CHARS ? `${body.slice(0, STUB_CHARS).trimEnd()}…` : body}`;
+    return `#${n.number} ${body.length > STUB_CHARS ? `${body.slice(0, STUB_CHARS).trimEnd()}…` : body}${tag(n)}`;
   });
   const header = shortened.length
     ? `(Notes that look unrelated to this question are shortened to one line ending in "…". Read notes.md in the record for the full text before relying on one, and before editing or removing it.)\n`
