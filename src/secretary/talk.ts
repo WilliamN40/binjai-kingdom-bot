@@ -553,6 +553,7 @@ export function cleanReply(raw: string): { text: string; end: boolean } {
   const end = /\[END\]/i.test(raw);
   const text = raw
     .replace(/\[END\]/gi, '')
+    .replace(/@(\w)/g, '$1') // "@Steven" would be read out as "at Steven"
     .replace(/[*_`#>\[\]]/g, '')
     .replace(/https?:\/\/\S+/g, '')
     .replace(/\s+/g, ' ')

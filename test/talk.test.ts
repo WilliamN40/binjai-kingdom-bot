@@ -19,6 +19,7 @@ test('replies are made speakable and [END] ends the call', () => {
   assert.deepEqual(talk.cleanReply('**Halo**, cek https://example.com ya'), { text: 'Halo, cek ya', end: false });
   assert.equal(talk.cleanReply('x'.repeat(2000)).text.length, 600);
   assert.equal(talk.cleanReply('').end, false);
+  assert.equal(talk.cleanReply('Nanti aku tag @Steven di grup').text, 'Nanti aku tag Steven di grup', 'no "at" read out');
 });
 
 test('the call prompt keeps the bot honest, short and toolless in spirit', () => {
