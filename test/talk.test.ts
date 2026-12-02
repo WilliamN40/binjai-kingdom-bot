@@ -388,3 +388,9 @@ test('the call prompt promises only what really happens after the call: posted i
   assert.match(p, /post it in the group right after the call and tag that person/);
   assert.match(p, /Do not say you cannot reach them/);
 });
+
+test('the call prompt tells the bot to set its tone with words and punctuation (the voice takes no style instructions)', () => {
+  const p = talk.talkSystemPrompt({ title: 'Mahoyo' }, 'Steven');
+  assert.match(p, /takes its tone from your words and punctuation/);
+  assert.match(p, /match the caller and the moment/);
+});
