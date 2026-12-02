@@ -1858,7 +1858,7 @@
           <div class="feature-card" data-category="core">
             <div class="feature-icon">📞</div>
             <h3>Paid Phone Calls</h3>
-            <p>The bot can phone real numbers through Sats4AI, paid per call by Lightning. It posts each invoice with Pay and Cancel buttons: only the owner or a manager can pay from the group's wallet, and anyone can pay from their own. Spending limits, allowed number prefixes and a mock mode are set on the server.</p>
+            <p>The bot can phone real numbers through Sats4AI, paid per call by Lightning. It posts each invoice with Pay and Cancel buttons: only the owner, or people the owner allows (with a condition such as how the cost is split), can pay from the wallet, and anyone can pay from their own. Calls are capped at 30 seconds and the card shows the real cost in sats and SGD. Spending limits, allowed number prefixes and a mock mode are set on the server.</p>
           </div>
         </div>
       </div>
@@ -2114,7 +2114,7 @@
             </div>
             <div class="command-row">
               <code class="command-code">/wallet</code>
-              <span class="command-desc">Call payments: mode (off, mock or live), wallet balance, spending against the daily and monthly limits, and recent payment requests (owner or managers)</span>
+              <span class="command-desc">Call payments: mode (off, mock or live), wallet balance, spending against the limits, who may pay and recent requests. Owner: /wallet allow @name [condition], /wallet revoke @name</span>
             </div>
             <div class="command-row">
               <code class="command-code">/secret [NAME value]</code>

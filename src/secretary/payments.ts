@@ -27,14 +27,87 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { decodeBolt11 } from './bolt11.js';
 import { LnbotClient, LnbotError } from './lnbot.js';
 import { Sats4aiClient } from './sats4ai.js';
-import { canManage, getGroup } from './state.js';
+import { isOwner } from './state.js';
 
-/** Owner or manager of that group, from the Telegram user id of the tap only. */
+/**
+ * Who may pay from the wallet: the bot's owner (it is the owner's wallet), and people the owner
+ * allowed in that group (/wallet allow, or by asking the bot), from the Telegram user id of the tap only.
+ */
 export type ManagerCheck = (chatId: number, userId: number) => boolean;
-const groupManager: ManagerCheck = (chatId, userId) => {
-  const group = getGroup(chatId);
-  return group !== undefined && canManage(group, userId);
-};
+const groupManager: ManagerCheck = (chatId, userId) => isOwner(userId) || approverOf(chatId, userId) !== undefined;
+
+export interface Approver {
+  userId: number;
+  name: string;
+  /** The owner's condition, shown whenever this person pays (e.g. "the charge goes into PINtu split"). */
+  condition?: string;
+  grantedBy: string;
+  grantedAt: string;
+}
+
+let approvers: Record<string, Approver[]> | undefined;
+function approversPath(): string {
+  return path.join(config.DATA_DIR, 'payment-approvers.json');
+}
+function loadApprovers(): Record<string, Approver[]> {
+  if (!approvers) {
+    try {
+      approvers = JSON.parse(fs.readFileSync(approversPath(), 'utf8')) as Record<string, Approver[]>;
+    } catch {
+      approvers = {};
+    }
+  }
+  return approvers;
+}
+function saveApprovers(): void {
+  fs.mkdirSync(config.DATA_DIR, { recursive: true });
+  atomicWriteFileSync(approversPath(), JSON.stringify(loadApprovers(), null, 2));
+}
+
+export function listApprovers(chatId: number): Approver[] {
+  return [...(loadApprovers()[String(chatId)] ?? [])];
+}
+
+export function approverOf(chatId: number, userId: number): Approver | undefined {
+  return loadApprovers()[String(chatId)]?.find((a) => a.userId === userId);
+}
+
+/** Lets a person pay from the wallet in this group. Only the owner can (checked by Telegram user id). */
+export function grantApprover(
+  chatId: number,
+  person: { id: number; name: string },
+  condition: string | undefined,
+  byUserId: number | undefined,
+  byLabel: string,
+  ownerCheck: (id: number | undefined) => boolean = isOwner,
+): Approver {
+  if (!ownerCheck(byUserId)) throw new Error('Only the bot\'s owner can let someone pay from the wallet.');
+  const all = loadApprovers();
+  const list = (all[String(chatId)] ??= []);
+  const entry: Approver = {
+    userId: person.id,
+    name: person.name.slice(0, 100),
+    ...(condition?.trim() ? { condition: condition.replace(/\s+/g, ' ').trim().slice(0, 300) } : {}),
+    grantedBy: byLabel,
+    grantedAt: new Date().toISOString(),
+  };
+  const i = list.findIndex((a) => a.userId === person.id);
+  if (i >= 0) list[i] = entry;
+  else list.push(entry);
+  saveApprovers();
+  return entry;
+}
+
+/** Takes the right back. Only the owner. Returns false when the person had no right. */
+export function revokeApprover(chatId: number, userId: number, byUserId: number | undefined, ownerCheck: (id: number | undefined) => boolean = isOwner): boolean {
+  if (!ownerCheck(byUserId)) throw new Error('Only the bot\'s owner can change who may pay from the wallet.');
+  const list = loadApprovers()[String(chatId)];
+  const i = list?.findIndex((a) => a.userId === userId) ?? -1;
+  if (!list || i < 0) return false;
+  list.splice(i, 1);
+  saveApprovers();
+  return true;
+}
 
 export type PayService = 'voice_bridge' | 'place_call' | 'ai_call';
 export const PAY_SERVICES: Record<PayService, { tool: string; label: string; minMinutes: number }> = {
@@ -78,6 +151,8 @@ export interface PayRequest {
   status: PayStatus;
   createdAt: number;
   decidedBy?: string;
+  /** The owner's condition for the person who approved, if any (e.g. "charge goes into PINtu split"). */
+  decidedCondition?: string;
   decidedAt?: number;
   feeSats?: number;
   lnbotPayment?: number;
@@ -229,6 +304,7 @@ function save(): void {
 /** For tests: forget the in-memory copy. */
 export function resetPaymentsForTest(): void {
   ledger = undefined;
+  approvers = undefined;
   defaultDeps = undefined;
 }
 
@@ -394,7 +470,7 @@ export function cancelPayment(
   const r = findPayment(id);
   const isManager = isManagerOf(chatId, userId);
   if (!r || r.chatId !== chatId) return { toast: 'Unknown payment request.', changed: false };
-  if (!isManager && userId !== r.askerId) return { toast: 'Only the asker, the owner or a manager can cancel it.', changed: false };
+  if (!isManager && userId !== r.askerId) return { toast: 'Only the asker, the owner or someone allowed to pay can cancel it.', changed: false };
   if (r.status !== 'awaiting') return { toast: `Already ${describeStatus(r.status)}.`, request: r, changed: false };
   r.status = 'cancelled';
   r.decidedBy = userLabel;
@@ -420,7 +496,7 @@ export async function approvePayment(
 ): Promise<Decision> {
   const r = findPayment(id);
   if (!r || r.chatId !== chatId) return { toast: 'Unknown payment request.', changed: false };
-  if (!isManagerOf(chatId, userId)) return { toast: 'Only the owner or a manager can approve a payment.', changed: false };
+  if (!isManagerOf(chatId, userId)) return { toast: 'Only the owner, or someone the owner allowed (/wallet allow), can pay from the wallet.', changed: false };
   if (r.status !== 'awaiting') return { toast: `Already ${describeStatus(r.status)}.`, request: r, changed: false };
   if (deps.now() > r.expiresAt - 20_000) {
     r.status = 'expired';
@@ -433,6 +509,8 @@ export async function approvePayment(
   // From here the request is taken: no await before this point, so two taps cannot both pass.
   r.status = 'paying';
   r.decidedBy = userLabel;
+  const condition = approverOf(chatId, userId)?.condition;
+  if (condition) r.decidedCondition = condition;
   r.decidedAt = deps.now();
   save();
   await onProgress(r).catch(() => undefined);
@@ -441,6 +519,7 @@ export async function approvePayment(
     r.status = 'awaiting';
     r.note = note;
     delete r.decidedBy;
+    delete r.decidedCondition;
     delete r.decidedAt;
     save();
     return { toast: note.slice(0, 190), request: r, changed: true };
@@ -548,7 +627,7 @@ export function renderPayment(r: PayRequest, deps: PaymentDeps = paymentDeps()):
     `Asked by ${r.asker}`,
     `Purpose (written by the bot, check it): ${r.purpose}`,
   ];
-  if (r.decidedBy) lines.push(`${r.status === 'cancelled' ? 'Cancelled' : 'Approved'} by ${r.decidedBy}`);
+  if (r.decidedBy) lines.push(`${r.status === 'cancelled' ? 'Cancelled' : 'Approved'} by ${r.decidedBy}${r.decidedCondition ? ` (owner's condition: ${r.decidedCondition})` : ''}`);
   if (r.note) lines.push(r.note);
   let buttons: { text: string; callback_data: string }[][] | undefined;
   if (r.status === 'awaiting') {
@@ -561,7 +640,7 @@ export function renderPayment(r: PayRequest, deps: PaymentDeps = paymentDeps()):
     if (problem && problem !== 'off') lines.push(`Wallet: ${problem}`);
     lines.push(
       '',
-      `${r.mode === 'live' ? 'Only the owner or a manager can pay from the wallet. ' : ''}Or pay it yourself from any Lightning wallet (copy the invoice below), valid until ${new Date(r.expiresAt).toLocaleTimeString('en-SG', { timeZone: config.SECRETARY_TIMEZONE, hour: '2-digit', minute: '2-digit' })}:`,
+      `${r.mode === 'live' ? 'Only the owner, or people the owner allowed, can pay from the wallet. ' : ''}Or pay it yourself from any Lightning wallet (copy the invoice below), valid until ${new Date(r.expiresAt).toLocaleTimeString('en-SG', { timeZone: config.SECRETARY_TIMEZONE, hour: '2-digit', minute: '2-digit' })}:`,
       r.invoice,
     );
   }
@@ -587,6 +666,10 @@ export async function walletSummary(chatId: number, deps: PaymentDeps = paymentD
     `Spent from the wallet: ${walletSpent(now, DAY, s.maxFee)} / ${s.dailyLimit} sats today (24 h), ${walletSpent(now, 30 * DAY, s.maxFee)} / ${s.monthlyLimit} this month (30 days)`,
     `Limits: ${s.maxPerPayment} sats per payment, fee ≤ ${s.maxFee}, calls ≤ ${s.maxSeconds} s, only ${s.services.join(', ') || 'no'} calls, numbers ${s.prefixes.join(', ')}`,
     `Unused call time is refunded to: ${s.refundAddress ?? 'not set (PAY_REFUND_ADDRESS); Sats4AI gives a refund link at the end of each call'}`,
+  );
+  const allowed = listApprovers(chatId);
+  lines.push(
+    `Who can pay from the wallet: the owner${allowed.length ? `, ${allowed.map((a) => `${a.name}${a.condition ? ` (if: ${a.condition})` : ''}`).join('; ')}` : ' only'} (owner: /wallet allow @name [condition], /wallet revoke @name)`,
   );
   const recent = listPayments(chatId, 5);
   if (recent.length) {

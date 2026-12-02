@@ -107,7 +107,18 @@ import {
 } from './transcript.js';
 import { detectTrigger } from './trigger.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
-import { approvePayment, cancelPayment, findPayment, renderPayment, setPaymentMessage, walletSummary, type PayRequest } from './payments.js';
+import {
+  approvePayment,
+  approverOf,
+  cancelPayment,
+  findPayment,
+  grantApprover,
+  renderPayment,
+  revokeApprover,
+  setPaymentMessage,
+  walletSummary,
+  type PayRequest,
+} from './payments.js';
 import { endWorkById, findWork, noteWaitingJob } from './running.js';
 import {
   accountPlans,
@@ -146,7 +157,7 @@ export const GROUP_COMMANDS = [
   { command: 'reminders', description: 'List reminders, recurring tasks and scheduled scripts' },
   { command: 'hooks', description: 'List the scripts that react to messages (on/off <name>)' },
   { command: 'usage', description: 'Claude plan limits and who used how much (e.g. /usage 7)' },
-  { command: 'wallet', description: 'Call payments: mode, wallet balance, spending and limits (managers)' },
+  { command: 'wallet', description: 'Call payments: balance, spending, limits, who may pay (owner: /wallet allow @name)' },
   { command: 'stop', description: 'Stop the answer the secretary is working on' },
   { command: 'queue', description: 'Background jobs in line; owner/managers: /queue top <id>, /queue <id> <place>' },
   { command: 'effort', description: 'Show or set how hard the secretary thinks per answer' },
@@ -2154,7 +2165,7 @@ function helpText(me: BotFullInfo): string {
     '• /reminders — list reminders, recurring tasks and scheduled scripts',
     '• /hooks — scripts that react to messages; /hooks off <name> switches one off',
     '• /usage [days] — Claude plan limits (5-hour and weekly) and who used how much (a hook may draw it as a picture; /usage text always gives the text)',
-    '• /wallet — call payments: mode, wallet balance, spending and limits (owner or managers)',
+    '• /wallet — call payments: mode, wallet balance, spending, limits and who may pay. Owner: /wallet allow @name [condition], /wallet revoke @name',
     '• /stop — stop the answer I am working on',
     '• /queue — background jobs in line; owner/managers move one with /queue top <id> or /queue <id> <place>',
     '• /status — what I am recording',
@@ -2347,8 +2358,31 @@ async function handleGroupCommand(
     }
 
     case 'wallet': {
-      if (!canManage(group, msg.from?.id)) {
-        await say("Only the bot's owner or a manager can see the call-payment wallet.");
+      const [verb, who, ...rest] = args.split(/\s+/).filter(Boolean);
+      if (verb === 'allow' || verb === 'revoke') {
+        if (!isOwner(msg.from?.id)) {
+          await say("Only the bot's owner decides who may pay from the wallet.");
+          return;
+        }
+        const person = who ? findMember(chatId, who) : undefined;
+        if (!person) {
+          await say(`Use /wallet ${verb} @username${verb === 'allow' ? ' [condition]' : ''}. I only know people who have written in this group.`);
+          return;
+        }
+        try {
+          if (verb === 'allow') {
+            const a = grantApprover(chatId, person, rest.join(' '), msg.from?.id, senderLabel(senderOf(msg)));
+            await say(`✅ ${a.name} may now pay call payments from the wallet${a.condition ? `, on this condition: ${a.condition}` : ''}. /wallet revoke ${who} takes it back.`);
+          } else {
+            await say(revokeApprover(chatId, person.id, msg.from?.id) ? `${person.name} may no longer pay from the wallet.` : `${person.name} could not pay from the wallet anyway.`);
+          }
+        } catch (error) {
+          await say((error as Error).message);
+        }
+        return;
+      }
+      if (!canManage(group, msg.from?.id) && !approverOf(chatId, msg.from?.id ?? 0)) {
+        await say("Only the bot's owner, a manager or someone allowed to pay can see the call-payment wallet.");
         return;
       }
       await say(await walletSummary(chatId));

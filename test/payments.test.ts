@@ -183,12 +183,12 @@ test('requests: one open request per number, and no second payment right after o
   await pay.requestPayment(input('+6598765432'), d);
 });
 
-test('mock mode: only a manager can approve, approval pays nothing, a second tap does nothing', async () => {
+test('mock mode: only the owner or an allowed person can approve, approval pays nothing, a second tap does nothing', async () => {
   const f = makeFake();
   const d = deps(f, 'mock');
   const r = await pay.requestPayment(input(), d);
   const notManager = await pay.approvePayment(r.id, -100, 2, 'Bob', noProgress, d, mgr);
-  assert.match(notManager.toast, /Only the owner or a manager/);
+  assert.match(notManager.toast, /Only the owner, or someone the owner allowed/);
   assert.equal(pay.findPayment(r.id)?.status, 'awaiting');
   const wrongChat = await pay.approvePayment(r.id, -999, 1, 'William', noProgress, d, mgr);
   assert.match(wrongChat.toast, /Unknown/);
@@ -380,4 +380,27 @@ test('the card shows the real cost (one billed minute + fees) in sats and Singap
   assert.match(shown.text, /Deposit: 124 sats ≈ S\$0\.14\n/);
   assert.equal(shown.buttons?.[0][0].text, '✅ Pay (costs ~66 sats ≈ S$0.076)');
   assert.equal(pay.sgdText(66, undefined), '');
+});
+
+test('only the owner can let someone pay; that person can then pay, and the owner’s condition is shown', async () => {
+  const owner = (id: number | undefined) => id === 1;
+  assert.throws(() => pay.grantApprover(-100, { id: 5, name: 'Steven' }, 'x', 2, 'Bob', owner), /Only the bot's owner/);
+  const a = pay.grantApprover(-100, { id: 5, name: 'Steven' }, 'as long as he agrees the charge goes into PINtu split', 1, 'William', owner);
+  assert.equal(a.condition, 'as long as he agrees the charge goes into PINtu split');
+  assert.equal(pay.approverOf(-100, 5)?.name, 'Steven');
+  assert.equal(pay.approverOf(-999, 5), undefined); // per group
+
+  const f = makeFake();
+  const d = deps(f, 'live');
+  const r = await pay.requestPayment(input(), d);
+  // The default check: the owner or an allowed person. A manager who was not allowed cannot pay.
+  const notAllowed = await pay.approvePayment(r.id, -100, 7, 'Manager Max', noProgress, d);
+  assert.match(notAllowed.toast, /Only the owner, or someone the owner allowed/);
+  const res = await pay.approvePayment(r.id, -100, 5, 'Steven', noProgress, d);
+  assert.equal(res.request?.status, 'paid');
+  assert.match(pay.renderPayment(res.request!, d).text, /Approved by Steven \(owner's condition: as long as he agrees the charge goes into PINtu split\)/);
+
+  assert.throws(() => pay.revokeApprover(-100, 5, 5, owner), /Only the bot's owner/);
+  assert.equal(pay.revokeApprover(-100, 5, 1, owner), true);
+  assert.equal(pay.approverOf(-100, 5), undefined);
 });

@@ -58,7 +58,20 @@ import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { isErrorResponse, RunTrace } from './run-trace.js';
 import { RunInbox, userMessage, type SteerTarget } from './steering.js';
-import { describeStatus, expectedCost, findPayment, paymentSettings, refreshPayment, requestPayment, sgdText, type PayRequest } from './payments.js';
+import {
+  approverOf,
+  describeStatus,
+  expectedCost,
+  findPayment,
+  grantApprover,
+  listApprovers,
+  paymentSettings,
+  refreshPayment,
+  requestPayment,
+  revokeApprover,
+  sgdText,
+  type PayRequest,
+} from './payments.js';
 import { accountEnv, allLimitedMessage, isLimitText, noteLimitHit, pickAccount, PlanLimitError } from './accounts.js';
 import {
   changingTools,
@@ -98,6 +111,7 @@ import {
   getTopicName,
   groupDir,
   listTopicNames,
+  findMember,
   memberName,
   localTime,
   listNotes,
@@ -1254,7 +1268,7 @@ function secretaryTools(params: AskParams) {
       tools.push(
         tool(
           'call_payment_request',
-          'Ask for a Sats4AI phone call to be paid (owner/manager askers only). The bot gets the invoice from Sats4AI itself and posts it in the group with Pay/Cancel buttons; only the owner or a manager can tap Pay, and anyone may pay it from their own wallet instead. You never pay and never handle invoices. Then wait with call_payment_status, and place the call with the paymentId it returns, using exactly the same number, service and minutes.',
+          'Ask for a Sats4AI phone call to be paid (askers: the owner, managers, or people the owner allowed to pay). The bot gets the invoice from Sats4AI itself and posts it in the group with Pay/Cancel buttons; only the owner or people the owner allowed can tap Pay, and anyone may pay it from their own wallet instead. You never pay and never handle invoices. Then wait with call_payment_status, and place the call with the paymentId it returns, using exactly the same number, service and minutes.',
           {
             service: z
               .enum(['voice_bridge', 'place_call', 'ai_call'])
@@ -1263,8 +1277,8 @@ function secretaryTools(params: AskParams) {
             purpose: z.string().min(3).max(300).describe('One line: who is called and why. Shown to the approver, labelled as written by you.'),
           },
           async ({ service, phone, purpose }) => {
-            if (!canManage(group, params.askerId) || params.askerId === undefined) {
-              return failed('Only the bot\'s owner or a manager can ask for a paid call. Tell the asker that a manager needs to ask.');
+            if (params.askerId === undefined || !(canManage(group, params.askerId) || approverOf(chatId, params.askerId))) {
+              return failed('Only the bot\'s owner, a manager or someone the owner allowed to pay can ask for a paid call. Tell the asker.');
             }
             try {
               const req = await requestPayment({ chatId, threadId: params.threadId, asker: params.asker, askerId: params.askerId, service, phone, purpose });
@@ -1273,6 +1287,33 @@ function secretaryTools(params: AskParams) {
                 `Payment request #${req.id} posted: deposit ${req.amountSats} sats for ${req.minutes} min; the real cost is about ${expectedCost(req).sats} sats${sgdText(expectedCost(req).sats, req.sgdPerBtc)} even if nobody answers (tell the asker that); the call may last at most ${req.maxSeconds} s; to ${req.phone} (${req.mode === 'live' ? 'live' : 'MOCK mode: approving it pays nothing, so no real call can follow unless someone pays the invoice from their own wallet'}). ` +
                   `It expires at ${new Date(req.expiresAt).toISOString()}. Tell the asker it is waiting for a manager's tap or a payment, then call call_payment_status with request_id "${req.id}".`,
               );
+            } catch (error) {
+              return failed((error as Error).message);
+            }
+          },
+        ) as never,
+        tool(
+          'wallet_payer',
+          'Owner only: let a person pay call payments from the owner\'s wallet (with an optional condition the owner states, e.g. "as long as he agrees the charge goes into PINtu split"), take that right back, or list who has it. Use exactly the person the owner named (an @username or the name as it appears in the group).',
+          {
+            action: z.enum(['allow', 'revoke', 'list']),
+            person: z.string().max(80).optional().describe('@username or display name, as in the group'),
+            condition: z.string().max(300).optional().describe("The owner's condition in the owner's words"),
+          },
+          async ({ action, person, condition }) => {
+            if (action === 'list') {
+              const list = listApprovers(chatId);
+              return ok(list.length ? list.map((a) => `${a.name}${a.condition ? ` (if: ${a.condition})` : ''}, allowed by ${a.grantedBy}`).join('\n') : 'Only the owner can pay from the wallet.');
+            }
+            if (!isOwner(params.askerId)) return failed("Only the bot's owner decides who may pay from the wallet; tell the asker.");
+            const member = person ? findMember(chatId, person) : undefined;
+            if (!member) return failed(`I do not know "${person ?? ''}" in this group (they must have written here). Ask the owner for their @username.`);
+            try {
+              if (action === 'allow') {
+                const a = grantApprover(chatId, member, condition, params.askerId, params.asker);
+                return ok(`${a.name} may now pay call payments from the wallet${a.condition ? ` on this condition: ${a.condition}` : ''}. Confirm it to the owner.`);
+              }
+              return ok(revokeApprover(chatId, member.id, params.askerId) ? `${member.name} may no longer pay from the wallet.` : `${member.name} had no right to pay anyway.`);
             } catch (error) {
               return failed((error as Error).message);
             }
