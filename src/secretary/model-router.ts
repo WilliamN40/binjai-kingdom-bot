@@ -6,7 +6,8 @@
  * multi-step research, careful judgement or keeps failing. Some requests skip the small model
  * altogether: background jobs, anything about code/PRs/deploys, bookings and payments, messages and
  * phone calls to people outside the group, group settings, requests to automate something (repeat,
- * react on its own, add a feature) and complaints about the bot's own output or eval labels. Fable is only used when someone names it.
+ * react on its own, add a feature), complaints about the bot's own output or eval labels, and a short
+ * go-ahead ("yes do that", "juga") right after a run that ended on the default model. Fable is only used when someone names it.
  *
  * Nothing here applies when a model was chosen on purpose: a job or task that carries its own
  * model, a group whose owner or manager set /model to a specific model, or a scheduled task
@@ -39,6 +40,12 @@ export interface RouteInput {
   scheduled?: boolean;
   question: string;
   repliedTo?: string;
+  /**
+   * What this message follows: the model the run it follows ended on (the run that posted the bot
+   * message it replies to, or the asker's own last run in this topic in the last 15 minutes), its
+   * raw text without added context, and whether it replies to and mentions the bot.
+   */
+  followUp?: { model?: string; text: string; repliesToBot: boolean; mentionsBot: boolean };
 }
 
 /** The group's default model: what answers ran on before the router, and what escalation goes to. */
@@ -103,7 +110,7 @@ const STRONG_RULES: [label: string, pattern: RegExp][] = [
   // #General and a wrongly edited message (msgs 33917, 33920, 34006, 34093).
   [
     'feedback',
-    /\b(?:jelek|jlek|ngaco|ngawur|kecewa|disappointed|minim literasi|eval|evals|knp lu|kenapa lu|kok lu|why did you|why do you keep|you keep|stop (?:doing|sending|posting|replying)|jangan (?:kirim|ngirim|post|posting|ngetik|bales|balas)|masi(?:h)? (?:dikirim|ngetik|ngirim|kirim))\b/i,
+    /(?:^|\s)\/eval\b|\b(?:jelek|jlek|ngaco|ngawur|kecewa|disappointed|minim literasi|eval (?:dataset|set|label|labels)|(?:knp|kenapa|kok) (?:lu|km|kamu|bot)\s+(?:\w+\s+){0,2}?(?:jadi|jdi|masi|masih|kirim|ngirim|ubah|ngubah|post|posting|ngetik|bales|balas|hapus|ngapus|delete|edit|ngedit|salah)|why did you|why do you keep|you keep|stop (?:doing|sending|posting|replying)|jangan (?:kirim|ngirim|post|posting|ngetik|bales|balas)|masi(?:h)? (?:dikirim|ngetik|ngirim|kirim))\b/i,
   ],
 ];
 
@@ -119,6 +126,24 @@ export function strongReason(question: string, repliedTo?: string): string | und
   return undefined;
 }
 
+// A short go-ahead or "same again" right after a run that did real work belongs to that work:
+// "yes do that", "juga", "lanjut", "ok install" (run traces, 2 Dec: 9 of 17 held-out misses).
+const MENTION_OR_LINK = /@\w+|https?:\/\/\S+|\(quoting "[^"]*"\)/g;
+const CONTINUATION =
+  /^(?:(?:ok(?:e|ay)?|oke+|sip|yes|ya+|iya+|yup|yep|y|sure|gas+|go(?: ahead)?|proceed|continue|lanjut(?:kan|in)?|terus(?:in|kan)?|do (?:it|that|this)|(?:yes|ok|ya)[, ]+(?:do|lanjut|gas|go)\w*(?: (?:it|that|this|all))?|please do|pls do|approved?|setuju|boleh|juga|(?:ini|itu|yg ini|yang ini) juga|same(?: for \w+)?|sama(?:in)?|again|lagi|ulang(?:i|in)?|retry|coba lagi|one more|satu lagi|both|semua(?:nya)?|all of (?:them|it)|all)\b[\s\S]{0,25})?$/i;
+
+/**
+ * True for a short go-ahead or "this one too": at most 40 characters once mentions and links are
+ * gone, starting with a yes/continue/too word. A message of only mentions counts only when it
+ * mentions the bot and replies to one of its messages (a bare mention under someone else's
+ * message is usually a new question about that message).
+ */
+export function isContinuation(followUp: { text: string; repliesToBot: boolean; mentionsBot: boolean }): boolean {
+  const text = followUp.text.replace(MENTION_OR_LINK, ' ').trim().replace(/^[\s.,!?:;-]+|[\s.,!?:;-]+$/g, '');
+  if (!text) return followUp.repliesToBot && followUp.mentionsBot;
+  return text.length <= 40 && CONTINUATION.test(text);
+}
+
 /** The model a run starts on. */
 export function routeModel(input: RouteInput): ModelRoute {
   if (input.model) return { model: input.model, kind: 'fixed', reason: 'run model' };
@@ -131,6 +156,10 @@ export function routeModel(input: RouteInput): ModelRoute {
   const reason = strongReason(input.question, input.repliedTo);
   if (reason) return { model, kind: 'strong', reason };
   const fast = fastModel();
+  // A go-ahead for work the default model was doing stays on it.
+  if (input.followUp?.model && input.followUp.model !== fast && isContinuation(input.followUp)) {
+    return { model, kind: 'strong', reason: 'follow-up' };
+  }
   // Nothing to save when the small model is the default anyway.
   if (fast === model) return { model, kind: 'fixed', reason: 'fast is default' };
   return { model: fast, kind: 'fast', reason: 'default' };

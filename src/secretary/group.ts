@@ -12,7 +12,8 @@ import { config } from '../config.js';
 import { processMessageForTelegram, splitMessage } from '../telegram/markdown.js';
 import type { ImageAttachment } from '../providers/types.js';
 import { askSecretary, describeSettings, messageLinkBase, type StartedJob } from './agent.js';
-import { defaultModel, describeModelSetting, fastModel, routerEnabled } from './model-router.js';
+import { defaultModel, describeModelSetting, fastModel, routerEnabled, type RouteInput } from './model-router.js';
+import { lastRunModel, modelOfBotMessage, noteRunModel } from './run-models.js';
 import { describeContent, formatMessageBody, senderLabel, senderOf, topicNameFromReply } from './format.js';
 import { sendBackup } from './backup.js';
 import {
@@ -970,7 +971,12 @@ async function answer(
   };
   steering.link(chatId, msg.message_id, steerTarget);
   noteSeenText(msg);
-  const linkToRun = (messageId: number) => steering.link(chatId, messageId, steerTarget);
+  // What this run posts, so a reply to any of it can follow the model it ended on (run-models.ts).
+  const postedIds: number[] = [];
+  const linkToRun = (messageId: number) => {
+    postedIds.push(messageId);
+    steering.link(chatId, messageId, steerTarget);
+  };
   // Jobs this answer starts: the message announcing them also leads to them.
   const startedJobs: string[] = [];
   // What the run does, for its usage line, kept here so a failed run is logged too.
@@ -1012,6 +1018,7 @@ async function answer(
       }
       if (!sent) return;
       recordBotMessage(me, sent, text, `reply to msg ${msg.message_id} by ${senderOf(msg).name}`, answerTopic);
+      postedIds.push(sent.message_id);
       for (const jobId of startedJobs) linkToJob(chatId, jobId, sent.message_id);
     };
     // Passes this question to another running answer or job it belongs to (steer_running_work).
@@ -1068,6 +1075,7 @@ async function answer(
           topic,
           threadId: target.threadId,
           repliedTo: replied ? `[${localTime(new Date(replied.date * 1000)).stamp}] ${formatMessageBody(replied)}` : undefined,
+          followUp: ask.viaHook ? undefined : followUpOf(chatId, me, msg, replied, ask.question),
           images: attachments.images.length ? attachments.images : undefined,
           sendFile: fileSender(api, me, target, answerTopic, linkToRun),
           showPayment: paymentShower(api, me, target, answerTopic),
@@ -1102,6 +1110,7 @@ async function answer(
     stopTyping();
     noteAnswerOutcome(api, true);
     logUsage(chatId, usageOfRun(usageBase, result));
+    if (!ask.viaHook) noteRunModel(chatId, { userId: msg.from?.id, thread: usageBase.thread, model: trace.model, messageIds: postedIds });
 
     const cost = result.costUsd !== undefined ? ` $${result.costUsd.toFixed(4)}` : '';
     console.log(
@@ -1141,6 +1150,18 @@ async function answer(
     // question passed on to another run keeps its ✍ until that run ends.
     clearMarks(api, chatId, [msg.message_id, ...steerTarget.steered].filter((id) => !(passedOn && id === msg.message_id)));
   }
+}
+
+/**
+ * What a question follows, for the model router: the model of the run that posted the bot message
+ * it replies to, or else of the asker's own last run in this topic (last 15 minutes).
+ */
+function followUpOf(chatId: number, me: BotFullInfo, msg: Message, replied: Message | undefined, text: string): RouteInput['followUp'] {
+  const repliesToBot = replied?.from?.id === me.id;
+  const thread = msg.is_topic_message ? msg.message_thread_id : undefined;
+  const model = (repliesToBot && replied ? modelOfBotMessage(chatId, replied.message_id) : undefined) ?? lastRunModel(chatId, msg.from?.id, thread);
+  if (!model) return undefined;
+  return { model, text, repliesToBot, mentionsBot: new RegExp(`@${me.username}\\b`, 'i').test(text) };
 }
 
 /**
@@ -1371,6 +1392,8 @@ async function runJob(job: JobSpec): Promise<void> {
           const text = `🧰 ${title}${index ? ' (follow-up)' : ''}\n${answerText}`;
           const sent = await sendFormatted(api, replyTarget, text);
           if (sent) recordBotMessage(me, sent, text, `background job ${id} for ${job.askerName}`, topic);
+          // A go-ahead in reply to a job's report ("merge 25 26", "yes do that") follows the job's model.
+          if (sent) noteRunModel(chatId, { model: trace.model, messageIds: [sent.message_id] });
         },
       },
       entry.controller,
