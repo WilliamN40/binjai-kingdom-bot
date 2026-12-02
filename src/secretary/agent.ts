@@ -1754,7 +1754,10 @@ export async function collectAnswers(
       if (message.type === 'rate_limit_event') {
         recordRateLimit(message.rate_limit_info, new Date(), account);
         if (message.rate_limit_info?.status === 'rejected') limitSeen = true;
+      } else if (message.type === 'system' && message.subtype === 'compact_boundary') {
+        trace?.noteCompaction(message.compact_metadata?.pre_tokens);
       } else if (message.type === 'assistant') {
+        trace?.noteContext(message.message.usage);
         const parts = message.message.content
           .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
           .map((block) => block.text);
