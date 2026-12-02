@@ -1490,6 +1490,7 @@ export function buildSecretaryOptions(
       ? { plugins: [{ type: 'local' as const, path: groupSkills.pluginDir, skipMcpDiscovery: true }], skills: groupSkills.names.map((name) => `${SKILLS_PLUGIN}:${name}`) }
       : { skills: [] }),
     persistSession: false,
+    ...jobCompactSettings(params),
     maxTurns: params.maxTurns ?? config.SECRETARY_MAX_TURNS,
     abortController,
     env: subprocessEnv(),
@@ -1498,6 +1499,17 @@ export function buildSecretaryOptions(
       if (config.CLAUDE_SDK_LOG_LEVEL !== 'off') console.error('[Secretary stderr]:', data.trimEnd());
     },
   };
+}
+
+/**
+ * Background jobs compact their conversation at a smaller window than Claude Code's 1M default, so
+ * a long build does not re-send hundreds of thousands of tokens of old tool output on every turn.
+ * Passed as flag settings (they apply even with settingSources: []). Answers and tasks are left alone.
+ */
+export function jobCompactSettings(params: Pick<AskParams, 'background'>): { settings?: { autoCompactEnabled: boolean; autoCompactWindow: number } } {
+  const window = config.SECRETARY_JOB_COMPACT_WINDOW;
+  if (!params.background || !window) return {};
+  return { settings: { autoCompactEnabled: true, autoCompactWindow: Math.max(100_000, window) } };
 }
 
 export async function askSecretary(params: AskParams, abortController = new AbortController()): Promise<AskResult> {
