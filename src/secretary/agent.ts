@@ -72,7 +72,7 @@ import {
   sgdText,
   type PayRequest,
 } from './payments.js';
-import { selfCheck, type CheckModel, type SelfCheckContext } from './self-check.js';
+import { appendSelfCheckCase, selfCheck, selfCheckCase, type CheckModel, type SelfCheckContext } from './self-check.js';
 import { accountEnv, allLimitedMessage, isLimitText, noteLimitHit, pickAccount, PlanLimitError } from './accounts.js';
 import {
   changingTools,
@@ -1580,12 +1580,20 @@ async function runSecretary(
     const mode = config.SECRETARY_SELF_CHECK;
     if (final && mode !== 'off') {
       const check = selfCheck(final, selfCheckContext(params, toolsUsed), { mode, timeoutMs: config.SECRETARY_SELF_CHECK_TIMEOUT_MS, model: selfCheckRuntime.model });
+      const caseFile = path.join(groupDir(params.group.chatId), 'selfcheck.jsonl');
+      const draft = final;
       if (mode === 'fix') {
         const result = await check;
         trace.noteSelfCheck(result);
+        appendSelfCheckCase(caseFile, selfCheckCase(draft, result));
         final = result.text;
       } else {
-        checks.push(check.then((result) => trace.noteSelfCheck(result)));
+        checks.push(
+          check.then((result) => {
+            trace.noteSelfCheck(result);
+            appendSelfCheckCase(caseFile, selfCheckCase(draft, result));
+          }),
+        );
       }
     }
     if (final) trace.postedAnswers++;

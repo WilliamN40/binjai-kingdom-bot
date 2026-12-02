@@ -12,6 +12,9 @@
  * post the original draft. The checker only reads the draft; it never runs tools.
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
+
 export type SelfCheckMode = 'off' | 'log' | 'fix';
 
 export type SelfCheckVerdict = 'pass' | 'fixed' | 'flagged' | 'error' | 'timeout' | 'skipped';
@@ -33,6 +36,8 @@ export interface SelfCheckResult {
   /** Short issue codes, for the usage log (never message text). */
   issues: string[];
   ms: number;
+  /** The fix the checker proposed (used or not), so log mode can be judged before fix mode is on. */
+  proposed?: string;
 }
 
 /** Runs the small model once on a prompt and returns its text; aborts with the signal. */
@@ -47,9 +52,33 @@ const NOTE_NUMBER = /\b(?:notes?|catatan)\s*#\s*\d+/i;
 const TABLE_ROW = /^\s*\|.*\|\s*$/m;
 const HEADING = /^#{1,6}\s+\S/m;
 
+// Language (William, owner, 27 Nov msg 29765: "stop using assorted languages, answer in English for
+// everyone", after per-person Chinese and Javanese requests). English vs Indonesian is not judged:
+// answers in the asker's Indonesian were never objected to, so only other languages are flagged.
+const CJK = /[぀-ヿ㐀-鿿가-힯]/g;
+const LATIN_WORD = /[A-Za-zÀ-ɏ]+/g;
+const JAVANESE = /\b(?:kula|sampun|nggih|inggih|panjenengan|menika|sakmenika|badhe|boten|dados|kaliyan|saking|wonten)\b/gi;
+const NOT_PROSE = /https?:\/\/\S+|`[^`]*`|\[[^\]]*\]\([^)]*\)|_?\(\s*(?:Translation|Terjemahan)\s*:[\s\S]*?\)_?/gi;
+
+/**
+ * 'cjk' or 'javanese' when that is the main language of the text, else undefined. One CJK character
+ * counts like one word, so a reading or a quoted name inside an English sentence does not count.
+ */
+export function otherLanguage(text: string): 'cjk' | 'javanese' | undefined {
+  const prose = text.replace(NOT_PROSE, '');
+  const cjk = (prose.match(CJK) ?? []).length;
+  const words = (prose.match(LATIN_WORD) ?? []).length;
+  if (cjk && cjk / (cjk + words) > 0.5) return 'cjk';
+  if ((prose.match(JAVANESE) ?? []).length >= 3) return 'javanese';
+  return undefined;
+}
+
 /** Problems a regex can see for sure, before any model is asked. */
-export function codeIssues(draft: string): string[] {
+export function codeIssues(draft: string, question = ''): string[] {
   const issues: string[] = [];
+  const language = otherLanguage(draft);
+  // Writing back in the language the asker used (or a reading/translation they asked for) is fine.
+  if (language && otherLanguage(question) !== language) issues.push('language');
   if (NOTE_NUMBER.test(draft)) issues.push('note_number');
   if (TABLE_ROW.test(draft) || HEADING.test(draft)) issues.push('markdown');
   return issues;
@@ -58,19 +87,18 @@ export function codeIssues(draft: string): string[] {
 export const CHECK_SYSTEM = `You check a Telegram bot's draft answer before it is posted in a group chat. You never answer the question yourself.
 
 Flag ONLY these problems:
-- language: the draft is not in the main language of the question (Indonesian and English mixed with slang is normal: follow the question's main language; a house rule or the asker's own preference can override this, so do not flag when unsure).
 - format: the house rules require a layout (for example a callout quote block at the top) and the draft is longer than two or three lines but ignores it. One-line replies, link pointers and scheduled posts are exempt when the rules say so.
 - note_number: the draft mentions a note by its number ("note #12").
 - markdown: the draft uses a Markdown table (| a | b |) or a heading (# Title), which Telegram does not render.
 - outside_contact: the draft says the bot sent a message, email, DM or call to someone outside the group, and nothing in the question shows that the asker approved that exact message.
 
-Do not flag tone, length, wording, facts or anything else.
+Do not flag the language (it is checked separately), tone, length, wording, facts or anything else.
 
 Reply with one JSON object and nothing else:
 {"ok": true}
 or
 {"ok": false, "issues": ["format"], "fixed": "<the whole corrected draft>"}
-"fixed" changes only what the issues need (layout, language, removing a note number, turning a table into bullets) and keeps every fact, link, number, @mention and emoji of the draft. Leave "fixed" out when the problem cannot be fixed by editing the text (outside_contact).`;
+"fixed" changes only what the issues need (layout, removing a note number, turning a table into bullets) and keeps every fact, link, number, @mention and emoji of the draft. Leave "fixed" out when the problem cannot be fixed by editing the text (outside_contact).`;
 
 export function checkPrompt(draft: string, ctx: SelfCheckContext, allowFix: boolean): string {
   return [
@@ -149,15 +177,17 @@ export async function selfCheck(
   opts: { mode: SelfCheckMode; timeoutMs: number; model: CheckModel },
 ): Promise<SelfCheckResult> {
   const started = Date.now();
+  let proposed: string | undefined;
   const done = (verdict: SelfCheckVerdict, text: string, issues: string[] = []): SelfCheckResult => ({
     verdict,
     text: opts.mode === 'fix' ? text : draft,
     issues,
     ms: Date.now() - started,
+    ...(proposed ? { proposed } : {}),
   });
   if (opts.mode === 'off' || !draft.trim()) return done('skipped', draft);
 
-  const found = codeIssues(draft);
+  const found = codeIssues(draft, ctx.question);
   const allowFix = draft.length <= MAX_FIX_CHARS;
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
@@ -170,6 +200,7 @@ export async function selfCheck(
     ]);
     const reply = parseReply(raw);
     if (!reply) return codeOnly(found, draft, done, 'error');
+    proposed = reply.fixed;
     const issues = [...new Set([...found, ...reply.issues])];
     if (reply.ok && !found.length) return done('pass', draft);
     if (reply.fixed && allowFix && fixKeepsFacts(draft, reply.fixed)) {
@@ -198,5 +229,36 @@ function codeOnly(
 class TimeoutError extends Error {
   constructor() {
     super('self-check timed out');
+  }
+}
+
+const CASE_LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+/**
+ * One line per draft the check did not pass (flagged, fixed, error or timeout): the draft, the
+ * proposed fix and whether that fix keeps every fact. Labelled offline before fix mode is switched
+ * on (/work/evals/selfcheck_week). The draft is the bot's own answer, which the transcript holds
+ * anyway; nothing a member wrote is stored. The file stops growing at 5 MB.
+ */
+export function selfCheckCase(draft: string, result: SelfCheckResult, now = new Date()): Record<string, unknown> | undefined {
+  if (result.verdict === 'pass' || result.verdict === 'skipped') return undefined;
+  return {
+    t: now.toISOString(),
+    verdict: result.verdict,
+    issues: result.issues,
+    ms: result.ms,
+    draft,
+    ...(result.proposed ? { proposed: result.proposed, keepsFacts: fixKeepsFacts(draft, result.proposed) } : {}),
+  };
+}
+
+export function appendSelfCheckCase(file: string, entry: Record<string, unknown> | undefined): void {
+  if (!entry) return;
+  try {
+    if (fs.existsSync(file) && fs.statSync(file).size > CASE_LOG_MAX_BYTES) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, JSON.stringify(entry) + '\n');
+  } catch (error) {
+    console.warn('[SelfCheck] Could not log a case:', (error as Error).message);
   }
 }

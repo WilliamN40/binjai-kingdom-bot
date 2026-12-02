@@ -96,6 +96,41 @@ test('note numbers are removed even without the model; tables and headings are f
   assert.equal(missed.text, 'I saved it in note for 3 days.');
 });
 
+test('language: only a language other than English/Indonesian is flagged, unless the asker wrote in it', () => {
+  // Answers from before William's English-for-everyone rule (27 Nov, msgs 29300, 29310).
+  assert.deepEqual(sc.codeIssues('好的，从现在起你问的问题我都用中文回答，已经记下来了 👍', 'make your replies 2 sentences'), ['language']);
+  assert.deepEqual(sc.codeIssues('Inggih, sampun kula cathet 👍 Wiwit sakmenika pitakenan saking William badhe kula wangsuli', 'ok'), ['language']);
+  // English or Indonesian, whichever the asker used: never judged.
+  assert.deepEqual(sc.codeIssues('Iya, Singapura sekitar 2× lebih mahal.', 'how much more expensive is SG?'), []);
+  assert.deepEqual(sc.codeIssues('Singapore is about 2x pricier.', 'beda harga berapa jauh'), []);
+  // A reading or a quote in another script inside an English/Indonesian answer is fine.
+  assert.deepEqual(sc.codeIssues('史蒂芬 is read shǐ dì fēn: "Steven" written in Chinese characters, one per syllable.', 'how to read this hanzi'), []);
+  // A Chinese answer with an English translation underneath is still a Chinese answer (msg 29371).
+  assert.deepEqual(sc.codeIssues('好的，从现在起回答你的问题最多两句，已经记下来了 👍 别人的回答长度不变，因为两句的规则只有你自己选了。\n_(Translation: OK, from now on my answers to your questions are at most two sentences.)_', 'make your replies 2 sentences long'), ['language']);
+  // The asker wrote in Chinese: answering in Chinese is fine.
+  assert.deepEqual(sc.codeIssues('可以，明天下午三点。', '明天几点？'), []);
+  // The model is not asked about language any more.
+  assert.match(sc.CHECK_SYSTEM, /Do not flag the language/);
+  assert.doesNotMatch(sc.CHECK_SYSTEM, /- language:/);
+});
+
+test('log mode keeps the proposed fix for offline labelling, never a passed draft', async () => {
+  const draft = 'Line one\nLine two\nLine three\nLine four';
+  const fixed = '> 🎯 Ask: x\nLine one\nLine two\nLine three\nLine four';
+  const logged = await check(draft, reply({ ok: false, issues: ['format'], fixed }), 'log');
+  assert.equal(logged.text, draft, 'log mode never changes the post');
+  assert.equal(logged.proposed, fixed);
+  const entry = sc.selfCheckCase(draft, logged);
+  assert.deepEqual([entry?.verdict, entry?.proposed, entry?.keepsFacts, entry?.draft], ['fixed', fixed, true, draft]);
+  assert.equal(sc.selfCheckCase('Baik!', await check('Baik!', reply({ ok: true }), 'log')), undefined);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-case-'));
+  const file = path.join(dir, 'g', 'selfcheck.jsonl');
+  sc.appendSelfCheckCase(file, entry);
+  sc.appendSelfCheckCase(file, undefined);
+  assert.equal(fs.readFileSync(file, 'utf8').trim().split('\n').length, 1);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('outside contact is only flagged, never rewritten; long drafts are checked but not rewritten', async () => {
   const draft = 'Done, I emailed the landlord.';
   const flagged = await check(draft, reply({ ok: false, issues: ['outside_contact'] }));
