@@ -107,6 +107,7 @@ import {
   setMcpEnabled,
   setMcpManagersOnly,
 } from './mcp.js';
+import { selectNotes, serverRelevant, shortLine, wantsHooks, wantsSchedules } from './prompt-diet.js';
 import { HOOK_EVENTS, describeHook, listHooks, madeHook, removeHook, saveHook, setHookEnabled, setHookWhen } from './hooks.js';
 import { formatSilentHours, parseSilentHours } from './silent-hours.js';
 import {
@@ -483,16 +484,27 @@ function buildPrompt(params: AskParams): string {
     timeZone: config.SECRETARY_TIMEZONE,
   }).format(now);
 
-  const notes = readNotes(group.chatId);
+  const diet = config.SECRETARY_PROMPT_DIET;
+  // What the question is about: the question itself and what it replies to.
+  const about = repliedTo ? `${question}\n${repliedTo}` : question;
+  const notes = diet ? selectNotes(listNotes(group.chatId), about, asker).text : readNotes(group.chatId);
   const recent = recentContext(group.chatId, config.SECRETARY_CONTEXT_CHARS, topic);
   const topics = group.isForum ? listTopicNames(group.chatId) : [];
   const schedules = config.SECRETARY_SCHEDULES ? listSchedules(group.chatId) : [];
 
   const sections: string[] = [];
   if (notes) sections.push(`<notes>\n${notes}\n</notes>`);
-  if (schedules.length) sections.push(`<schedules>\n${schedules.map(describeSchedule).join('\n')}\n</schedules>`);
+  if (schedules.length) {
+    const full = !diet || params.scheduled || wantsSchedules(about, schedules.map((s) => s.id));
+    const lines = schedules.map((s) => (full ? describeSchedule(s) : shortLine(describeSchedule(s))));
+    sections.push(`<schedules>${full ? '' : ' (shortened; ask about schedules or reminders for the full list)'}\n${lines.join('\n')}\n</schedules>`);
+  }
   const hooks = sandboxEnabled() && config.SECRETARY_HOOKS ? listHooks(group.chatId) : [];
-  if (hooks.length) sections.push(`<hooks>\n${hooks.map(describeHook).join('\n')}\n</hooks>`);
+  if (hooks.length) {
+    const full = !diet || wantsHooks(about, hooks.map((h) => h.name));
+    const lines = hooks.map((h) => (full ? describeHook(h) : shortLine(describeHook(h))));
+    sections.push(`<hooks>${full ? '' : ' (shortened; ask about hooks for the full list)'}\n${lines.join('\n')}\n</hooks>`);
+  }
   sections.push(`<settings>\n${describeSettings(group)}\n</settings>`);
   const others = describeOtherWork(group.chatId, params.workId);
   if (others) sections.push(`<running>\nAlso running in this group right now, besides you:\n${others}\n</running>`);
@@ -1459,7 +1471,16 @@ export function buildSecretaryOptions(
   // The group's own MCP servers, each running in its sandbox behind the bridge.
   // Servers marked "owner and managers only" are only started for them (never for hooks or schedules).
   const groupMcp = sandboxEnabled()
-    ? sdkMcpServers(group.chatId, sandboxUidFor(group.chatId), { manager: canManage(group, params.askerId) })
+    ? sdkMcpServers(
+        group.chatId,
+        sandboxUidFor(group.chatId),
+        { manager: canManage(group, params.askerId) },
+        // Prompt diet: servers the question does not point at stay behind tool search. Background
+        // jobs and scheduled tasks keep everything up front: their work is harder to guess.
+        config.SECRETARY_PROMPT_DIET && !params.background && !params.scheduled
+          ? (name) => serverRelevant(name, params.repliedTo ? `${params.question}\n${params.repliedTo}` : params.question)
+          : undefined,
+      )
     : {};
   const groupMcpNames = Object.keys(groupMcp);
 

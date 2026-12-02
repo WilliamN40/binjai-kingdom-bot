@@ -191,13 +191,16 @@ export function sdkMcpServers(
   chatId: number,
   uid: number,
   asker: { manager: boolean } = { manager: false },
-): Record<string, { type: 'stdio'; command: string; args: string[]; env: Record<string, string> }> {
+  /** Prompt diet: servers this returns false for are deferred behind tool search (alwaysLoad false). */
+  loadUpFront?: (name: string) => boolean,
+): Record<string, { type: 'stdio'; command: string; args: string[]; env: Record<string, string>; alwaysLoad?: boolean }> {
   const launch = bridgeLaunch();
-  const result: Record<string, { type: 'stdio'; command: string; args: string[]; env: Record<string, string> }> = {};
+  const result: Record<string, { type: 'stdio'; command: string; args: string[]; env: Record<string, string>; alwaysLoad?: boolean }> = {};
   for (const server of activeMcpServers(chatId)) {
     if (server.managersOnly && !asker.manager) continue;
     result[server.name] = {
       type: 'stdio',
+      ...(loadUpFront && !loadUpFront(server.name) ? { alwaysLoad: false } : {}),
       command: launch.command,
       args: launch.args,
       env: {
