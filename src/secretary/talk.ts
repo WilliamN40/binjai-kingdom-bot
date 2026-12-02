@@ -18,6 +18,12 @@
  * the callee's name) comes from the ticket or the bot's own member record, never from the
  * machine's "start"; a "start" without a live ticket is handled like an incoming call. Every
  * call leaves its transcript in the group, outgoing ones included.
+ *
+ * No ticket exists before an approver says OK: phone_talk only files a request, the bot posts it
+ * in the group as a card (callee, opening line, purpose, who asked), and only the owner or a
+ * manager (by Telegram id) can approve it, with the card's OK button or a reply "OK" to the card,
+ * within 3 hours. One OK issues exactly one ticket, so one call. The asker's own request is never
+ * its own OK, even when the asker is an approver (as with the workspace's outbound gate).
  */
 import { randomBytes } from 'node:crypto';
 import * as net from 'node:net';
@@ -31,6 +37,7 @@ import { getGroup, listGroups, sandboxUidFor, type GroupState } from './state.js
 import { groupDir, memberName } from './transcript.js';
 import { userMessage } from './steering.js';
 import { quietRedirect } from './quiet-topics.js';
+import { runInSandbox } from './sandbox.js';
 
 const MAX_TURNS = 30;
 
@@ -46,6 +53,8 @@ interface Ticket {
   asker: string;
   /** Who is called, as the asker's run named them (shown only when the callee is not in the member record). */
   person: string;
+  /** The approver whose OK issued this ticket (shown in the transcript). */
+  approvedBy: string;
   expires: number;
 }
 const tickets = new Map<string, Ticket>();
@@ -60,7 +69,7 @@ const oneLine = (t: string, max: number) => t.replace(/\s+/g, ' ').trim().slice(
  */
 export function registerOutgoingCall(
   chatId: number,
-  info: { purpose: string; opening: string; asker: string; person?: string },
+  info: { purpose: string; opening: string; asker: string; person?: string; approvedBy?: string },
   now = Date.now(),
 ): string | undefined {
   for (const [id, t] of tickets) if (t.expires < now) tickets.delete(id);
@@ -72,6 +81,7 @@ export function registerOutgoingCall(
     opening: oneLine(info.opening, 400),
     asker: oneLine(info.asker, 80),
     person: oneLine(info.person ?? '', 80),
+    approvedBy: oneLine(info.approvedBy ?? '', 80),
     expires: now + 10 * 60_000,
   });
   return id;
@@ -83,6 +93,180 @@ export function takeTicket(chatId: number, id: unknown, now = Date.now()): Ticke
   if (!t || t.chatId !== chatId || t.expires < now) return undefined;
   tickets.delete(id as string);
   return t;
+}
+
+/**
+ * An outgoing call someone asked for that still waits for an approver's OK. It is not a ticket:
+ * its id only names the card (it is visible in the group), and the machine can never use it.
+ */
+export interface PendingCall {
+  id: string;
+  chatId: number;
+  person: string;
+  opening: string;
+  purpose: string;
+  asker: string;
+  askerId: number;
+  threadId?: number;
+  /** The card the approvers see (an OK counts only on this message). */
+  messageId?: number;
+  created: number;
+  expires: number;
+  /** Set while the asking run still waits: it then gets the ticket and places the call itself. */
+  waiter?: (ticket: string | undefined, why: string) => void;
+}
+const pendingCalls = new Map<string, PendingCall>();
+/** How long an approval request stays open (the outbound gate's 3 hours). */
+export const APPROVAL_TTL_MS = 3 * 60 * 60_000;
+const MAX_PENDING_CALLS = 3;
+
+function sweepPending(now: number): void {
+  for (const [id, p] of pendingCalls) {
+    if (p.expires >= now) continue;
+    pendingCalls.delete(id);
+    p.waiter?.(undefined, 'The approval request expired.');
+  }
+}
+
+/** Files an outgoing call for approval (no ticket yet), or undefined when too many are waiting. */
+export function requestOutgoingCall(
+  chatId: number,
+  info: { person: string; opening: string; purpose: string; asker: string; askerId: number; threadId?: number },
+  now = Date.now(),
+): PendingCall | undefined {
+  sweepPending(now);
+  if ([...pendingCalls.values()].filter((p) => p.chatId === chatId).length >= MAX_PENDING_CALLS) return undefined;
+  const p: PendingCall = {
+    id: randomBytes(8).toString('hex'),
+    chatId,
+    person: oneLine(info.person, 80),
+    opening: oneLine(info.opening, 400),
+    purpose: oneLine(info.purpose, 600),
+    asker: oneLine(info.asker, 80),
+    askerId: info.askerId,
+    threadId: info.threadId,
+    created: now,
+    expires: now + APPROVAL_TTL_MS,
+  };
+  pendingCalls.set(p.id, p);
+  return p;
+}
+
+export function findPendingCall(chatId: number, id: string, now = Date.now()): PendingCall | undefined {
+  sweepPending(now);
+  const p = pendingCalls.get(id);
+  return p && p.chatId === chatId ? p : undefined;
+}
+
+/** The pending call whose card is this message, if any. */
+export function pendingCallByMessage(chatId: number, messageId: number, now = Date.now()): PendingCall | undefined {
+  sweepPending(now);
+  return [...pendingCalls.values()].find((p) => p.chatId === chatId && p.messageId === messageId);
+}
+
+/** Drops a request whose card could not be posted (no call). */
+export function cancelPendingCall(chatId: number, id: string): void {
+  const p = pendingCalls.get(id);
+  if (p && p.chatId === chatId) pendingCalls.delete(id);
+}
+
+export function setPendingCallMessage(chatId: number, id: string, messageId: number): void {
+  const p = pendingCalls.get(id);
+  if (p && p.chatId === chatId) p.messageId = messageId;
+}
+
+/** The text of the approval card: exactly what will be said and to whom. */
+export function renderPendingCall(p: PendingCall): string {
+  const until = new Date(p.expires).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: config.SECRETARY_TIMEZONE });
+  return (
+    `📞 Call request ${p.id}: ${p.asker} wants the bot to call someone from the group's Telegram account.\n` +
+    `To: ${p.person}\nOpening line: «${p.opening}»\nPurpose: ${p.purpose}\n\n` +
+    `Needs an OK from the owner or a manager (tap ✅ OK or reply "OK" to this message) by ${until}. ` +
+    `One OK = one call. The asker's own request does not count as an OK.`
+  );
+}
+
+export type CallDecision =
+  | { kind: 'approved'; ticket: string; pending: PendingCall; placedByRun: boolean }
+  | { kind: 'declined'; pending: PendingCall }
+  | { kind: 'refused'; why: string };
+
+/**
+ * An approver's (or the asker's) answer to a call card. Rights come only from the Telegram id
+ * checks the caller passes in (isApprover = owner or manager of the group). An OK from anyone
+ * else changes nothing. An OK issues exactly one ticket and removes the request; a "no" from an
+ * approver or the asker removes it without a call.
+ */
+export function decideOutgoingCall(
+  chatId: number,
+  id: string,
+  by: { userId: number; label: string; isApprover: boolean },
+  approve: boolean,
+  now = Date.now(),
+): CallDecision {
+  sweepPending(now);
+  const p = pendingCalls.get(id);
+  if (!p || p.chatId !== chatId) return { kind: 'refused', why: 'This call request is no longer waiting (expired, used or cancelled).' };
+  if (!approve) {
+    if (!by.isApprover && by.userId !== p.askerId) return { kind: 'refused', why: 'Only the owner, a manager or the person who asked can cancel this call.' };
+    pendingCalls.delete(id);
+    p.waiter?.(undefined, `${by.label} said no.`);
+    return { kind: 'declined', pending: p };
+  }
+  if (!by.isApprover) return { kind: 'refused', why: 'Only the owner or a manager can approve a call.' };
+  const ticket = registerOutgoingCall(chatId, { purpose: p.purpose, opening: p.opening, asker: p.asker, person: p.person, approvedBy: by.label }, now);
+  if (!ticket) return { kind: 'refused', why: 'Another approved call is about to start in this group. Try the OK again in a few minutes.' };
+  pendingCalls.delete(id);
+  const waiter = p.waiter;
+  p.waiter = undefined;
+  waiter?.(ticket, `OK by ${by.label}`);
+  return { kind: 'approved', ticket, pending: p, placedByRun: waiter !== undefined };
+}
+
+/**
+ * Lets the asking run wait up to ms for the decision: resolves with the ticket when approved in
+ * time (the run then places the call), or undefined (no, expiry or timeout; after a timeout an
+ * OK makes the bot place the call by itself).
+ */
+export function waitForCallDecision(chatId: number, id: string, ms: number): Promise<{ ticket?: string; why: string }> {
+  const p = findPendingCall(chatId, id);
+  if (!p) return Promise.resolve({ why: 'This call request is no longer waiting.' });
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (p.waiter === done) p.waiter = undefined;
+      resolve({ why: 'still waiting for an OK' });
+    }, ms);
+    const done = (ticket: string | undefined, why: string) => {
+      clearTimeout(timer);
+      resolve({ ticket, why });
+    };
+    p.waiter = done;
+  });
+}
+
+/** The words that answer a card by reply, as in the outbound gate (a short reply only). */
+export function replyVerdict(text: string): 'ok' | 'no' | undefined {
+  const t = text.trim().toLowerCase();
+  if (!t || t.length > 40) return undefined;
+  if (/\b(stop|jangan|jgn|batal|cancel|no|nope|tunggu|wait|hold|gausah|ga usah|gak usah|nggak usah)\b/.test(t)) return 'no';
+  if (/^(ok|oke|okay|okeh|okey|ok+e*|yes|ya|iya+|boleh|approve|approved|setuju|gas+|lanjut|sip|go)\b/.test(t)) return 'ok';
+  return undefined;
+}
+
+/** Places an approved outgoing call through tg in the group's machine (the ticket is used once). */
+export function placeOutgoingCall(
+  chatId: number,
+  call: { person: string; opening: string; purpose: string; ticket: string },
+  schedule?: Parameters<typeof runInSandbox>[5],
+) {
+  return runInSandbox(
+    chatId,
+    sandboxUidFor(chatId),
+    'HOME=/work tg call "$TALK_PERSON" --talk --ring 35 --text "$TALK_OPENING" --purpose "$TALK_PURPOSE" --ticket "$TALK_TICKET"',
+    290,
+    { TALK_PERSON: call.person, TALK_OPENING: call.opening, TALK_PURPOSE: call.purpose, TALK_TICKET: call.ticket },
+    schedule,
+  );
 }
 
 interface TalkMessage {
@@ -143,7 +327,7 @@ export function admitCall(
   return {
     who: who === `user ${userId}` ? ticket.person || who : who,
     userId,
-    outgoing: { purpose: ticket.purpose, asker: ticket.asker, opening: ticket.opening },
+    outgoing: { purpose: ticket.purpose, asker: ticket.asker, opening: ticket.opening, approvedBy: ticket.approvedBy },
   };
 }
 
@@ -190,7 +374,7 @@ interface Call {
   id: string;
   who: string;
   /** Outgoing: the bot called someone for a member, with a purpose (the asking run reports the answer). */
-  outgoing?: { purpose: string; asker: string; opening: string };
+  outgoing?: { purpose: string; asker: string; opening: string; approvedBy?: string };
   /** The Telegram user id the machine reported for the other side (shown in the transcript). */
   userId: number;
   started: number;
@@ -271,7 +455,7 @@ async function postTranscript(api: Api, group: GroupState, call: Call, seconds: 
   const m = Math.floor(seconds / 60);
   const body = call.lines.join('\n').slice(0, 3500) || '(nothing was said)';
   const head = call.outgoing
-    ? `Call to ${call.who} (Telegram id ${call.userId}) for ${call.outgoing.asker || 'the group'}`
+    ? `Call to ${call.who} (Telegram id ${call.userId}) for ${call.outgoing.asker || 'the group'}${call.outgoing.approvedBy ? `, OK by ${call.outgoing.approvedBy}` : ''}`
     : `Call with ${call.who}`;
   const purpose = call.outgoing ? `\nPurpose: ${call.outgoing.purpose}` : '';
   const text = `📞 ${head} (${m ? `${m}m ` : ''}${seconds % 60}s, ${reason}; their words via speech-to-text, may contain errors)${purpose}\n\n${body}`;
