@@ -49,6 +49,9 @@ const envSchema = z.object({
   SECRETARY_ROUTER_FAST_MODEL: z.string().default('haiku'),
   // Prompt diet: notes ranked by relevance, short hook/schedule lists, unrelated MCP servers deferred
   SECRETARY_PROMPT_DIET: z.string().default('true').transform(toBool),
+  // Also shorten notes that look unrelated to the question (off: every note stays whole, so no rule
+  // can be cut by a wrong guess; hooks, schedules and MCP servers are still trimmed)
+  SECRETARY_PROMPT_DIET_NOTES: z.string().default('false').transform(toBool),
   // Extra house rules for the secretary's replies (tone, words to avoid, language), in plain words
   SECRETARY_INSTRUCTIONS: z.string().default(''),
   // Self-check before posting (self-check.ts): the small model checks each draft final answer

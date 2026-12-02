@@ -18,9 +18,8 @@ import * as path from 'node:path';
 import type { Api } from 'grammy';
 import { query, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { config } from '../config.js';
-import { accountEnv, claudeAccounts, pickAccount } from './accounts.js';
+import { accountEnv, pickAccount } from './accounts.js';
 import { subprocessEnv } from './agent.js';
-import { secretEnv } from './secrets.js';
 import { getGroup, listGroups, sandboxUidFor, type GroupState } from './state.js';
 import { groupDir, memberName } from './transcript.js';
 import { userMessage } from './steering.js';
@@ -60,13 +59,15 @@ class Inbox implements AsyncIterable<SDKUserMessage> {
   private items: SDKUserMessage[] = [];
   private waiting?: (r: IteratorResult<SDKUserMessage>) => void;
   private closed = false;
-  push(m: SDKUserMessage) {
-    if (this.closed) return;
+  /** False when the session is gone (the message was not taken). */
+  push(m: SDKUserMessage): boolean {
+    if (this.closed) return false;
     if (this.waiting) {
       const w = this.waiting;
       this.waiting = undefined;
       w({ value: m, done: false });
     } else this.items.push(m);
+    return true;
   }
   close() {
     this.closed = true;
@@ -103,7 +104,11 @@ When the caller says goodbye or the conversation is clearly over, say a short go
 }
 
 function startSession(group: GroupState, call: Call): void {
-  const account = pickAccount() ?? claudeAccounts()[0];
+  const account = pickAccount();
+  if (!account) {
+    call.inbox.close(); // no account has room: every turn gets an empty reply and the call ends
+    return;
+  }
   const options: Options = {
     model: config.TALK_MODEL,
     effort: 'low',
@@ -173,7 +178,7 @@ function bridge(api: Api, chatId: number): void {
         group: path.basename(groupDir(chatId)),
         uid: sandboxUidFor(chatId),
         command: 'command -v tg >/dev/null || { echo \'{"ok":false,"error":"no tg"}\'; exit 3; }; exec env HOME=/work tg talk-bridge 2>/dev/null',
-        env: secretEnv(chatId),
+        env: {}, // the bridge only talks to the tg daemon: it needs none of the group's secrets
         stream: true,
       }) + '\n',
     );
@@ -215,6 +220,10 @@ function bridge(api: Api, chatId: number): void {
         console.log(`[Talk] ${chatId}: refused a call (${msg.user_id} is not a known member, or the daily limit is reached)`);
         return send({ type: 'say', call: msg.call, turn: 1, text: 'Maaf, panggilan ini tidak bisa dilayani. Sampai jumpa!', end: true });
       }
+      if (!pickAccount()) {
+        console.log(`[Talk] ${chatId}: refused a call (no Claude account has room)`);
+        return send({ type: 'say', call: msg.call, turn: 1, text: 'Maaf, aku lagi tidak bisa ngobrol sekarang. Coba lagi nanti ya!', end: true });
+      }
       const call: Call = { id: msg.call, who, started: Date.now(), inbox: new Inbox(), replies: [], lines: [], turns: 0 };
       calls.set(call.id, call);
       active++;
@@ -229,7 +238,10 @@ function bridge(api: Api, chatId: number): void {
       if (call.turns > MAX_TURNS) return send({ type: 'say', call: call.id, turn: msg.turn, text: 'Maaf, kita harus berhenti di sini. Sampai jumpa!', end: true });
       const reply = await new Promise<string>((resolve) => {
         call.replies.push(resolve);
-        call.inbox.push(userMessage(heard));
+        if (!call.inbox.push(userMessage(heard))) {
+          call.replies.pop();
+          resolve('');
+        }
       });
       const { text, end } = cleanReply(reply);
       if (text) call.lines.push(`🤖 ${config.BOT_NAME}: ${text}`);
@@ -245,7 +257,21 @@ function bridge(api: Api, chatId: number): void {
     }
   };
 
+  // A "start" whose "end" never comes (a dead or forged machine side) must not count as running
+  // work forever: the machine ends every call within 5 minutes, so the bot closes it after 6.
+  const watchdog = setInterval(() => {
+    for (const call of [...calls.values()]) {
+      if (Date.now() - call.started < 6 * 60_000) continue;
+      calls.delete(call.id);
+      active = Math.max(0, active - 1);
+      call.inbox.close();
+      console.log(`[Talk] ${chatId}: call ${call.id} closed by the watchdog (no end after 6 minutes)`);
+    }
+  }, 30_000);
+  watchdog.unref();
+
   const restart = () => {
+    clearInterval(watchdog);
     for (const call of calls.values()) {
       call.inbox.close();
       active = Math.max(0, active - 1);
