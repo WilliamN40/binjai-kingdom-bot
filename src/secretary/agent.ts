@@ -1309,7 +1309,8 @@ function secretaryTools(params: AskParams) {
             purpose: z.string().min(5).max(600).describe('What to find out, for whom'),
           },
           async ({ person, opening, purpose }) => {
-            const ticket = registerOutgoingCall(chatId, { purpose, opening, asker: askerLabel });
+            const ticket = registerOutgoingCall(chatId, { purpose, opening, asker: askerLabel, person });
+            if (!ticket) return failed('Another outgoing call is already waiting to start in this group. Try again in a few minutes.');
             const result = await runInSandbox(
               chatId,
               uid(),
