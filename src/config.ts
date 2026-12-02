@@ -47,6 +47,8 @@ const envSchema = z.object({
   SECRETARY_MODEL_ROUTER: z.string().default('true').transform(toBool),
   // The small model the router starts answers on (a short name or a claude-... id)
   SECRETARY_ROUTER_FAST_MODEL: z.string().default('haiku'),
+  // Prompt diet: notes ranked by relevance, short hook/schedule lists, unrelated MCP servers deferred
+  SECRETARY_PROMPT_DIET: z.string().default('true').transform(toBool),
   // Extra house rules for the secretary's replies (tone, words to avoid, language), in plain words
   SECRETARY_INSTRUCTIONS: z.string().default(''),
   // Timezone used for transcript timestamps and daily file boundaries
