@@ -206,7 +206,7 @@ export function wantsHooks(query: string, hookNames: string[], listed = ''): boo
 
 /** Whether the schedules should be listed in full for this question (`listed`: their full text). */
 export function wantsSchedules(query: string, scheduleIds: string[], listed = ''): boolean {
-  return listed.length <= AUTOMATIONS_FULL_CHARS || SCHEDULE_TOPIC.test(query) || scheduleIds.some((id) => new RegExp(`\\b${id}\\b`, 'i').test(query));
+  return listed.length <= AUTOMATIONS_FULL_CHARS || SCHEDULE_TOPIC.test(query) || scheduleIds.some((id) => new RegExp(`\\b${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(query));
 }
 
 /** Words that point at one of the usual MCP servers, so its tools are loaded up front. */

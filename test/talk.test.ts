@@ -27,3 +27,10 @@ test('the call prompt keeps the bot honest, short and toolless in spirit', () =>
   assert.match(p, /\[END\]/);
   assert.equal(talk.talksInProgress(), 0);
 });
+
+test('the bot decides who may talk: known members only, within its own daily limits', () => {
+  const chat = -100777;
+  assert.equal(talk.allowCall(chat, 4242), undefined, 'someone who never wrote in the group is refused');
+  assert.equal(talk.allowCall(chat, 0), undefined);
+  assert.equal(talk.allowCall(chat, Number.NaN), undefined);
+});

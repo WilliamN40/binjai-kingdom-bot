@@ -22,11 +22,31 @@ import { accountEnv, claudeAccounts, pickAccount } from './accounts.js';
 import { subprocessEnv } from './agent.js';
 import { secretEnv } from './secrets.js';
 import { getGroup, listGroups, sandboxUidFor, type GroupState } from './state.js';
-import { groupDir } from './transcript.js';
+import { groupDir, memberName } from './transcript.js';
 import { userMessage } from './steering.js';
 import { quietRedirect } from './quiet-topics.js';
 
 const MAX_TURNS = 30;
+/** The bot's own limits, whatever the machine says: calls per group and per caller in 24 hours. */
+const CALLS_PER_DAY = 20;
+const CALLS_PER_CALLER_DAY = 6;
+const callLog: Array<{ chatId: number; userId: number; at: number }> = [];
+
+/**
+ * Whether a call from userId may become a live talk, decided by the bot itself: the machine's
+ * word is not trusted (anything running there could forge a "start"). Returns the caller's name
+ * from the bot's own member record, or undefined.
+ */
+export function allowCall(chatId: number, userId: number, now = Date.now()): string | undefined {
+  if (!Number.isSafeInteger(userId) || userId <= 0) return undefined;
+  const name = memberName(chatId, userId);
+  if (name === `user ${userId}`) return undefined; // not someone who has written in the group
+  const recent = callLog.filter((c) => now - c.at < 86_400_000);
+  if (recent.filter((c) => c.chatId === chatId).length >= CALLS_PER_DAY) return undefined;
+  if (recent.filter((c) => c.chatId === chatId && c.userId === userId).length >= CALLS_PER_CALLER_DAY) return undefined;
+  callLog.splice(0, callLog.length, ...recent, { chatId, userId, at: now });
+  return name;
+}
 const RECONNECT_MS = 5_000;
 const RETRY_WHEN_MISSING_MS = 10 * 60_000;
 
@@ -135,7 +155,7 @@ async function postTranscript(api: Api, group: GroupState, call: Call, seconds: 
   const threadId = moved ? moved.threadId : (group.answerTopic ?? undefined);
   const m = Math.floor(seconds / 60);
   const body = call.lines.join('\n').slice(0, 3500) || '(nothing was said)';
-  const text = `📞 Call with ${call.who} (${m ? `${m}m ` : ''}${seconds % 60}s, ${reason})\n\n${body}`;
+  const text = `📞 Call with ${call.who} (${m ? `${m}m ` : ''}${seconds % 60}s, ${reason}; their words via speech-to-text, may contain errors)\n\n${body}`;
   await api.sendMessage(group.chatId, text, { ...(threadId !== undefined ? { message_thread_id: threadId } : {}), link_preview_options: { is_disabled: true } });
 }
 
@@ -166,7 +186,7 @@ function bridge(api: Api, chatId: number): void {
       const line = buffer.slice(0, nl).trim();
       buffer = buffer.slice(nl + 1);
       if (!line) continue;
-      let msg: { type?: string; ok?: boolean; call?: string; from?: string; text?: string; turn?: number; seconds?: number; reason?: string; error?: string };
+      let msg: { type?: string; ok?: boolean; call?: string; from?: string; user_id?: number; text?: string; turn?: number; seconds?: number; reason?: string; error?: string };
       try {
         msg = JSON.parse(line);
       } catch {
@@ -185,12 +205,17 @@ function bridge(api: Api, chatId: number): void {
     }
   });
 
-  const onMessage = async (msg: { type?: string; call?: string; from?: string; text?: string; turn?: number; seconds?: number; reason?: string }) => {
+  const onMessage = async (msg: { type?: string; call?: string; from?: string; user_id?: number; text?: string; turn?: number; seconds?: number; reason?: string }) => {
     const group = getGroup(chatId);
     if (!group?.enabled || !msg.call) return;
     if (msg.type === 'start') {
       if (calls.size) return send({ type: 'say', call: msg.call, turn: 1, text: '', end: true });
-      const call: Call = { id: msg.call, who: String(msg.from ?? 'someone').slice(0, 80), started: Date.now(), inbox: new Inbox(), replies: [], lines: [], turns: 0 };
+      const who = allowCall(chatId, Number(msg.user_id));
+      if (!who) {
+        console.log(`[Talk] ${chatId}: refused a call (${msg.user_id} is not a known member, or the daily limit is reached)`);
+        return send({ type: 'say', call: msg.call, turn: 1, text: 'Maaf, panggilan ini tidak bisa dilayani. Sampai jumpa!', end: true });
+      }
+      const call: Call = { id: msg.call, who, started: Date.now(), inbox: new Inbox(), replies: [], lines: [], turns: 0 };
       calls.set(call.id, call);
       active++;
       startSession(group, call); // warm while the greeting plays
