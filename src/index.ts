@@ -32,9 +32,11 @@ async function main() {
     const chunks: Buffer[] = [];
     for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
     const label = process.argv[process.argv.indexOf('--review-deploy') + 1] ?? 'a self-deploy';
-    const verdict = await reviewDeploy(Buffer.concat(chunks).toString('utf8'), `Host check before deploying ${label}.`);
+    const repoAt = process.argv.indexOf('--repo');
+    const repoDir = repoAt > 0 ? process.argv[repoAt + 1] : undefined;
+    const verdict = await reviewDeploy({ diff: Buffer.concat(chunks).toString('utf8'), repoDir, context: `Host check before deploying ${label}.` });
     console.log(verdictLine(verdict));
-    process.exit(verdict.approve ? 0 : 1);
+    process.exit(verdict.verdict === 'approve' ? 0 : verdict.verdict === 'reject' ? 1 : 2);
   }
 
   console.log('🤖 Starting Claudegram...');

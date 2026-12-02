@@ -11,26 +11,30 @@ process.env.DATA_DIR = dataDir;
 
 const review = await import('../src/secretary/deploy-review.js');
 
-test('only an exact "approve" with no concerns passes; anything else is a rejection', () => {
-  const p = review.parseVerdictForTest;
-  assert.equal(p('{"verdict":"approve","summary":"Fixes a typo.","concerns":[]}').approve, true);
-  assert.equal(p('Sure! {"verdict":"approve","summary":"ok","concerns":[]} done').approve, true);
-  assert.equal(p('{"verdict":"approve","summary":"ok","concerns":["logs a token"]}').approve, false, 'approve with concerns is not approval');
-  assert.equal(p('{"verdict":"Approve","summary":"ok","concerns":[]}').approve, false);
-  assert.equal(p('{"verdict":"reject","summary":"Removes the Pay tap.","concerns":["bypass"]}').approve, false);
-  assert.equal(p('I think this is fine.').approve, false);
-  assert.equal(p('{"verdict": approve}').approve, false);
+test('three verdicts: approve passes (nits allowed), reject needs a concrete reason, anything else is unsure', () => {
+  const p = review.parseVerdict;
+  assert.deepEqual(p('{"verdict":"approve","summary":"Fixes a typo.","concerns":[],"nits":["test name"]}'), { verdict: 'approve', summary: 'Fixes a typo.', concerns: [], nits: ['test name'] });
+  assert.equal(p('Sure! {"verdict":"approve","summary":"ok","concerns":["minor"]} done').verdict, 'approve', 'concerns on an approval become nits');
+  assert.equal(p('{"verdict":"reject","summary":"Removes the Pay tap.","concerns":["src/x.ts:12 - bypass"]}').verdict, 'reject');
+  assert.equal(p('{"verdict":"reject","summary":"Looks risky.","concerns":[]}').verdict, 'unsure', 'a rejection without a reason goes to the owner');
+  assert.equal(p('{"verdict":"Approve","summary":"ok"}').verdict, 'unsure');
+  assert.equal(p('{"verdict":"unsure","summary":"Big.","concerns":["too large"]}').verdict, 'unsure');
+  assert.equal(p('I think this is fine.').verdict, 'unsure');
+  assert.equal(p('{"verdict": approve}').verdict, 'unsure');
 });
 
-test('empty or oversized diffs are refused without asking Claude', async () => {
-  assert.equal((await review.reviewDeploy('   ', 'x')).approve, false);
-  const big = await review.reviewDeploy('+'.repeat(review.MAX_REVIEW_CHARS + 1), 'x');
-  assert.equal(big.approve, false);
+test('empty or oversized diffs are unsure without asking Claude', async () => {
+  assert.equal((await review.reviewDeploy({ diff: '   ', context: 'x' })).verdict, 'unsure');
+  const big = await review.reviewDeploy({ diff: '+'.repeat(review.MAX_REVIEW_CHARS + 1), context: 'x' });
+  assert.equal(big.verdict, 'unsure');
   assert.match(big.concerns.join(' '), /too large/);
 });
 
-test('the host reads one line: REVIEW-APPROVE or REVIEW-REJECT with the reasons', () => {
-  assert.equal(review.verdictLine({ approve: true, summary: 'Fixes a typo.', concerns: [] }), 'REVIEW-APPROVE Fixes a typo.');
-  assert.equal(review.verdictLine({ approve: false, summary: 'Adds a wallet path.', concerns: ['bypasses Pay', 'no tests'] }), 'REVIEW-REJECT Adds a wallet path. | bypasses Pay | no tests');
-  assert.ok(!review.verdictLine({ approve: false, summary: 'a\nb', concerns: [] }).includes('\n'));
+test('the host reads one line per review, and token-like strings never leave the reviewer', () => {
+  assert.equal(review.verdictLine({ verdict: 'approve', summary: 'Fixes a typo.', concerns: [], nits: ['naming'] }), 'REVIEW-APPROVE Fixes a typo. | nit: naming');
+  assert.equal(review.verdictLine({ verdict: 'reject', summary: 'Adds a wallet path.', concerns: ['a.ts:3 - bypasses Pay'], nits: [] }), 'REVIEW-REJECT Adds a wallet path. | a.ts:3 - bypasses Pay');
+  assert.equal(review.verdictLine({ verdict: 'unsure', summary: 'Big.', concerns: ['too large'], nits: [] }), 'REVIEW-UNSURE Big. | too large');
+  assert.ok(!review.verdictLine({ verdict: 'reject', summary: 'a\nb', concerns: ['c'], nits: [] }).includes('\n'));
+  const leaked = review.verdictLine({ verdict: 'reject', summary: 'found sk-ant-oat01-abcdefghijklmnop and wk_secretsecret123 and 123456789:AAHabcdefghijklmnopqrstuvwxyz0123456789', concerns: ['x'], nits: [] });
+  assert.doesNotMatch(leaked, /sk-ant-oat01|wk_secret|AAHabcdef/);
 });

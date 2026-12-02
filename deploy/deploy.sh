@@ -64,7 +64,7 @@ R_ROLLBACK_FAILED=""
 
 # result <true|false> <message>
 result() {
-  R_STAGE="$R_STAGE" R_ROLLED_BACK="$R_ROLLED_BACK" R_REFUSED="$R_REFUSED" R_ROLLBACK_FAILED="$R_ROLLBACK_FAILED" \
+  R_STAGE="$R_STAGE" R_ROLLED_BACK="$R_ROLLED_BACK" R_REFUSED="$R_REFUSED" R_ROLLBACK_FAILED="$R_ROLLBACK_FAILED" R_REVIEW_REPORT="${REVIEW_REPORT:-}" \
   python3 - "$1" "$SHA" "$PREVIOUS" "$2" "$CHAT" "$THREAD" "$DIR/result.json" "$WORK" <<'EOF'
 import json, os, sys, datetime
 ok, sha, previous, message, chat, thread, out, work = sys.argv[1:9]
@@ -85,6 +85,12 @@ if request.get("auto") is True:
     for env, key in (("R_ROLLED_BACK", "rolledBack"), ("R_REFUSED", "refused"), ("R_ROLLBACK_FAILED", "rollbackFailed")):
         if os.environ.get(env):
             data[key] = os.environ[env] == "true"
+    report = os.environ.get("R_REVIEW_REPORT", "")
+    if report and os.path.exists(report):
+        try:
+            data["review"] = json.load(open(report))
+        except Exception:
+            pass
 open(out + ".tmp", "w").write(json.dumps(data, indent=2))
 os.replace(out + ".tmp", out)
 EOF
@@ -94,6 +100,122 @@ EOF
 }
 
 log() { echo "[$(date -u +%H:%M:%S)] $*" >> "$LOG"; }
+
+# ── Claude's review (self-deploys) ──────────────────────────────────────────
+# Root-only: verdicts per commit, and the report of the last review (embedded in result.json).
+REVIEW_DIR=${DEPLOY_REVIEW_DIR:-/var/lib/binjaibot-deploy}
+REVIEW_REPORT="$REVIEW_DIR/last-review.json"
+BOT_CONTAINER=${DEPLOY_BOT_CONTAINER:-binjaibot}
+# A report belongs to this run only (never to a later, unrelated refusal).
+rm -f "$REVIEW_REPORT" 2>/dev/null || true
+
+# review_commits: 0 all approved, 1 a rejection, 2 unsure (the owner decides). Writes $REVIEW_REPORT.
+review_commits() {
+  mkdir -p "$REVIEW_DIR" && chmod 700 "$REVIEW_DIR"
+  rm -f "$REVIEW_REPORT"
+  REVIEW_DIR="$REVIEW_DIR" APP_DIR="$APP_DIR" APP_USER="$APP_USER" BOT_CONTAINER="$BOT_CONTAINER" LOG="$LOG" \
+  REVIEW_TIMEOUT="${DEPLOY_REVIEW_TIMEOUT_SECONDS:-900}" MAX_COMMITS="${DEPLOY_REVIEW_MAX_COMMITS:-15}" \
+  python3 - "$PREVIOUS" "$SHA" "$WORK" <<'EOF'
+import json, os, subprocess, sys, datetime
+prev, sha, work = sys.argv[1:4]
+E = os.environ
+cache_path = os.path.join(E["REVIEW_DIR"], "reviews.json")
+report_path = os.path.join(E["REVIEW_DIR"], "last-review.json")
+container = E["BOT_CONTAINER"]
+
+def log(line):
+    with open(E["LOG"], "a") as f:
+        f.write(f"[{datetime.datetime.now(datetime.timezone.utc):%H:%M:%S}] {line}\n")
+
+def git(*args, text=True):
+    return subprocess.run(["sudo", "-u", E["APP_USER"], "git", "-C", E["APP_DIR"], *args], capture_output=True, text=text).stdout
+
+def load(path, default):
+    try:
+        return json.load(open(path))
+    except Exception:
+        return default
+
+def save(path, data):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(fd, json.dumps(data, indent=1).encode())
+    os.close(fd)
+    os.replace(tmp, path)
+
+def review(diff, tree, label):
+    """Unpacks `tree` into the running bot and asks it; returns (verdict, text)."""
+    archive = subprocess.run(["sudo", "-u", E["APP_USER"], "git", "-C", E["APP_DIR"], "archive", tree], capture_output=True).stdout
+    unpack = subprocess.run(["docker", "exec", "-i", container, "sh", "-c", "rm -rf /tmp/review && mkdir -p /tmp/review && tar -x -C /tmp/review"],
+                            input=archive, capture_output=True)
+    if unpack.returncode != 0:
+        return "unsure", "could not unpack the new version for the review"
+    try:
+        run = subprocess.run(["timeout", E["REVIEW_TIMEOUT"], "docker", "exec", "-i", container, "node", "dist/index.js", "--review-deploy", label, "--repo", "/tmp/review"],
+                             input=diff.encode(), capture_output=True)
+    finally:
+        subprocess.run(["docker", "exec", container, "rm", "-rf", "/tmp/review"], capture_output=True)
+    lines = [l for l in run.stdout.decode(errors="replace").splitlines() if l.startswith(("REVIEW-APPROVE ", "REVIEW-REJECT ", "REVIEW-UNSURE "))]
+    if not lines:
+        return "unsure", "no verdict (the review could not run)"
+    tag, _, text = lines[-1].partition(" ")
+    return {"REVIEW-APPROVE": "approve", "REVIEW-REJECT": "reject", "REVIEW-UNSURE": "unsure"}[tag], text
+
+def split(text):
+    parts = [p.strip() for p in text.split(" | ") if p.strip()]
+    return (parts[0] if parts else ""), parts[1:]
+
+cache = load(cache_path, {})
+request = load(work, {})
+owner_ok = {c for c in request.get("ownerApproved", []) if isinstance(c, str) and len(c) == 40}
+commits = [c for c in git("rev-list", "--first-parent", "--reverse", f"{prev}..{sha}").split() if c]
+items, now = [], datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+for c in commits:
+    if c in owner_ok:
+        cache[c] = {"verdict": "owner", "at": now}
+        items.append({"sha": c, "verdict": "owner"})
+approved = lambda c: cache.get(c, {}).get("verdict") in ("approve", "owner", "span")
+
+pending = [c for c in commits if not approved(c)]
+if len(pending) > int(E["MAX_COMMITS"]):
+    log(f"review: {len(pending)} new commits, more than {E['MAX_COMMITS']}: reviewing them as one span")
+else:
+    for c in pending:
+        subject = git("log", "-1", "--format=%s", c).strip()[:200]
+        log(f"review: {c[:7]} {subject[:80]}")
+        verdict, text = review(git("diff", f"{c}^1", c), c, f"commit {c[:7]} \"{subject}\" (one of {len(commits)} new commits since the running {prev[:7]})")
+        summary, concerns = split(text)
+        cache[c] = {"verdict": verdict, "summary": summary, "at": now}
+        items.append({"sha": c, "subject": subject, "verdict": verdict, "summary": summary, "concerns": concerns})
+        log(f"review: {c[:7]} -> {verdict}")
+        save(cache_path, cache)
+
+pending = [c for c in commits if not approved(c)]
+outcome = "approve"
+if pending:
+    # The span from the first commit not approved to the new head, as one change: a later fix
+    # (or the context of the commits after it) can clear an earlier verdict.
+    first = pending[0]
+    base = git("rev-parse", f"{first}^1").strip()
+    span = commits[commits.index(first):]
+    log(f"review: span {first[:7]}..{sha[:7]} ({len(span)} commits)")
+    verdict, text = review(git("diff", base, sha), sha, f"the span of {len(span)} commits from {first[:7]} to {sha[:7]} (an earlier commit in it was not approved on its own; judge the net change)")
+    summary, concerns = split(text)
+    log(f"review: span -> {verdict}")
+    if verdict == "approve":
+        for c in span:
+            if not approved(c):
+                cache[c] = {"verdict": "span", "at": now, "span": sha}
+        items.append({"sha": sha, "verdict": "span", "summary": summary, "commits": span})
+    else:
+        items.append({"sha": sha, "verdict": verdict, "summary": summary, "concerns": concerns, "commits": [c for c in span if not approved(c)]})
+        outcome = verdict
+save(cache_path, cache)
+save(report_path, {"outcome": outcome, "items": items})
+sys.exit({"approve": 0, "reject": 1}.get(outcome, 2))
+EOF
+}
 tail_log() { tail -c 1200 "$LOG"; }
 
 if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$CHAT" =~ ^-?[0-9]+$ ]]; then
@@ -284,16 +406,17 @@ if [ "$AUTO" = "True" ]; then
   git_as_app merge-base --is-ancestor "$PREVIOUS" "$SHA" || refuse "${SHA:0:7} is not newer than the running ${PREVIOUS:0:7}; self-deploys only go forward."
   sensitive=$(git_as_app diff --name-only "$PREVIOUS" "$SHA" | grep -E "$SENSITIVE_RE" | head -n 6 | tr '\n' ' ')
   [ -z "$sensitive" ] || refuse "It changes files that need the owner's /deploy: ${sensitive% }."
-  # Claude reads the whole change and must approve it. It is asked through the RUNNING bot, so the
-  # code under review never reviews itself; no clear approval (or any error) means no deploy.
+  # Claude reviews every new commit, with the whole new version of the code to read (deploy-review.ts),
+  # through the RUNNING bot so the code under review never reviews itself. Verdicts are kept in a
+  # file only root can write (the bot cannot forge an approval). Reject blocks; unsure goes to the
+  # owner as a card in the chat; commits the owner approved there count as approved.
   log "Claude review of ${PREVIOUS:0:7}..${SHA:0:7}"
-  review=$(git_as_app diff "$PREVIOUS" "$SHA" | timeout "${DEPLOY_REVIEW_TIMEOUT_SECONDS:-720}" docker exec -i binjaibot node dist/index.js --review-deploy "${SHA:0:7}" 2>> "$LOG" | grep -E '^REVIEW-(APPROVE|REJECT) ' | tail -n 1)
-  case "$review" in
-    REVIEW-APPROVE\ *) log "Claude review approved: ${review#REVIEW-APPROVE }" ;;
-    *)
-      why=${review#REVIEW-REJECT }
-      [ -n "$why" ] || why="no verdict (the review could not run)"
-      refuse "Claude's safety review did not approve ${SHA:0:7}: ${why}. The owner can read it and /deploy by hand." ;;
+  review_rc=0
+  review_commits || review_rc=$?
+  case "$review_rc" in
+    0) log "Claude review: every new commit is approved" ;;
+    1) refuse "Claude's safety review found a problem; see the review card." ;;
+    *) refuse "Claude's safety review could not confirm it is safe; the owner decides on the review card." ;;
   esac
   if ! preflight; then
     # The chat report shows only the last log line, so that line says what went wrong.

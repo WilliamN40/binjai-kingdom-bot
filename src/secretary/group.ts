@@ -49,7 +49,11 @@ import {
   deployPending,
   describeAutoDeploy,
   describePlan,
+  dropHeldDeploy,
+  findHeldDeploy,
   finishAutoDeploy,
+  holdDeploy,
+  requestOwnerApprovedDeploy,
   planDeploy,
   setAutoDeploy,
   takeDeployResult,
@@ -697,6 +701,65 @@ async function showPaymentMessage(api: Api, me: BotFullInfo, req: PayRequest, th
   setPaymentMessage(req.id, sent.message_id);
   req.messageId = sent.message_id;
   recordBotMessage(me, sent, text.split('\n').slice(0, 3).join(' / '), 'asked for a call payment', topic);
+}
+
+/**
+ * A tap on a held self-deploy's card. "Deploy anyway" and "Keep it out" are the owner's (by
+ * Telegram id); "Ask the bot to fix it" may also come from a manager and starts a background job
+ * with the review's concerns.
+ */
+async function handleDeployReviewCallback(ctx: Context): Promise<void> {
+  const query = ctx.callbackQuery!;
+  const m = (query.data ?? '').match(/^deployrv:([0-9a-f]{12}):(ok|fix|no)$/);
+  const chatId = query.message?.chat.id;
+  const held = m ? findHeldDeploy(m[1]) : undefined;
+  const answer = (text: string, alert = false) => ctx.answerCallbackQuery({ text: text.slice(0, 190), show_alert: alert }).catch(() => undefined);
+  if (!m || chatId === undefined || !held || held.chatId !== chatId) return void (await answer('This deploy is no longer waiting.'));
+  const group = getGroup(chatId);
+  const who = senderLabel({ id: query.from.id, name: [query.from.first_name, query.from.last_name].filter(Boolean).join(' '), username: query.from.username });
+  const done = async (line: string) => {
+    if (query.message && 'text' in query.message) {
+      await ctx.api.editMessageText(chatId, query.message.message_id, `${query.message.text}\n\n${line}`.slice(0, 4096), { reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
+    }
+  };
+  if (m[2] === 'ok' || m[2] === 'no') {
+    if (!isOwner(query.from.id)) return void (await answer("Only the bot's owner decides on a deploy the review held back.", true));
+    if (m[2] === 'no') {
+      dropHeldDeploy(held.sha);
+      await answer('Kept out.');
+      return void (await done(`❌ Kept out by ${who}.`));
+    }
+    const problem = requestOwnerApprovedDeploy(held, who);
+    if (problem) return void (await answer(problem, true));
+    console.log(`[Deploy] ${held.sha.slice(0, 7)}: owner override by ${query.from.id}`);
+    await answer('Deploying (tests, dry boot and rollback still run).');
+    return void (await done(`✅ ${who} chose to deploy it anyway; the server still runs the tests, the dry boot and the health check.`));
+  }
+  // fix: a background job with the concerns, for the owner or a manager
+  if (!group || !(isOwner(query.from.id) || canManage(group, query.from.id))) return void (await answer('Only the owner or a manager can ask for the fix.', true));
+  if (!jobBot) return void (await answer('The bot is still starting; try again in a minute.', true));
+  const concerns = held.review.items
+    .filter((i) => i.verdict === 'reject' || i.verdict === 'unsure')
+    .map((i) => `- ${i.sha.slice(0, 7)}${i.subject ? ` "${i.subject}"` : ''}: ${i.summary ?? ''}\n${(i.concerns ?? []).map((c) => `  * ${c}`).join('\n')}`)
+    .join('\n');
+  const start = jobStarter(jobBot.api, jobBot.me, group, {
+    asker: who,
+    askerName: query.from.first_name,
+    askerId: query.from.id,
+    threadId: held.threadId,
+    topic: held.threadId ? topicNameOf(chatId, held.threadId) : undefined,
+  });
+  try {
+    const job = start(
+      `Claude's safety review held back the self-deploy of ${held.sha.slice(0, 7)}${held.pr ? ` (PR #${held.pr}${held.prTitle ? ` "${held.prTitle}"` : ''})` : ''}. ` +
+        `Fix the code so these concerns are resolved while keeping every safeguard, in a new pull request (never weaken a check, never remove tests to pass), merge it, and request the self-deploy again:\n${concerns}`,
+      `Fix review concerns for ${held.sha.slice(0, 7)}`,
+    );
+    await answer(`Started job ${job.id} to fix it.`);
+    await done(`🔧 ${who} asked the bot to fix it (job ${job.id}).`);
+  } catch (error) {
+    await answer(`Could not start the job: ${(error as Error).message}`, true);
+  }
 }
 
 /** A tap on a payment request's Pay or Cancel button. Rights come from the tapping user's id only. */
@@ -1788,8 +1851,25 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
       : result.ok
       ? `✅ Deployed ${result.sha.slice(0, 7)}${result.previous ? ` (was ${result.previous.slice(0, 7)})` : ''}. ${result.message}`.trim()
       : `❌ Deploy of ${result.sha.slice(0, 7)} failed, still running ${result.previous?.slice(0, 7) ?? 'the previous version'}.\n${result.message}`;
+    // Held back by Claude's review: a card the owner answers with one tap.
+    const held = result.auto && result.refused && result.review && result.review.outcome !== 'approve';
+    if (held) {
+      holdDeploy({ sha: result.sha, previous: result.previous ?? undefined, pr: result.pr, prTitle: result.prTitle, chatId: result.chatId, threadId: result.threadId ?? undefined, review: result.review!, heldAt: new Date().toISOString() });
+    }
     try {
-      const sent = await sendPlain(api, { chatId: result.chatId, threadId: result.threadId }, text);
+      const short = result.sha.slice(0, 12);
+      const sent = held
+        ? await api.sendMessage(result.chatId, text.slice(0, 4000), {
+            ...(result.threadId ? { message_thread_id: result.threadId } : {}),
+            link_preview_options: { is_disabled: true },
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '✅ Deploy anyway (owner)', callback_data: `deployrv:${short}:ok` }],
+                [{ text: '🔧 Ask the bot to fix it', callback_data: `deployrv:${short}:fix` }, { text: '❌ Keep it out', callback_data: `deployrv:${short}:no` }],
+              ],
+            },
+          })
+        : await sendPlain(api, { chatId: result.chatId, threadId: result.threadId }, text);
       if (getGroup(result.chatId)?.enabled) recordBotMessage(me, sent, text, 'deploy', result.threadId ? topicNameOf(result.chatId, result.threadId) : undefined);
     } catch (error) {
       console.warn('[Deploy] Could not post the result:', (error as Error).message);
@@ -3257,6 +3337,10 @@ function startGroupMenus(api: Api): void {
 
 export async function secretaryMiddleware(ctx: Context, next: NextFunction): Promise<void> {
   startGroupMenus(ctx.api);
+  if (ctx.callbackQuery?.data?.startsWith('deployrv:')) {
+    await handleDeployReviewCallback(ctx);
+    return;
+  }
   if (ctx.callbackQuery?.data?.startsWith('pay:')) {
     await handlePaymentCallback(ctx);
     return;

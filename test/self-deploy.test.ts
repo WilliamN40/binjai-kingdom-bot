@@ -51,7 +51,7 @@ const approve = async () => ({ approve: true, summary: 'Logs skills in the usage
 test('auto-deploy is off by default, and the kill switch refuses before anything is looked up', async () => {
   assert.equal(deploy.autoDeploySettings().enabled, false);
   const { gh, calls } = fakeGitHub();
-  const result = await deploy.requestAutoDeploy(12, 'William', { gh, review: approve });
+  const result = await deploy.requestAutoDeploy(12, 'William', { gh });
   assert.equal(result.ok, false);
   assert.match(result.reason!, /Auto-deploy is off/);
   assert.equal(calls.length, 0);
@@ -59,13 +59,13 @@ test('auto-deploy is off by default, and the kill switch refuses before anything
 
   deploy.setAutoDeploy(true, 'William', CHAT, 31714);
   deploy.setAutoDeploy(false, 'William', CHAT, 31714);
-  assert.match((await deploy.requestAutoDeploy(12, 'William', { gh, review: approve })).reason!, /off/);
+  assert.match((await deploy.requestAutoDeploy(12, 'William', { gh })).reason!, /off/);
 });
 
 test('a merged PR on main, newer than what runs, with green CI is requested for the report topic', async () => {
   deploy.setAutoDeploy(true, 'William N (@WilliamN40)', CHAT, 31714);
   const { gh } = fakeGitHub();
-  const result = await deploy.requestAutoDeploy(12, 'William', { gh, review: approve });
+  const result = await deploy.requestAutoDeploy(12, 'William', { gh });
   assert.equal(result.ok, true, result.reason);
   const request = JSON.parse(fs.readFileSync(path.join(deployDir, 'request.json'), 'utf8'));
   assert.equal(request.sha, MERGED);
@@ -76,7 +76,7 @@ test('a merged PR on main, newer than what runs, with green CI is requested for 
   assert.equal(request.threadId, 31714);
   assert.equal(request.previous, RUNNING);
   assert.equal(deploy.deployPending(), true);
-  const again = await deploy.requestAutoDeploy(12, 'William', { gh, review: approve });
+  const again = await deploy.requestAutoDeploy(12, 'William', { gh });
   assert.match(again.reason!, /already waiting or running/, 'one at a time');
 });
 
@@ -96,22 +96,22 @@ test('refuses what is not a merged PR on main, not newer, sensitive, failing CI 
   ];
   for (const [over, reason] of cases) {
     const { gh } = fakeGitHub(over);
-    const result = await deploy.requestAutoDeploy(12, 'William', { gh, review: approve });
+    const result = await deploy.requestAutoDeploy(12, 'William', { gh });
     assert.equal(result.ok, false, `expected a refusal matching ${reason}`);
     assert.match(result.reason!, reason);
     assert.equal(fs.existsSync(path.join(deployDir, 'request.json')), false, `nothing requested for ${reason}`);
   }
   fs.writeFileSync(path.join(deployDir, 'current.json'), JSON.stringify({ sha: MERGED }));
-  assert.match((await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh, review: approve })).reason!, /already running/);
+  assert.match((await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh })).reason!, /already running/);
   fs.writeFileSync(path.join(deployDir, 'current.json'), JSON.stringify({ sha: RUNNING }));
   fs.writeFileSync(path.join(deployDir, 'bad-shas.json'), JSON.stringify([MERGED]));
-  assert.match((await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh, review: approve })).reason!, /already failed/);
+  assert.match((await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh })).reason!, /already failed/);
 });
 
 test('no CI on GitHub is allowed (the host runs the tests), and is said so', async () => {
   deploy.setAutoDeploy(true, 'William', CHAT, 31714);
   const { gh } = fakeGitHub({ [`commits/${MERGED}/check-runs?per_page=100`]: { check_runs: [] } });
-  const result = await deploy.checkAutoDeploy(12, { gh, review: approve });
+  const result = await deploy.checkAutoDeploy(12, { gh });
   assert.equal(result.ok, true);
   assert.match(result.checks!, /host runs the full test suite/);
 });
@@ -122,10 +122,10 @@ test('at most 3 self-deploys in 24 hours', async () => {
   const old = { sha: 'c'.repeat(40), pr: 1, at: '2026-12-01T10:00:00Z', ok: true };
   const recent = (h: number) => ({ sha: 'd'.repeat(40), pr: 2, at: new Date(now.getTime() - h * 3600_000).toISOString(), ok: true });
   fs.writeFileSync(path.join(deployDir, 'auto-history.json'), JSON.stringify([old, recent(1), recent(5)]));
-  const ok = await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh, review: approve, now });
+  const ok = await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh, now });
   assert.equal(ok.ok, true, ok.reason);
   fs.rmSync(path.join(deployDir, 'request.json'));
-  const limited = await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh, review: approve, now });
+  const limited = await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh, now });
   assert.equal(limited.ok, false);
   assert.match(limited.reason!, /limit of 3 self-deploys/);
   assert.match(deploy.describeAutoDeploy(now), /3 of 3 self-deploys used/);
@@ -194,25 +194,28 @@ test('the dry boot (--self-check) loads the whole bot and exits without connecti
 });
 
 
-test("Claude's review must approve: a rejection, an unseen file or a failed review refuses, and the reviewer sees the whole diff", async () => {
+test("a self-deploy the review held back: card text, the owner's override request keeps every host check", () => {
   deploy.setAutoDeploy(true, 'William', CHAT, 31714);
-  let seen = '';
-  const reject = async (diff: string, context: string) => {
-    seen = `${context}\n${diff}`;
-    return { approve: false, summary: 'Adds a new wallet payment path.', concerns: ['bypasses the Pay tap'] };
+  const review = {
+    outcome: 'unsure' as const,
+    items: [
+      { sha: 'c'.repeat(40), subject: 'Prompt diet', verdict: 'approve' as const, summary: 'ok' },
+      { sha: MERGED, verdict: 'unsure' as const, summary: 'A large change.', concerns: ['could not confirm the notes logic'], commits: ['d'.repeat(40), MERGED] },
+    ],
   };
-  const refused = await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh, review: reject });
-  assert.equal(refused.ok, false);
-  assert.match(refused.reason!, /safety review did not approve PR #12: Adds a new wallet payment path\. \| bypasses the Pay tap/);
-  assert.match(seen, /PR #12 "Usage log: skills and tools"/);
-  assert.match(seen, /--- src\/secretary\/usage\.ts \(modified\)\n@@ -1 \+1 @@\n-old\n\+new/);
-  assert.match(seen, /--- test\/usage\.test\.ts \(added\)/);
-  assert.equal(fs.existsSync(path.join(deployDir, 'request.json')), false);
+  const text = deploy.finishAutoDeploy({ ok: false, refused: true, auto: true, sha: MERGED, previous: RUNNING, pr: 12, prTitle: 'Usage log', message: '', chatId: CHAT, threadId: 31714, finishedAt: new Date().toISOString(), review });
+  assert.match(text, /held back, nothing changed\. ❓ Claude's review could not confirm it is safe/);
+  assert.match(text, /could not confirm the notes logic/);
+  assert.match(text, /Owner: deploy anyway/);
+  assert.deepEqual(deploy.unapprovedCommits(review), ['d'.repeat(40), MERGED]);
 
-  const hidden = fakeGitHub({ [`compare/${RUNNING}...${MERGED}`]: { status: 'ahead', commits: [{}], files: [{ filename: 'src/big.ts', status: 'modified' }] } });
-  const unseen = await deploy.requestAutoDeploy(12, 'William', { gh: hidden.gh, review: approve });
-  assert.match(unseen.reason!, /does not show the diff of src\/big\.ts/);
-
-  const broken = async () => ({ approve: false, summary: 'The review could not run.', concerns: ['review failed: no account'] });
-  assert.match((await deploy.requestAutoDeploy(12, 'William', { gh: fakeGitHub().gh, review: broken })).reason!, /could not run/);
+  deploy.holdDeploy({ sha: MERGED, previous: RUNNING, pr: 12, chatId: CHAT, threadId: 31714, review, heldAt: new Date().toISOString() });
+  const held = deploy.findHeldDeploy(MERGED.slice(0, 12))!;
+  assert.equal(held.pr, 12);
+  assert.equal(deploy.requestOwnerApprovedDeploy(held, 'William'), undefined);
+  const request = JSON.parse(fs.readFileSync(path.join(deployDir, 'request.json'), 'utf8'));
+  assert.equal(request.auto, true, 'still a self-deploy: the host runs the tests, dry boot and rollback');
+  assert.deepEqual(request.ownerApproved, ['d'.repeat(40), MERGED]);
+  assert.equal(deploy.findHeldDeploy(MERGED.slice(0, 12)), undefined, 'answered once');
+  assert.match(deploy.requestOwnerApprovedDeploy(held, 'William')!, /already waiting/);
 });

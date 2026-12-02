@@ -15,7 +15,6 @@
  * for one specific commit, and only after the owner confirmed it in the chat.
  */
 
-import { reviewDeploy, type Reviewer } from './deploy-review.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import { config } from '../config.js';
@@ -336,7 +335,7 @@ const refuse = (reason: string): AutoDeployCheck => ({ ok: false, reason });
  * main-branch, newer-than-running, sensitive-files, kill switch and rate limit parts again itself,
  * and adds the full test suite and a dry boot.
  */
-export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHubFetch; review?: Reviewer } = {}): Promise<AutoDeployCheck> {
+export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHubFetch } = {}): Promise<AutoDeployCheck> {
   const now = opts.now ?? new Date();
   const gh: GitHubFetch = opts.gh ?? github;
   if (!deployEnabled()) return refuse('Deploying from the chat is not set up on this server.');
@@ -386,17 +385,6 @@ export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHu
   const failedRuns = list.filter((r) => !['success', 'neutral', 'skipped'].includes(r.conclusion ?? ''));
   if (failedRuns.length) return refuse(`CI failed on ${sha.slice(0, 7)}: ${failedRuns.map((r) => `${r.name} (${r.conclusion})`).join(', ')}.`);
 
-  // Claude reads the whole change and must approve it (the host asks the running bot again).
-  const parts = compare.files ?? [];
-  const unseen = parts.filter((f) => f.patch === undefined && f.status !== 'removed');
-  if (!parts.length || unseen.length) {
-    return refuse(`The review needs the whole change, but GitHub does not show the diff of ${unseen.slice(0, 4).map((f) => f.filename).join(', ') || 'any file'}. The owner reviews and deploys it by hand (/deploy).`);
-  }
-  const diff = parts.map((f) => `--- ${f.filename} (${f.status ?? 'modified'})\n${f.patch ?? '(removed)'}`).join('\n\n');
-  const verdict = await (opts.review ?? reviewDeploy)(diff, `Self-deploy of PR #${pr} "${pull.title.slice(0, 200)}" (${current.slice(0, 7)} -> ${sha.slice(0, 7)}).`);
-  if (!verdict.approve) {
-    return refuse(`Claude's safety review did not approve PR #${pr}: ${[verdict.summary, ...verdict.concerns].filter(Boolean).join(' | ').slice(0, 500)}. The owner can read it and deploy by hand (/deploy).`);
-  }
 
   return {
     ok: true,
@@ -405,12 +393,12 @@ export async function checkAutoDeploy(pr: number, opts: { now?: Date; gh?: GitHu
     title: pull.title.slice(0, 120),
     previous: current,
     commits: compare.commits?.length ?? 0,
-    checks: `${list.length ? `${list.length} CI check(s) passed` : 'no CI checks on GitHub; the host runs the full test suite'}; Claude's review approved it`,
+    checks: `${list.length ? `${list.length} CI check(s) passed` : 'no CI checks on GitHub; the host runs the full test suite'}; the server has Claude review each new commit`,
   };
 }
 
 /** Checks a merged PR and, if everything holds, asks the host to deploy it. Returns what to tell the person. */
-export async function requestAutoDeploy(pr: number, requestedBy: string, opts: { now?: Date; gh?: GitHubFetch; review?: Reviewer } = {}): Promise<AutoDeployCheck> {
+export async function requestAutoDeploy(pr: number, requestedBy: string, opts: { now?: Date; gh?: GitHubFetch } = {}): Promise<AutoDeployCheck> {
   const check = await checkAutoDeploy(pr, opts);
   if (!check.ok || !check.sha) return check;
   const settings = autoDeploySettings();
@@ -432,6 +420,84 @@ export async function requestAutoDeploy(pr: number, requestedBy: string, opts: {
   return check;
 }
 
+/** One reviewed commit (or span of commits) in the host's report (deploy.sh). */
+export interface ReviewItem {
+  sha: string;
+  subject?: string;
+  verdict: 'approve' | 'reject' | 'unsure' | 'owner' | 'span';
+  summary?: string;
+  concerns?: string[];
+  /** For a span review: the commits it covered. */
+  commits?: string[];
+}
+
+export interface ReviewReport {
+  outcome: 'approve' | 'reject' | 'unsure';
+  items: ReviewItem[];
+}
+
+/** Commits the owner chose to deploy although Claude's review did not approve them (deploy.sh trusts these as /deploy). */
+export function unapprovedCommits(report: ReviewReport): string[] {
+  const out = new Set<string>();
+  for (const item of report.items) {
+    if (item.verdict === 'reject' || item.verdict === 'unsure') {
+      for (const sha of item.commits ?? [item.sha]) if (/^[0-9a-f]{40}$/.test(sha)) out.add(sha);
+    }
+  }
+  return [...out];
+}
+
+/** A self-deploy the review held back, waiting for the owner's tap (by its new sha). */
+export interface HeldDeploy {
+  sha: string;
+  previous?: string;
+  pr?: number;
+  prTitle?: string;
+  chatId: number;
+  threadId?: number;
+  review: ReviewReport;
+  heldAt: string;
+}
+
+export function holdDeploy(held: HeldDeploy): void {
+  const all = readJson<HeldDeploy[]>('held.json', []).filter((h) => h.sha !== held.sha);
+  writeJson('held.json', [...all, held].slice(-20));
+}
+
+export function findHeldDeploy(shaPrefix: string): HeldDeploy | undefined {
+  if (!/^[0-9a-f]{7,40}$/.test(shaPrefix)) return undefined;
+  return readJson<HeldDeploy[]>('held.json', []).find((h) => h.sha.startsWith(shaPrefix));
+}
+
+export function dropHeldDeploy(sha: string): void {
+  writeJson('held.json', readJson<HeldDeploy[]>('held.json', []).filter((h) => h.sha !== sha));
+}
+
+/**
+ * The owner's "Deploy anyway" on a held self-deploy: the same self-deploy request (pre-flight
+ * tests, dry boot, health check and rollback all still run on the host), with the commits the
+ * review did not approve marked as approved by the owner. Refused while another deploy waits.
+ */
+export function requestOwnerApprovedDeploy(held: HeldDeploy, owner: string, now = new Date()): string | undefined {
+  if (deployPending()) return 'Another deploy is already waiting or running. Try again after it has finished.';
+  const commits = unapprovedCommits(held.review);
+  writeJson('request.json', {
+    sha: held.sha,
+    ref: 'main',
+    requestedBy: `${owner} (deploy anyway after review)`,
+    chatId: held.chatId,
+    threadId: held.threadId,
+    at: now.toISOString(),
+    auto: true,
+    ownerApproved: commits,
+    ...(held.pr !== undefined ? { pr: held.pr } : {}),
+    ...(held.prTitle ? { prTitle: held.prTitle } : {}),
+    ...(held.previous ? { previous: held.previous } : {}),
+  });
+  dropHeldDeploy(held.sha);
+  return undefined;
+}
+
 /** Self-deploys post one message only: the result. The waiting notice is skipped for them. */
 export function announceWaiting(waiting: DeployWaiting & { auto?: boolean }): boolean {
   return waiting.auto !== true;
@@ -449,7 +515,23 @@ export type AutoDeployResult = DeployResult & {
   refused?: boolean;
   /** The rollback itself did not come up cleanly: the owner has to look at the server. */
   rollbackFailed?: boolean;
+  /** Claude's review of the new commits (when the review is why it was refused). */
+  review?: ReviewReport;
 };
+
+/** The chat text for a review that held a self-deploy back. */
+export function describeReview(report: ReviewReport): string {
+  const icon = { approve: '✅', reject: '⛔', unsure: '❓', owner: '👤', span: '✅' } as const;
+  const lines = report.items
+    .filter((i) => i.verdict === 'reject' || i.verdict === 'unsure')
+    .slice(0, 6)
+    .map((i) => {
+      const what = i.commits?.length ? `${i.commits.length} commits up to ${i.sha.slice(0, 7)}` : `${i.sha.slice(0, 7)}${i.subject ? ` "${i.subject.slice(0, 80)}"` : ''}`;
+      const why = (i.concerns ?? []).slice(0, 4).map((c) => `   • ${c.slice(0, 300)}`).join('\n');
+      return `${icon[i.verdict]} ${what}: ${(i.summary ?? '').slice(0, 300)}${why ? `\n${why}` : ''}`;
+    });
+  return lines.join('\n');
+}
 
 /**
  * The one message a self-deploy posts. A failure also switches auto-deploy off and marks the
@@ -467,6 +549,10 @@ export function finishAutoDeploy(result: AutoDeployResult): string {
   }
   if (result.ok) return `${head} ✅ live.`;
   const lastLine = (result.message || '').trim().split('\n').filter(Boolean).slice(-1)[0]?.slice(0, 200) ?? '';
+  if (result.refused && result.review && result.review.outcome !== 'approve') {
+    const verdict = result.review.outcome === 'reject' ? "⛔ Claude's review found a problem" : "❓ Claude's review could not confirm it is safe";
+    return `${head} held back, nothing changed. ${verdict}:\n${describeReview(result.review)}\n\nOwner: deploy anyway (the tests, dry boot and rollback still run), ask the bot to fix it, or keep it out.`;
+  }
   if (result.refused) return `${head} ⛔ refused by the server, nothing changed: ${lastLine || 'no reason given'}`;
   markBad(result.sha);
   pauseAutoDeploy(`PR #${result.pr ?? '?'} (${to}) failed ${result.stage ?? 'to deploy'}`);
@@ -492,7 +578,7 @@ export function describeAutoDeploy(now = new Date()): string {
   }
   lines.push(
     '',
-    'When on, I may deploy a pull request I merged into main, but only if: it is newer than what runs, it does not touch Dockerfile, docker-compose, package files, sandbox/ or deploy/, CI on GitHub (if any) passed, and the server itself passes the full test suite and a dry start of the new code. If the new version does not come up healthy, the server rolls back and auto-deploy turns itself off.',
+    'When on, I may deploy a pull request I merged into main, but only if: it is newer than what runs, it does not touch Dockerfile, docker-compose, package files, sandbox/, deploy/ or the payment and review code, CI on GitHub (if any) passed, Claude's safety review (reading the whole new code) approves every new commit, and the server itself passes the full test suite and a dry start of the new code. If the review is not sure or finds a problem, the owner gets a card: deploy anyway, ask me to fix it, or keep it out. If the new version does not come up healthy, the server rolls back and auto-deploy turns itself off.',
     'Owner: /autodeploy on (reports go to the topic you send it in) · /autodeploy off',
   );
   return lines.join('\n');

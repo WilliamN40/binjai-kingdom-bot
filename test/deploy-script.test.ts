@@ -52,12 +52,20 @@ case "$1" in
     fi
     exit 0 ;;
   exec)
-    # The running bot's Claude review of the diff on stdin (--review-deploy).
+    # The running bot: unpacking the new tree, cleaning up, or Claude's review (--review-deploy).
+    if [[ "$*" != *--review-deploy* ]]; then cat > /dev/null 2>&1 || true; exit 0; fi
     cat > /dev/null
-    echo "docker exec review" >> "$FAKE_LOG"
-    if [ -n "$FAKE_REVIEW_REJECT" ]; then echo "REVIEW-REJECT Adds a wallet payment path. | bypasses the Pay tap"; exit 1; fi
-    [ -n "$FAKE_REVIEW_SILENT" ] && exit 1
-    echo "REVIEW-APPROVE Logs skills."; exit 0 ;;
+    label="$*"
+    mode="\${FAKE_REVIEW:-approve}"
+    if [ "$mode" = "reject-commit" ]; then
+      case "$label" in *"the span of"*) mode=approve ;; *) mode=reject ;; esac
+    fi
+    case "$mode" in
+      reject) echo "REVIEW-REJECT Adds a wallet payment path. | src/pay.ts:3 - bypasses the Pay tap"; exit 1 ;;
+      unsure) echo "REVIEW-UNSURE A very large change. | could not confirm the notes logic"; exit 2 ;;
+      silent) exit 1 ;;
+      *) echo "REVIEW-APPROVE Logs skills."; exit 0 ;;
+    esac ;;
   inspect)
     if [[ "$*" == *StartedAt* ]]; then
       if [ -n "$FAKE_NOT_RECREATED" ]; then echo "2020-01-01T00:00:00.123456789Z"; else date -u +%Y-%m-%dT%H:%M:%S.123456789Z; fi
@@ -126,6 +134,7 @@ function deploy(app: string, env: Record<string, string> = {}) {
       DEPLOY_POLL_SECONDS: '1',
       DEPLOY_SYSTEMD_DIR: path.join(app, 'systemd'),
       DEPLOY_TMP_DIR: root,
+      DEPLOY_REVIEW_DIR: path.join(app, 'review-state'),
       ...env,
     },
     encoding: 'utf8',
@@ -257,16 +266,47 @@ test('host: when the image did not change (docs-only), the untouched running bot
 });
 
 
-test("host: Claude's review must approve; a rejection or no verdict refuses before the pre-flight and changes nothing", { skip }, () => {
-  for (const [env, reason] of [[{ FAKE_REVIEW_REJECT: '1' }, /safety review did not approve .*Adds a wallet payment path\. \| bypasses the Pay tap/], [{ FAKE_REVIEW_SILENT: '1' }, /no verdict \(the review could not run\)/]] as const) {
+test("host: Claude's review must approve; a rejection or no verdict refuses before the pre-flight, with the review in the result", { skip }, () => {
+  for (const [mode, reason, outcome] of [
+    ['reject', /safety review found a problem/, 'reject'],
+    ['unsure', /could not confirm it is safe; the owner decides/, 'unsure'],
+    ['silent', /could not confirm it is safe/, 'unsure'],
+  ] as const) {
     const { app } = setup(auto(c2));
-    const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2}`, ...env });
+    const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2}`, FAKE_REVIEW: mode });
     assert.equal(r.result.ok, false);
     assert.equal(r.result.refused, true);
     assert.match(r.result.message, reason);
+    assert.equal(r.result.review.outcome, outcome, mode);
+    assert.ok(r.result.review.items.some((i: { verdict: string }) => i.verdict === outcome), 'the report names the verdict');
     assert.equal(r.head, base, 'the running version is untouched');
     assert.doesNotMatch(r.calls, /--self-check|compose up/, 'no pre-flight, no switch');
   }
+});
+
+test('host: the reviewer gets the new tree to read, verdicts are kept in the root-only folder, and commits the owner approved skip the review', { skip }, () => {
+  const { app } = setup(auto(c2));
+  const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2}` });
+  assert.equal(r.result.ok, true, r.result.message);
+  assert.match(r.calls, /docker exec -i binjaibot sh -c rm -rf \/tmp\/review && mkdir -p \/tmp\/review && tar -x -C \/tmp\/review/, 'the new version is unpacked for the reviewer');
+  assert.match(r.calls, /--review-deploy commit [0-9a-f]{7} "c2" .* --repo \/tmp\/review/);
+  const cache = JSON.parse(fs.readFileSync(path.join(app, 'review-state', 'reviews.json'), 'utf8'));
+  assert.equal(cache[c2].verdict, 'approve');
+  assert.equal(fs.statSync(path.join(app, 'review-state')).mode & 0o777, 0o700);
+
+  const owner = setup({ ...auto(c2), ownerApproved: [c2] });
+  const o = deploy(owner.app, { FAKE_HEALTHY: `${base} ${c2}`, FAKE_REVIEW: 'reject' });
+  assert.equal(o.result.ok, true, 'the owner approved the one new commit');
+  assert.doesNotMatch(o.calls, /--review-deploy/);
+});
+
+test('host: a commit rejected on its own is cleared when the span review (net change) approves', { skip }, () => {
+  const { app } = setup(auto(c2));
+  const r = deploy(app, { FAKE_HEALTHY: `${base} ${c2}`, FAKE_REVIEW: 'reject-commit' });
+  assert.equal(r.result.ok, true, r.result.message);
+  assert.match(r.calls, /--review-deploy the span of 1 commits/);
+  const cache = JSON.parse(fs.readFileSync(path.join(app, 'review-state', 'reviews.json'), 'utf8'));
+  assert.equal(cache[c2].verdict, 'span');
 });
 
 test('host: a manual /deploy is not reviewed (the owner deploys it)', { skip }, () => {
