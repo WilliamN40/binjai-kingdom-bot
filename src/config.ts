@@ -103,6 +103,24 @@ const envSchema = z.object({
   // MCP servers every group gets, as "name=command; other=command". The commands are tools
   // installed in the sandbox image, e.g. "ntubus=ntubus mcp" for NTU campus buses.
   SECRETARY_BUILTIN_MCP: z.string().default(''),
+  // Paying Sats4AI phone calls (see src/secretary/payments.ts). Only in the host .env: no chat
+  // command or tool changes these. "off" hides the payment tools, "mock" (default) runs the whole
+  // flow but a manager's approval pays nothing, "live" pays from the ln.bot wallet after a
+  // manager taps "Pay". A person can always pay the invoice from their own wallet (QR fallback).
+  PAYMENTS_MODE: z.enum(['off', 'mock', 'live']).default('mock'),
+  // ln.bot wallet key (best a wallet key wk_..., which reaches only that wallet) and wallet id
+  LNBOT_API_KEY: z.string().optional(),
+  LNBOT_WALLET_ID: z.string().default('current'),
+  PAY_MAX_SATS_PER_PAYMENT: z.string().default('400').transform(toInt),
+  PAY_DAILY_LIMIT_SATS: z.string().default('1500').transform(toInt),
+  PAY_MONTHLY_LIMIT_SATS: z.string().default('10000').transform(toInt),
+  // Most network routing fee one payment may pay
+  PAY_MAX_FEE_SATS: z.string().default('20').transform(toInt),
+  // Longest call deposit that may be bought (Sats4AI's voice bridge needs at least 2)
+  CALL_MAX_MINUTES: z.string().default('2').transform(toInt),
+  // Phone numbers that may be called, as E.164 prefixes ("+65,+62"); "*" allows any
+  CALL_ALLOWED_PREFIXES: z.string().default('+65,+62'),
+  SATS4AI_URL: z.string().default('https://sats4ai.com'),
   // The bot's own repository, so the secretary can propose changes to itself as pull requests
   BOT_REPO_URL: z.string().default(''),
   // Let the owner deploy a commit from the chat with /deploy (needs deploy/install-deployer.sh on the host)

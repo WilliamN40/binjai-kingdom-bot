@@ -1855,6 +1855,11 @@
             <h3>Hook Filters</h3>
             <p>Each hook can name the keywords, topics or people it cares about. The bot checks that before starting the script, so a busy group only runs the hooks a message can concern.</p>
           </div>
+          <div class="feature-card" data-category="core">
+            <div class="feature-icon">📞</div>
+            <h3>Paid Phone Calls</h3>
+            <p>The bot can phone real numbers through Sats4AI, paid per call by Lightning. It posts each invoice with Pay and Cancel buttons: only the owner or a manager can pay from the group's wallet, and anyone can pay from their own. Spending limits, allowed number prefixes and a mock mode are set on the server.</p>
+          </div>
         </div>
       </div>
     </section>
@@ -2106,6 +2111,10 @@
             <div class="command-row">
               <code class="command-code">/usage [days]</code>
               <span class="command-desc">Plan limits of each Claude account, and who used how much. A group hook that lists /usage among its commands answers it instead (e.g. as a chart); /usage text always gives this text</span>
+            </div>
+            <div class="command-row">
+              <code class="command-code">/wallet</code>
+              <span class="command-desc">Call payments: mode (off, mock or live), wallet balance, spending against the daily and monthly limits, and recent payment requests (owner or managers)</span>
             </div>
             <div class="command-row">
               <code class="command-code">/secret [NAME value]</code>

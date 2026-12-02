@@ -58,6 +58,7 @@ import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { isErrorResponse, RunTrace } from './run-trace.js';
 import { RunInbox, userMessage, type SteerTarget } from './steering.js';
+import { describeStatus, findPayment, paymentSettings, refreshPayment, requestPayment, type PayRequest } from './payments.js';
 import { accountEnv, allLimitedMessage, isLimitText, noteLimitHit, pickAccount, PlanLimitError } from './accounts.js';
 import {
   changingTools,
@@ -132,6 +133,8 @@ export interface AskParams {
   /** Transcript-style rendering of the message being replied to, if any. */
   repliedTo?: string;
   images?: ImageAttachment[];
+  /** Posts (or redraws) a call payment request with its Pay/Cancel buttons in the chat (payments.ts). */
+  showPayment?: (req: PayRequest) => Promise<void>;
   /** Posts a file in the chat the question came from. */
   sendFile?: (data: Buffer, fileName: string, caption?: string) => Promise<void>;
   /** Fetches a picture posted earlier in the group, by message number. */
@@ -197,7 +200,8 @@ export interface AskResult {
 }
 
 // Secrets the Claude subprocess has no business holding.
-const SECRET_ENV = /TELEGRAM|REDDIT|OWNER_CLAIM|GITHUB/i;
+// LNBOT: the call-payment wallet key must never reach the model's tools (payments.ts).
+const SECRET_ENV = /TELEGRAM|REDDIT|OWNER_CLAIM|GITHUB|LNBOT/i;
 
 export function subprocessEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = {};
@@ -1238,6 +1242,73 @@ function secretaryTools(params: AskParams) {
               return ok(`Sent ${name} (${data.length} bytes).`);
             } catch (error) {
               return failed((error as Error).message);
+            }
+          },
+        ) as never,
+      );
+    }
+
+    // Paying Sats4AI calls: the model can only ask; a person pays (see payments.ts).
+    if (params.showPayment && paymentSettings().mode !== 'off') {
+      const showPayment = params.showPayment;
+      tools.push(
+        tool(
+          'call_payment_request',
+          'Ask for a Sats4AI phone call to be paid (owner/manager askers only). The bot gets the invoice from Sats4AI itself and posts it in the group with Pay/Cancel buttons; only the owner or a manager can tap Pay, and anyone may pay it from their own wallet instead. You never pay and never handle invoices. Then wait with call_payment_status, and place the call with the paymentId it returns, using exactly the same number, service and minutes.',
+          {
+            service: z.enum(['voice_bridge', 'place_call', 'ai_call']).describe('voice_bridge = open_voice_bridge (you talk, cheapest); place_call = one-way message; ai_call = Sats4AI\'s own agent talks'),
+            phone: z.string().min(8).max(20).describe('E.164, e.g. +6591234567'),
+            minutes: z.number().int().min(1).max(30).describe('Call deposit in minutes (voice_bridge needs 2)'),
+            purpose: z.string().min(3).max(300).describe('One line: who is called and why. Shown to the approver, labelled as written by you.'),
+          },
+          async ({ service, phone, minutes, purpose }) => {
+            if (!canManage(group, params.askerId) || params.askerId === undefined) {
+              return failed('Only the bot\'s owner or a manager can ask for a paid call. Tell the asker that a manager needs to ask.');
+            }
+            try {
+              const req = await requestPayment({ chatId, threadId: params.threadId, asker: params.asker, askerId: params.askerId, service, phone, minutes, purpose });
+              await showPayment(req);
+              return ok(
+                `Payment request #${req.id} posted: ${req.amountSats} sats for ${req.minutes} min to ${req.phone} (${req.mode === 'live' ? 'live' : 'MOCK mode: approving it pays nothing, so no real call can follow unless someone pays the invoice from their own wallet'}). ` +
+                  `It expires at ${new Date(req.expiresAt).toISOString()}. Tell the asker it is waiting for a manager's tap or a payment, then call call_payment_status with request_id "${req.id}".`,
+              );
+            } catch (error) {
+              return failed((error as Error).message);
+            }
+          },
+        ) as never,
+        tool(
+          'call_payment_status',
+          'Wait for a call payment requested with call_payment_request. Returns the Sats4AI paymentId once it is paid; use it right away (it buys exactly one call).',
+          {
+            request_id: z.string().regex(/^[0-9a-f]{8}$/),
+            wait_seconds: z.number().int().min(0).max(120).optional().describe('How long to wait for a decision (default 90).'),
+          },
+          async ({ request_id, wait_seconds }) => {
+            const deadline = Date.now() + (wait_seconds ?? 90) * 1000;
+            for (;;) {
+              let req = findPayment(request_id);
+              if (!req || req.chatId !== chatId) return failed('No such payment request in this group.');
+              const before = req.status;
+              req = (await refreshPayment(request_id)) ?? req;
+              if (req.status !== before) await showPayment(req).catch(() => undefined);
+              switch (req.status) {
+                case 'paid':
+                case 'paid_external':
+                  return ok(`Paid. paymentId: ${req.paymentId}. Place the ${req.service} call to ${req.phone} for ${req.minutes} min now with this paymentId (same number and minutes).`);
+                case 'mock_paid':
+                  return ok('Approved in MOCK mode: nothing was paid, so do NOT place the call. Tell the asker the flow worked and that real payments are off.');
+                case 'failed':
+                case 'cancelled':
+                case 'expired':
+                  return ok(`Not paid: ${describeStatus(req.status)}${req.note ? ` (${req.note})` : ''}. Do not place the call; tell the asker.`);
+                case 'unknown':
+                  return ok(`The wallet payment's outcome is unclear (${req.note ?? ''}). Do not place the call and do not ask for another payment; tell the asker to check /wallet.`);
+              }
+              if (Date.now() >= deadline) {
+                return ok(`Still ${describeStatus(req.status)}. Call call_payment_status again to keep waiting, or tell the asker it is waiting for a manager.`);
+              }
+              await new Promise((r) => setTimeout(r, 5000));
             }
           },
         ) as never,

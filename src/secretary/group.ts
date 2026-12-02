@@ -107,6 +107,7 @@ import {
 } from './transcript.js';
 import { detectTrigger } from './trigger.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
+import { approvePayment, cancelPayment, findPayment, renderPayment, setPaymentMessage, walletSummary, type PayRequest } from './payments.js';
 import { endWorkById, findWork, noteWaitingJob } from './running.js';
 import {
   accountPlans,
@@ -145,6 +146,7 @@ export const GROUP_COMMANDS = [
   { command: 'reminders', description: 'List reminders, recurring tasks and scheduled scripts' },
   { command: 'hooks', description: 'List the scripts that react to messages (on/off <name>)' },
   { command: 'usage', description: 'Claude plan limits and who used how much (e.g. /usage 7)' },
+  { command: 'wallet', description: 'Call payments: mode, wallet balance, spending and limits (managers)' },
   { command: 'stop', description: 'Stop the answer the secretary is working on' },
   { command: 'queue', description: 'Background jobs in line; owner/managers: /queue top <id>, /queue <id> <place>' },
   { command: 'effort', description: 'Show or set how hard the secretary thinks per answer' },
@@ -604,6 +606,71 @@ function fileSender(api: Api, me: BotFullInfo, target: Target, topic: string | u
   };
 }
 
+/**
+ * Posts a call payment request with its Pay/Cancel buttons, or redraws the one already posted
+ * (payments.ts). Everything in it except the labelled purpose is written by this code.
+ */
+function paymentShower(api: Api, me: BotFullInfo, target: Target, topic: string | undefined) {
+  return async (req: PayRequest): Promise<void> => showPaymentMessage(api, me, req, target.threadId, topic);
+}
+
+async function showPaymentMessage(api: Api, me: BotFullInfo, req: PayRequest, threadId: number | undefined, topic?: string): Promise<void> {
+  const { text, buttons } = renderPayment(req);
+  const reply_markup = { inline_keyboard: buttons ?? [] };
+  if (req.messageId) {
+    try {
+      await api.editMessageText(req.chatId, req.messageId, text, { reply_markup, link_preview_options: { is_disabled: true } });
+    } catch (error) {
+      if (!(error instanceof GrammyError && /not modified/i.test(error.description))) throw error;
+    }
+    return;
+  }
+  const sent = await api.sendMessage(req.chatId, text, {
+    message_thread_id: threadId,
+    reply_markup,
+    link_preview_options: { is_disabled: true },
+  });
+  setPaymentMessage(req.id, sent.message_id);
+  req.messageId = sent.message_id;
+  recordBotMessage(me, sent, text.split('\n').slice(0, 3).join(' / '), 'asked for a call payment', topic);
+}
+
+/** A tap on a payment request's Pay or Cancel button. Rights come from the tapping user's id only. */
+async function handlePaymentCallback(ctx: Context): Promise<void> {
+  const query = ctx.callbackQuery!;
+  const m = (query.data ?? '').match(/^pay:([0-9a-f]{8}):(ok|no)$/);
+  const chatId = query.message?.chat.id;
+  const group = chatId === undefined ? undefined : getGroup(chatId);
+  if (!m || chatId === undefined || !group) {
+    await ctx.answerCallbackQuery({ text: 'Unknown payment request.' }).catch(() => undefined);
+    return;
+  }
+  const req = findPayment(m[1]);
+  if (!req || req.chatId !== chatId || (req.messageId !== undefined && req.messageId !== query.message?.message_id)) {
+    await ctx.answerCallbackQuery({ text: 'Unknown payment request.' }).catch(() => undefined);
+    return;
+  }
+  const who = senderLabel({ id: query.from.id, name: [query.from.first_name, query.from.last_name].filter(Boolean).join(' '), username: query.from.username });
+  const redraw = (r: PayRequest) => showPaymentMessage(ctx.api, ctx.me, r, req.threadId).catch((error) => console.error('[Payments] redraw failed:', (error as Error).message));
+  if (m[2] === 'no') {
+    const d = cancelPayment(req.id, chatId, query.from.id, who);
+    await ctx.answerCallbackQuery({ text: d.toast }).catch(() => undefined);
+    if (d.changed && d.request) await redraw(d.request);
+    return;
+  }
+  console.log(`[Payments] ${chatId} #${req.id} approve tapped by ${query.from.id} (mode ${req.mode})`);
+  // Answer the tap at once (Telegram wants it within seconds); the message shows the progress.
+  let answered = false;
+  const d = await approvePayment(req.id, chatId, query.from.id, who, async (r) => {
+    answered = true;
+    await ctx.answerCallbackQuery({ text: r.mode === 'live' ? 'Paying…' : 'MOCK: approving, nothing is paid.' }).catch(() => undefined);
+    await redraw(r);
+  });
+  if (!answered) await ctx.answerCallbackQuery({ text: d.toast, show_alert: !d.changed }).catch(() => undefined);
+  if (d.changed && d.request) await redraw(d.request);
+  console.log(`[Payments] ${chatId} #${req.id} -> ${d.request?.status ?? 'unchanged'}`);
+}
+
 /** Lets the secretary look at a picture posted earlier in the group, by its message number. */
 function imageViewer(api: Api, chatId: number) {
   return async (messageId: number): Promise<ImageAttachment | undefined> => {
@@ -965,6 +1032,7 @@ async function answer(
           repliedTo: replied ? `[${localTime(new Date(replied.date * 1000)).stamp}] ${formatMessageBody(replied)}` : undefined,
           images: attachments.images.length ? attachments.images : undefined,
           sendFile: fileSender(api, me, target, answerTopic, linkToRun),
+          showPayment: paymentShower(api, me, target, answerTopic),
           viewImage: imageViewer(api, chatId),
           fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
           telegramCall: telegramCaller(api, me, chatId, target.threadId, answerTopic, `asked by ${senderOf(msg).name}`, linkToRun),
@@ -1252,6 +1320,7 @@ async function runJob(job: JobSpec): Promise<void> {
         timeoutMs: JOB_TIMEOUT_MS,
         maxTurns: JOB_MAX_TURNS,
         sendFile: fileSender(api, me, replyTarget, topic, linkHere),
+        showPayment: paymentShower(api, me, replyTarget, topic),
         viewImage: imageViewer(api, chatId),
         fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
         telegramCall: telegramCaller(api, me, chatId, job.threadId, topic, `job ${id}`, linkHere),
@@ -2061,6 +2130,7 @@ function helpText(me: BotFullInfo): string {
     '• /reminders — list reminders, recurring tasks and scheduled scripts',
     '• /hooks — scripts that react to messages; /hooks off <name> switches one off',
     '• /usage [days] — Claude plan limits (5-hour and weekly) and who used how much (a hook may draw it as a picture; /usage text always gives the text)',
+    '• /wallet — call payments: mode, wallet balance, spending and limits (owner or managers)',
     '• /stop — stop the answer I am working on',
     '• /queue — background jobs in line; owner/managers move one with /queue top <id> or /queue <id> <place>',
     '• /status — what I am recording',
@@ -2249,6 +2319,15 @@ async function handleGroupCommand(
           ? `Hooks (scripts that react to messages):\n\n${hooks.map((h) => `• ${describeHook(h)}`).join('\n')}\n\n/hooks off <name> or /hooks on <name> switches one. Ask me to change or remove one.`
           : 'No hooks yet. Ask me for one, e.g. "make a hook that reacts with 🔥 whenever someone posts a GitHub link".',
       );
+      return;
+    }
+
+    case 'wallet': {
+      if (!canManage(group, msg.from?.id)) {
+        await say("Only the bot's owner or a manager can see the call-payment wallet.");
+        return;
+      }
+      await say(await walletSummary(chatId));
       return;
     }
 
@@ -3031,6 +3110,10 @@ function startGroupMenus(api: Api): void {
 
 export async function secretaryMiddleware(ctx: Context, next: NextFunction): Promise<void> {
   startGroupMenus(ctx.api);
+  if (ctx.callbackQuery?.data?.startsWith('pay:')) {
+    await handlePaymentCallback(ctx);
+    return;
+  }
   if (await handleGroupEvent(ctx)) return;
   if (ctx.myChatMember) {
     await handleMembershipChange(ctx);

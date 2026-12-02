@@ -1,0 +1,510 @@
+/**
+ * Paying Sats4AI phone calls, with a person in the loop for every payment.
+ *
+ *   1. The secretary asks for a call payment (tool call_payment_request; owner/manager askers
+ *      only). It names the service, the number, the minutes and a purpose. It never gives an
+ *      invoice or an amount: this code asks Sats4AI for the invoice itself, decodes it and checks
+ *      that it asks for exactly the quoted amount.
+ *   2. The bot posts the request in the group: what, to whom, how long, how much, who asked,
+ *      with "Pay from wallet" / "Cancel" buttons and the invoice itself, so anyone can also pay
+ *      it from their own wallet (the QR / copy-paste fallback; it works in every mode).
+ *   3. Only the owner or a manager can tap "Pay". The tap is a Telegram callback from that
+ *      person's user id: nothing the model writes can press it. Then, in PAYMENTS_MODE=live, the
+ *      bot pays that one invoice from the ln.bot wallet (idempotency key = request id); in "mock"
+ *      it pays nothing and says so.
+ *   4. The secretary waits (call_payment_status) and gets the paymentId once Sats4AI sees it
+ *      paid, then places the call through the sats4ai MCP server.
+ *
+ * Limits (host .env only): per payment, per rolling day and month, max fee, max call minutes,
+ * allowed number prefixes. A payment whose outcome is unknown counts as spent. Every request
+ * is kept in DATA_DIR/payments.json. Nothing here runs without a tap.
+ */
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { config } from '../config.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { decodeBolt11 } from './bolt11.js';
+import { LnbotClient, LnbotError } from './lnbot.js';
+import { Sats4aiClient } from './sats4ai.js';
+import { canManage, getGroup } from './state.js';
+
+/** Owner or manager of that group, from the Telegram user id of the tap only. */
+export type ManagerCheck = (chatId: number, userId: number) => boolean;
+const groupManager: ManagerCheck = (chatId, userId) => {
+  const group = getGroup(chatId);
+  return group !== undefined && canManage(group, userId);
+};
+
+export type PayService = 'voice_bridge' | 'place_call' | 'ai_call';
+export const PAY_SERVICES: Record<PayService, { tool: string; label: string; minMinutes: number }> = {
+  voice_bridge: { tool: 'voice_bridge_open', label: 'voice bridge call (the bot talks)', minMinutes: 2 },
+  place_call: { tool: 'place_call', label: 'spoken-message call', minMinutes: 1 },
+  ai_call: { tool: 'ai_call', label: "AI-agent call (Sats4AI's agent talks)", minMinutes: 1 },
+};
+
+export type PayStatus =
+  | 'awaiting' // posted, nobody has paid or decided yet
+  | 'paying' // a manager approved; the wallet payment is under way
+  | 'paid' // paid from the wallet and seen as paid by Sats4AI
+  | 'paid_external' // somebody paid the invoice from their own wallet
+  | 'mock_paid' // approved in mock mode: nothing was paid
+  | 'failed' // the wallet payment failed: nothing was spent
+  | 'unknown' // the wallet payment's outcome is unclear: counted as spent
+  | 'cancelled'
+  | 'expired';
+
+export interface PayRequest {
+  id: string;
+  chatId: number;
+  threadId?: number;
+  asker: string;
+  askerId: number;
+  service: PayService;
+  phone: string;
+  minutes: number;
+  /** Written by the model: shown labelled as such. */
+  purpose: string;
+  paymentId: string;
+  invoice: string;
+  paymentHash: string;
+  amountSats: number;
+  expiresAt: number;
+  status: PayStatus;
+  createdAt: number;
+  decidedBy?: string;
+  decidedAt?: number;
+  feeSats?: number;
+  lnbotPayment?: number;
+  note?: string;
+  messageId?: number;
+  mode: 'mock' | 'live';
+}
+
+export interface PaymentSettings {
+  mode: 'off' | 'mock' | 'live';
+  walletConfigured: boolean;
+  maxPerPayment: number;
+  dailyLimit: number;
+  monthlyLimit: number;
+  maxFee: number;
+  maxMinutes: number;
+  prefixes: string[];
+}
+
+export function paymentSettings(): PaymentSettings {
+  return {
+    mode: config.PAYMENTS_MODE,
+    walletConfigured: Boolean(config.LNBOT_API_KEY),
+    maxPerPayment: config.PAY_MAX_SATS_PER_PAYMENT,
+    dailyLimit: config.PAY_DAILY_LIMIT_SATS,
+    monthlyLimit: config.PAY_MONTHLY_LIMIT_SATS,
+    maxFee: config.PAY_MAX_FEE_SATS,
+    maxMinutes: config.CALL_MAX_MINUTES,
+    prefixes: config.CALL_ALLOWED_PREFIXES.split(',').map((p) => p.trim()).filter(Boolean),
+  };
+}
+
+export interface PaymentDeps {
+  sats4ai: Sats4aiClient;
+  /** Only when a wallet key is configured. */
+  lnbot?: LnbotClient;
+  settings: PaymentSettings;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+}
+
+let defaultDeps: PaymentDeps | undefined;
+/** The real clients, made on first use from the host .env. */
+export function paymentDeps(): PaymentDeps {
+  if (!defaultDeps) {
+    const settings = paymentSettings();
+    defaultDeps = {
+      sats4ai: new Sats4aiClient({ baseUrl: config.SATS4AI_URL }),
+      lnbot: config.LNBOT_API_KEY ? new LnbotClient({ apiKey: config.LNBOT_API_KEY, walletId: config.LNBOT_WALLET_ID }) : undefined,
+      settings,
+      now: () => Date.now(),
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    };
+  }
+  return defaultDeps;
+}
+
+// ── the ledger ──
+const KEEP = 500;
+const DAY = 86_400_000;
+let ledger: PayRequest[] | undefined;
+
+function ledgerPath(): string {
+  return path.join(config.DATA_DIR, 'payments.json');
+}
+
+function load(): PayRequest[] {
+  if (!ledger) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(ledgerPath(), 'utf8')) as { requests?: PayRequest[] };
+      ledger = Array.isArray(raw.requests) ? raw.requests : [];
+    } catch {
+      ledger = [];
+    }
+  }
+  return ledger;
+}
+
+function save(): void {
+  const all = load();
+  if (all.length > KEEP) all.splice(0, all.length - KEEP);
+  fs.mkdirSync(config.DATA_DIR, { recursive: true });
+  atomicWriteFileSync(ledgerPath(), JSON.stringify({ requests: all }, null, 2));
+}
+
+/** For tests: forget the in-memory copy. */
+export function resetPaymentsForTest(): void {
+  ledger = undefined;
+  defaultDeps = undefined;
+}
+
+export function findPayment(id: string): PayRequest | undefined {
+  return load().find((r) => r.id === id);
+}
+
+export function listPayments(chatId: number, limit = 10): PayRequest[] {
+  return load().filter((r) => r.chatId === chatId).slice(-limit).reverse();
+}
+
+const WALLET_SPEND: PayStatus[] = ['paying', 'paid', 'unknown'];
+
+/** Sats the wallet spent (or may have spent) in the last `windowMs`, fees included. */
+export function walletSpent(now: number, windowMs: number, maxFee: number): number {
+  return load()
+    .filter((r) => r.mode === 'live' && WALLET_SPEND.includes(r.status) && (r.decidedAt ?? r.createdAt) > now - windowMs)
+    .reduce((sum, r) => sum + r.amountSats + (r.status === 'paid' ? (r.feeSats ?? 0) : maxFee), 0);
+}
+
+export function phoneProblem(phone: string, prefixes: string[]): string | undefined {
+  if (!/^\+[1-9]\d{6,14}$/.test(phone)) return 'The number must be in international format, e.g. +6591234567.';
+  if (prefixes.includes('*')) return undefined;
+  if (!prefixes.some((p) => phone.startsWith(p))) {
+    return `Calls may only go to numbers starting with ${prefixes.join(', ') || '(none set)'} (CALL_ALLOWED_PREFIXES in the host .env).`;
+  }
+  return undefined;
+}
+
+/** Why the wallet may not pay `r` right now, or undefined. */
+export function walletProblem(r: Pick<PayRequest, 'amountSats'>, deps: PaymentDeps): string | undefined {
+  const s = deps.settings;
+  if (s.mode === 'live' && !deps.lnbot) return 'No wallet is set up (LNBOT_API_KEY).';
+  if (r.amountSats > s.maxPerPayment) return `${r.amountSats} sats is over the ${s.maxPerPayment}-sat limit for one payment.`;
+  const now = deps.now();
+  const day = walletSpent(now, DAY, s.maxFee);
+  if (day + r.amountSats + s.maxFee > s.dailyLimit) return `It would pass the daily limit (${day} of ${s.dailyLimit} sats spent in the last 24 hours).`;
+  const month = walletSpent(now, 30 * DAY, s.maxFee);
+  if (month + r.amountSats + s.maxFee > s.monthlyLimit) return `It would pass the monthly limit (${month} of ${s.monthlyLimit} sats in the last 30 days).`;
+  return undefined;
+}
+
+export interface PaymentInput {
+  chatId: number;
+  threadId?: number;
+  asker: string;
+  askerId: number;
+  service: PayService;
+  phone: string;
+  minutes: number;
+  purpose: string;
+}
+
+/** Validates a request, gets the invoice from Sats4AI and records it as awaiting. Throws with a plain reason. */
+export async function requestPayment(input: PaymentInput, deps: PaymentDeps = paymentDeps()): Promise<PayRequest> {
+  const s = deps.settings;
+  if (s.mode === 'off') throw new Error('Paying for calls is switched off (PAYMENTS_MODE=off).');
+  const service = PAY_SERVICES[input.service];
+  if (!service) throw new Error('Unknown service.');
+  const phone = input.phone.replace(/[\s()-]/g, '');
+  const bad = phoneProblem(phone, s.prefixes);
+  if (bad) throw new Error(bad);
+  const minutes = Math.max(service.minMinutes, Math.ceil(input.minutes));
+  if (!Number.isFinite(minutes) || minutes > s.maxMinutes) {
+    throw new Error(`At most ${s.maxMinutes} minute(s) per call (CALL_MAX_MINUTES); the ${input.service} needs at least ${service.minMinutes}.`);
+  }
+  const purpose = input.purpose.replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (!purpose) throw new Error('Say what the call is for.');
+
+  const now = deps.now();
+  expireOld(now);
+  const same = load().filter((r) => r.chatId === input.chatId && r.phone === phone);
+  const open = same.find((r) => r.status === 'awaiting' || r.status === 'paying');
+  if (open) throw new Error(`A payment for a call to ${phone} is already waiting (#${open.id}). Use that one, or cancel it first.`);
+  const recent = same.find((r) => ['paid', 'paid_external', 'unknown'].includes(r.status) && now - (r.decidedAt ?? r.createdAt) < 10 * 60_000);
+  if (recent) throw new Error(`A call to ${phone} was paid ${Math.round((now - (recent.decidedAt ?? recent.createdAt)) / 60_000)} min ago (#${recent.id}); not paying again so soon.`);
+
+  const inv = await deps.sats4ai.createPayment(service.tool, phone, input.service === 'place_call' ? undefined : minutes);
+  if (inv.expiresAt - deps.now() < 60_000) throw new Error('Sats4AI gave an invoice that is about to expire; try again.');
+  const req: PayRequest = {
+    id: crypto.randomBytes(4).toString('hex'),
+    chatId: input.chatId,
+    threadId: input.threadId,
+    asker: input.asker,
+    askerId: input.askerId,
+    service: input.service,
+    phone,
+    minutes,
+    purpose,
+    paymentId: inv.paymentId,
+    invoice: inv.invoice,
+    paymentHash: decodeBolt11(inv.invoice).paymentHash,
+    amountSats: inv.amountSats,
+    expiresAt: inv.expiresAt,
+    status: 'awaiting',
+    createdAt: now,
+    mode: s.mode === 'live' ? 'live' : 'mock',
+  };
+  load().push(req);
+  save();
+  return req;
+}
+
+function expireOld(now: number): void {
+  let changed = false;
+  for (const r of load()) {
+    if (r.status === 'awaiting' && now > r.expiresAt) {
+      r.status = 'expired';
+      changed = true;
+    }
+  }
+  if (changed) save();
+}
+
+export function setPaymentMessage(id: string, messageId: number): void {
+  const r = findPayment(id);
+  if (r) {
+    r.messageId = messageId;
+    save();
+  }
+}
+
+/** Re-reads an awaiting request: expired, or paid by someone from their own wallet. */
+export async function refreshPayment(id: string, deps: PaymentDeps = paymentDeps()): Promise<PayRequest | undefined> {
+  const r = findPayment(id);
+  if (!r || r.status !== 'awaiting') return r;
+  try {
+    const st = await deps.sats4ai.paymentStatus(r.paymentId);
+    if (st.paid && r.status === 'awaiting') {
+      r.status = 'paid_external';
+      r.decidedAt = deps.now();
+      save();
+      return r;
+    }
+  } catch {
+    // Unreachable for a moment: try again on the next look.
+  }
+  expireOld(deps.now());
+  return r;
+}
+
+export interface Decision {
+  /** Shown to the person who tapped (a short toast). */
+  toast: string;
+  request?: PayRequest;
+  /** True when the request's message should be redrawn. */
+  changed: boolean;
+}
+
+/** "Cancel": the asker, the owner or a manager. */
+export function cancelPayment(
+  id: string,
+  chatId: number,
+  userId: number,
+  userLabel: string,
+  deps: PaymentDeps = paymentDeps(),
+  isManagerOf: ManagerCheck = groupManager,
+): Decision {
+  const r = findPayment(id);
+  const isManager = isManagerOf(chatId, userId);
+  if (!r || r.chatId !== chatId) return { toast: 'Unknown payment request.', changed: false };
+  if (!isManager && userId !== r.askerId) return { toast: 'Only the asker, the owner or a manager can cancel it.', changed: false };
+  if (r.status !== 'awaiting') return { toast: `Already ${describeStatus(r.status)}.`, request: r, changed: false };
+  r.status = 'cancelled';
+  r.decidedBy = userLabel;
+  r.decidedAt = deps.now();
+  save();
+  return { toast: 'Cancelled.', request: r, changed: true };
+}
+
+const sha256hex = (hex: string) => crypto.createHash('sha256').update(Buffer.from(hex, 'hex')).digest('hex');
+
+/**
+ * "Pay from wallet": only the owner or a manager (checked by the caller from the Telegram user
+ * id of the tap, decided here). Pays nothing in mock mode. `onProgress` redraws the message as it goes.
+ */
+export async function approvePayment(
+  id: string,
+  chatId: number,
+  userId: number,
+  userLabel: string,
+  onProgress: (r: PayRequest) => Promise<void>,
+  deps: PaymentDeps = paymentDeps(),
+  isManagerOf: ManagerCheck = groupManager,
+): Promise<Decision> {
+  const r = findPayment(id);
+  if (!r || r.chatId !== chatId) return { toast: 'Unknown payment request.', changed: false };
+  if (!isManagerOf(chatId, userId)) return { toast: 'Only the owner or a manager can approve a payment.', changed: false };
+  if (r.status !== 'awaiting') return { toast: `Already ${describeStatus(r.status)}.`, request: r, changed: false };
+  if (deps.now() > r.expiresAt - 20_000) {
+    r.status = 'expired';
+    save();
+    return { toast: 'The invoice has expired.', request: r, changed: true };
+  }
+  const problem = walletProblem(r, deps);
+  if (problem) return { toast: problem.slice(0, 190), request: r, changed: false };
+
+  // From here the request is taken: no await before this point, so two taps cannot both pass.
+  r.status = 'paying';
+  r.decidedBy = userLabel;
+  r.decidedAt = deps.now();
+  save();
+  await onProgress(r).catch(() => undefined);
+
+  const backToAwaiting = (note: string): Decision => {
+    r.status = 'awaiting';
+    r.note = note;
+    delete r.decidedBy;
+    delete r.decidedAt;
+    save();
+    return { toast: note.slice(0, 190), request: r, changed: true };
+  };
+  const finish = (status: PayStatus, note?: string): Decision => {
+    r.status = status;
+    if (note) r.note = note;
+    save();
+    return { toast: describeStatus(status), request: r, changed: true };
+  };
+
+  // Somebody may have paid it by QR meanwhile.
+  try {
+    if ((await deps.sats4ai.paymentStatus(r.paymentId)).paid) return finish('paid_external', 'Already paid from someone’s own wallet.');
+  } catch (error) {
+    return backToAwaiting(`Could not check the invoice with Sats4AI (${(error as Error).message.slice(0, 80)}); nothing paid.`);
+  }
+  if (r.mode === 'mock' || deps.settings.mode !== 'live') return finish('mock_paid', 'MOCK mode: nothing was paid.');
+
+  const lnbot = deps.lnbot!;
+  let maxFee = deps.settings.maxFee;
+  try {
+    const quote = await lnbot.quote(r.invoice);
+    if (Number(quote.amount) !== r.amountSats) return backToAwaiting(`The wallet reads ${quote.amount} sats, not ${r.amountSats}; nothing paid.`);
+    const total = Number(quote.total ?? r.amountSats);
+    if (total - r.amountSats > maxFee) return backToAwaiting(`Fees would be ${total - r.amountSats} sats, over the ${maxFee}-sat limit; nothing paid.`);
+    maxFee = Math.min(maxFee, Math.max(1, Number(quote.maxFee ?? maxFee)));
+    const balance = await lnbot.balance();
+    if (balance.available < total) return backToAwaiting(`The wallet has ${balance.available} sats; ${total} needed. Nothing paid.`);
+  } catch (error) {
+    return backToAwaiting(`Could not price it with the wallet (${(error as Error).message.slice(0, 80)}); nothing paid.`);
+  }
+  if (deps.now() > r.expiresAt - 15_000) return finish('expired');
+
+  let payment;
+  try {
+    payment = await lnbot.pay(r.invoice, maxFee, `sats4ai-${r.id}`, `call #${r.id}`);
+  } catch (error) {
+    // ln.bot answers 4xx when it sent nothing (bad input, not enough balance, fee over the cap).
+    if (error instanceof LnbotError && error.status >= 400 && error.status < 500) return finish('failed', error.message.slice(0, 160));
+    return finish('unknown', `No clear answer from the wallet (${(error as Error).message.slice(0, 80)}); counted as spent. Check /wallet.`);
+  }
+  r.lnbotPayment = payment.number;
+  save();
+  for (let i = 0; i < 40 && payment.status !== 'settled' && payment.status !== 'failed'; i++) {
+    await deps.sleep(3000);
+    try {
+      payment = await lnbot.payment(payment.number);
+    } catch {
+      // keep waiting
+    }
+  }
+  if (payment.status === 'failed') return finish('failed', payment.failureReason ?? 'The wallet could not pay it.');
+  if (payment.status !== 'settled') return finish('unknown', 'The wallet has not confirmed the payment yet; counted as spent. Check /wallet.');
+  r.feeSats = Number(payment.actualFee ?? 0) + Number(payment.serviceFee ?? 0);
+  if (payment.preimage && sha256hex(payment.preimage) !== r.paymentHash) {
+    return finish('unknown', 'The wallet paid, but its receipt does not match the invoice. Check /wallet.');
+  }
+  for (let i = 0; i < 20; i++) {
+    try {
+      if ((await deps.sats4ai.paymentStatus(r.paymentId)).paid) return finish('paid');
+    } catch {
+      // keep waiting
+    }
+    await deps.sleep(3000);
+  }
+  return finish('paid', 'Paid from the wallet; Sats4AI has not confirmed it yet.');
+}
+
+export function describeStatus(s: PayStatus): string {
+  return {
+    awaiting: 'waiting for payment',
+    paying: 'being paid from the wallet',
+    paid: 'paid from the wallet',
+    paid_external: 'paid',
+    mock_paid: 'approved (MOCK: nothing paid)',
+    failed: 'payment failed (nothing spent)',
+    unknown: 'payment outcome unclear',
+    cancelled: 'cancelled',
+    expired: 'expired',
+  }[s];
+}
+
+/** The message posted for a request. Everything but the labelled purpose comes from this code. */
+export function renderPayment(r: PayRequest, deps: PaymentDeps = paymentDeps()): { text: string; buttons?: { text: string; callback_data: string }[][] } {
+  const s = deps.settings;
+  const icon = { awaiting: '💳', paying: '⏳', paid: '✅', paid_external: '✅', mock_paid: '🧪', failed: '❌', unknown: '⚠️', cancelled: '🚫', expired: '⌛' }[r.status];
+  const lines = [
+    `${icon} Call payment #${r.id}: ${describeStatus(r.status)}`,
+    `${PAY_SERVICES[r.service].label} to ${r.phone}, ${r.minutes} min`,
+    `Price: ${r.amountSats} sats${r.feeSats ? ` + ${r.feeSats} fee` : ''}`,
+    `Asked by ${r.asker}`,
+    `Purpose (written by the bot, check it): ${r.purpose}`,
+  ];
+  if (r.decidedBy) lines.push(`${r.status === 'cancelled' ? 'Cancelled' : 'Approved'} by ${r.decidedBy}`);
+  if (r.note) lines.push(r.note);
+  let buttons: { text: string; callback_data: string }[][] | undefined;
+  if (r.status === 'awaiting') {
+    const problem = s.mode === 'live' || s.mode === 'mock' ? walletProblem(r, deps) : 'off';
+    const row: { text: string; callback_data: string }[] = [];
+    if (!problem) row.push({ text: r.mode === 'live' ? `✅ Pay ${r.amountSats} sats from wallet` : `🧪 Approve (MOCK, pays nothing)`, callback_data: `pay:${r.id}:ok` });
+    row.push({ text: '🚫 Cancel', callback_data: `pay:${r.id}:no` });
+    buttons = [row];
+    if (problem && problem !== 'off') lines.push(`Wallet: ${problem}`);
+    lines.push(
+      '',
+      `${r.mode === 'live' ? 'Only the owner or a manager can pay from the wallet. ' : ''}Or pay it yourself from any Lightning wallet (copy the invoice below), valid until ${new Date(r.expiresAt).toLocaleTimeString('en-SG', { timeZone: config.SECRETARY_TIMEZONE, hour: '2-digit', minute: '2-digit' })}:`,
+      r.invoice,
+    );
+  }
+  return { text: lines.join('\n'), buttons };
+}
+
+/** /wallet: mode, balance, spending against the limits, the last requests. */
+export async function walletSummary(chatId: number, deps: PaymentDeps = paymentDeps()): Promise<string> {
+  const s = deps.settings;
+  const now = deps.now();
+  const lines = [`💳 Call payments: ${s.mode.toUpperCase()}${s.mode === 'mock' ? ' (approvals pay nothing)' : ''}`];
+  if (deps.lnbot) {
+    try {
+      const b = await deps.lnbot.balance();
+      lines.push(`Wallet: ${b.available} sats available${b.onHold ? ` (${b.onHold} on hold)` : ''}`);
+    } catch (error) {
+      lines.push(`Wallet: could not read it (${(error as Error).message.slice(0, 100)})`);
+    }
+  } else {
+    lines.push('Wallet: not set up (LNBOT_API_KEY in the host .env)');
+  }
+  lines.push(
+    `Spent from the wallet: ${walletSpent(now, DAY, s.maxFee)} / ${s.dailyLimit} sats today (24 h), ${walletSpent(now, 30 * DAY, s.maxFee)} / ${s.monthlyLimit} this month (30 days)`,
+    `Limits: ${s.maxPerPayment} sats per payment, fee ≤ ${s.maxFee}, calls ≤ ${s.maxMinutes} min, numbers ${s.prefixes.join(', ')}`,
+  );
+  const recent = listPayments(chatId, 5);
+  if (recent.length) {
+    lines.push('', 'Recent:');
+    for (const r of recent) lines.push(`#${r.id} ${new Date(r.createdAt).toISOString().slice(0, 16).replace('T', ' ')} ${r.phone} ${r.amountSats} sats: ${describeStatus(r.status)}`);
+  }
+  return lines.join('\n');
+}
