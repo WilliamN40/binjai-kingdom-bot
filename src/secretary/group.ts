@@ -114,7 +114,17 @@ import {
 } from './transcript.js';
 import { detectTrigger } from './trigger.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
-import { talksInProgress } from './talk.js';
+import {
+  decideOutgoingCall,
+  pendingCallByMessage,
+  placeOutgoingCall,
+  renderPendingCall,
+  replyVerdict,
+  setPendingCallMessage,
+  talksInProgress,
+  type CallDecision,
+  type PendingCall,
+} from './talk.js';
 import {
   approvePayment,
   approverOf,
@@ -763,6 +773,88 @@ async function handleDeployReviewCallback(ctx: Context): Promise<void> {
   }
 }
 
+/**
+ * Posts an outgoing call's approval card (talk.ts): exactly who is called, the opening line and
+ * the purpose, with OK/No buttons. Never in a bot-free topic.
+ */
+function callApprovalShower(api: Api, me: BotFullInfo, group: GroupState, target: Target, topic: string | undefined) {
+  return async (pending: PendingCall): Promise<void> => {
+    const text = renderPendingCall(pending);
+    const moved = quietRedirect(group, target.threadId);
+    const sent = await api.sendMessage(group.chatId, text, {
+      message_thread_id: moved ? moved.threadId : target.threadId,
+      reply_markup: { inline_keyboard: [[{ text: '✅ OK', callback_data: `talkok:${pending.id}:ok` }, { text: '❌ No', callback_data: `talkok:${pending.id}:no` }]] },
+      link_preview_options: { is_disabled: true },
+    });
+    setPendingCallMessage(group.chatId, pending.id, sent.message_id);
+    recordBotMessage(me, sent, text, 'asked for an OK to place a call', topic);
+  };
+}
+
+/**
+ * Applies an answer to a call card and shows it on the card. When the asking run no longer waits,
+ * the bot places the approved call itself (its transcript is posted like every call's).
+ */
+async function applyCallDecision(api: Api, chatId: number, decision: CallDecision, who: string): Promise<void> {
+  if (decision.kind === 'refused') return;
+  const p = decision.pending;
+  const edit = (line: string) =>
+    p.messageId === undefined
+      ? Promise.resolve()
+      : api.editMessageText(chatId, p.messageId, `${renderPendingCall(p)}\n\n${line}`.slice(0, 4096), { reply_markup: { inline_keyboard: [] } }).then(() => undefined, () => undefined);
+  if (decision.kind === 'declined') return void (await edit(`❌ Not called: ${who} said no.`));
+  console.log(`[Talk] ${chatId}: call request ${p.id} approved by ${who}${decision.placedByRun ? '' : ' (placed by the bot)'}`);
+  if (decision.placedByRun) return void (await edit(`✅ OK by ${who}. Calling now (one call).`));
+  await edit(`✅ OK by ${who}. Calling now (one call); the transcript follows here.`);
+  try {
+    const result = await placeOutgoingCall(chatId, { person: p.person, opening: p.opening, purpose: p.purpose, ticket: decision.ticket });
+    if (result.code !== 0) await edit(`✅ OK by ${who}, but the call did not go through: ${(result.stderr || result.stdout).trim().slice(-300) || `exit ${result.code}`}`);
+  } catch (error) {
+    await edit(`✅ OK by ${who}, but the call could not be placed: ${(error as Error).message.slice(0, 300)}`);
+  }
+}
+
+/** A tap on a call card's OK or No. Rights come from the tapping user's Telegram id only. */
+async function handleCallApprovalCallback(ctx: Context): Promise<void> {
+  const query = ctx.callbackQuery!;
+  const m = (query.data ?? '').match(/^talkok:([0-9a-f]{16}):(ok|no)$/);
+  const message = query.message;
+  const chatId = message?.chat.id;
+  const group = chatId === undefined ? undefined : getGroup(chatId);
+  const answer = (text: string, alert = false) => ctx.answerCallbackQuery({ text: text.slice(0, 190), show_alert: alert }).catch(() => undefined);
+  if (!m || !message || chatId === undefined || !group?.enabled) return void (await answer('Unknown call request.'));
+  const pending = pendingCallByMessage(chatId, message.message_id);
+  if (!pending || pending.id !== m[1]) return void (await answer('This call request is no longer waiting.'));
+  // The approver must have seen what this code wrote.
+  const flat = (t: string) => t.replace(/\s+/g, ' ').trim();
+  if (m[2] === 'ok' && flat(('text' in message ? message.text : undefined) ?? '') !== flat(renderPendingCall(pending))) {
+    return void (await answer('This card was changed since it was posted. Nothing was approved.', true));
+  }
+  const who = senderLabel({ id: query.from.id, name: [query.from.first_name, query.from.last_name].filter(Boolean).join(' '), username: query.from.username });
+  const decision = decideOutgoingCall(chatId, pending.id, { userId: query.from.id, label: who, isApprover: canManage(group, query.from.id) }, m[2] === 'ok');
+  if (decision.kind === 'refused') return void (await answer(decision.why, true));
+  await answer(decision.kind === 'approved' ? 'Approved: one call.' : 'Cancelled.');
+  void applyCallDecision(ctx.api, chatId, decision, who);
+}
+
+/**
+ * A typed "OK" (or "no") replying to a call card, as with the outbound gate. Returns true when the
+ * message was such an answer (it then starts no answer run); an OK from someone who may not approve
+ * changes nothing.
+ */
+async function handleCallApprovalReply(ctx: Context, group: GroupState, msg: Message, repliedTo: Message): Promise<boolean> {
+  const pending = pendingCallByMessage(group.chatId, repliedTo.message_id);
+  if (!pending || !msg.from) return false;
+  const verdict = replyVerdict(msg.text ?? '');
+  if (!verdict) return false;
+  const flat = (t: string) => t.replace(/\s+/g, ' ').trim();
+  if (verdict === 'ok' && flat(repliedTo.text ?? '') !== flat(renderPendingCall(pending))) return true;
+  const who = senderLabel(senderOf(msg));
+  const decision = decideOutgoingCall(group.chatId, pending.id, { userId: msg.from.id, label: who, isApprover: canManage(group, msg.from.id) }, verdict === 'ok');
+  if (decision.kind !== 'refused') void applyCallDecision(ctx.api, group.chatId, decision, who);
+  return true;
+}
+
 /** A tap on a payment request's Pay or Cancel button. Rights come from the tapping user's id only. */
 async function handlePaymentCallback(ctx: Context): Promise<void> {
   const query = ctx.callbackQuery!;
@@ -1189,6 +1281,7 @@ async function answer(
           sendFile: fileSender(api, me, target, answerTopic, linkToRun),
           showPayment: paymentShower(api, me, target, answerTopic),
           showPaymentSeries: seriesShower(api, me, group, target, answerTopic),
+          showCallApproval: callApprovalShower(api, me, group, target, answerTopic),
           viewImage: imageViewer(api, chatId),
           fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
           telegramCall: telegramCaller(api, me, chatId, target.threadId, answerTopic, `asked by ${senderOf(msg).name}`, linkToRun),
@@ -1490,6 +1583,7 @@ async function runJob(job: JobSpec): Promise<void> {
         maxTurns: JOB_MAX_TURNS,
         sendFile: fileSender(api, me, replyTarget, topic, linkHere),
         showPayment: paymentShower(api, me, replyTarget, topic),
+        showCallApproval: callApprovalShower(api, me, group, replyTarget, topic),
         viewImage: imageViewer(api, chatId),
         fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
         telegramCall: telegramCaller(api, me, chatId, job.threadId, topic, `job ${id}`, linkHere),
@@ -3358,6 +3452,10 @@ export async function secretaryMiddleware(ctx: Context, next: NextFunction): Pro
     await handlePaymentCallback(ctx);
     return;
   }
+  if (ctx.callbackQuery?.data?.startsWith('talkok:')) {
+    await handleCallApprovalCallback(ctx);
+    return;
+  }
   if (ctx.callbackQuery?.data?.startsWith('payseries:')) {
     await handleSeriesCallback(ctx);
     return;
@@ -3475,6 +3573,11 @@ export async function secretaryMiddleware(ctx: Context, next: NextFunction): Pro
   // A reply to a question being answered, or to a running answer's or job's own posts, reaches
   // that run instead of starting another (when it comes from its person or a manager).
   const repliedTo = msg.reply_to_message && !msg.reply_to_message.forum_topic_created ? msg.reply_to_message : undefined;
+  // "OK"/"no" replying to an outgoing call's approval card answers that card and nothing else.
+  if (repliedTo && enabledGroup && fresh && !msg.sender_chat && (await handleCallApprovalReply(ctx, enabledGroup, msg, repliedTo))) {
+    markTakenUp(msg);
+    return;
+  }
   if (repliedTo && enabledGroup && fresh && !msg.sender_chat) {
     const steered = await steerRun(ctx.api, ctx.me, enabledGroup, msg, repliedTo.message_id, false);
     if (steered === 'delivered') {

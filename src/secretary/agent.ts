@@ -58,7 +58,7 @@ import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { isErrorResponse, RunTrace } from './run-trace.js';
 import { RunInbox, userMessage, type SteerTarget } from './steering.js';
-import { registerOutgoingCall } from './talk.js';
+import { cancelPendingCall, placeOutgoingCall, requestOutgoingCall, waitForCallDecision, type PendingCall } from './talk.js';
 import {
   approverOf,
   describeStatus,
@@ -163,6 +163,8 @@ export interface AskParams {
   /** Posts (or redraws) a call payment request with its Pay/Cancel buttons in the chat (payments.ts). */
   showPayment?: (req: PayRequest) => Promise<void>;
   showPaymentSeries?: (proposal: PaymentSeries) => Promise<void>;
+  /** Posts an outgoing call's approval card (callee, opening, purpose) with its OK/No buttons (talk.ts). */
+  showCallApproval?: (pending: PendingCall) => Promise<void>;
   /** Posts a file in the chat the question came from. */
   sendFile?: (data: Buffer, fileName: string, caption?: string) => Promise<void>;
   /** Fetches a picture posted earlier in the group, by message number. */
@@ -1298,30 +1300,39 @@ function secretaryTools(params: AskParams) {
     }
 
     // Outgoing live talk on the group's Telegram account: the bot issues the call's ticket itself
-    // (talk.ts), so the machine cannot invent an outgoing call or its purpose.
-    if (sandboxEnabled() && config.TALK_ENABLED && params.askerId !== undefined && !params.scheduled) {
+    // (talk.ts), so the machine cannot invent an outgoing call or its purpose, and only after the
+    // owner or a manager said OK on the call's card in the group (one OK = one call).
+    if (sandboxEnabled() && config.TALK_ENABLED && params.askerId !== undefined && !params.scheduled && params.showCallApproval) {
       const askerLabel = params.asker;
+      const askerId = params.askerId;
+      const showCallApproval = params.showCallApproval;
       tools.push(
         tool(
           'phone_talk',
-          'Call a person from the group\'s Telegram account and hold a live conversation for the asker (e.g. "call Steven to ask where we eat and tell me"). Confirm the opening line and the person with the asker first. Same rules as tg calls: only people who wrote to the account first, one call per person per day, needs TG_MODE reply. Returns the transcript (also posted in the group): then reply with just the answer in one line.',
+          'Call a person from the group\'s Telegram account and hold a live conversation for the asker (e.g. "call Steven to ask where we eat and tell me"). Confirm the opening line and the person with the asker first. Every call needs an OK from the owner or a manager: this posts a card with the callee, opening and purpose and waits up to 2 minutes for the OK (the asker\'s own request never counts as its OK, even from a manager). Same rules as tg calls: only people who wrote to the account first, one call per person per day, needs TG_MODE reply. Returns the transcript (also posted in the group): then reply with just the answer in one line. If the OK has not come yet, the bot places the call by itself once it comes (within 3 hours): tell the asker that in one line and never request the same call again.',
           {
             person: z.string().min(2).max(80).describe('@username, chat id or name as tg knows it'),
             opening: z.string().min(5).max(400).describe('First thing said when they pick up: who is calling, for whom, the question'),
             purpose: z.string().min(5).max(600).describe('What to find out, for whom'),
           },
           async ({ person, opening, purpose }) => {
-            const ticket = registerOutgoingCall(chatId, { purpose, opening, asker: askerLabel, person });
-            if (!ticket) return failed('Another outgoing call is already waiting to start in this group. Try again in a few minutes.');
-            const result = await runInSandbox(
-              chatId,
-              uid(),
-              'HOME=/work tg call "$TALK_PERSON" --talk --ring 35 --text "$TALK_OPENING" --purpose "$TALK_PURPOSE" --ticket "$TALK_TICKET"',
-              290,
-              { TALK_PERSON: person, TALK_OPENING: opening, TALK_PURPOSE: purpose, TALK_TICKET: ticket },
-              schedule,
-            );
-            return result.code === 0 ? ok(`${result.stdout.slice(-6000)}\nThe transcript is posted in the group; reply with just the answer.`) : failed(describeResult(result));
+            const pending = requestOutgoingCall(chatId, { person, opening, purpose, asker: askerLabel, askerId, threadId: params.threadId });
+            if (!pending) return failed('Too many call requests are already waiting for an OK in this group. Ask the owner or a manager to answer those first.');
+            try {
+              await showCallApproval(pending);
+            } catch (error) {
+              cancelPendingCall(chatId, pending.id);
+              return failed(`Could not post the approval card, so nothing was called: ${(error as Error).message}`);
+            }
+            const decision = await waitForCallDecision(chatId, pending.id, 110_000);
+            if (!decision.ticket) {
+              if (decision.why === 'still waiting for an OK') {
+                return ok(`The call request card (${pending.id}) is posted and waits for an OK from the owner or a manager. Nothing has been called. If one of them approves within 3 hours, the bot places the call by itself and posts the transcript; tell the asker that in one line and do not request this call again.`);
+              }
+              return failed(`Not called: ${decision.why}`);
+            }
+            const result = await placeOutgoingCall(chatId, { person: pending.person, opening: pending.opening, purpose: pending.purpose, ticket: decision.ticket }, schedule);
+            return result.code === 0 ? ok(`${decision.why}.\n${result.stdout.slice(-6000)}\nThe transcript is posted in the group; reply with just the answer.`) : failed(describeResult(result));
           },
         ) as never,
       );
