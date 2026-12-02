@@ -22,8 +22,14 @@
  * No ticket exists before an approver says OK: phone_talk only files a request, the bot posts it
  * in the group as a card (callee, opening line, purpose, who asked), and only the owner or a
  * manager (by Telegram id) can approve it, with the card's OK button or a reply "OK" to the card,
- * within 3 hours. One OK issues exactly one ticket, so one call. The asker can never OK their own
- * request, even when the asker is the owner or a manager: someone else has to.
+ * within 3 hours. One OK issues exactly one ticket, so one call.
+ *
+ * The asker may OK their own request (owner's decision, 2 Dec 2026): their own ✅ tap or "OK"
+ * reply on the card counts, checked by the Telegram id of the person tapping against the asker's
+ * id the bot recorded when the request was filed. When the asker is the bot's owner (isOwner on
+ * that id, i.e. the configured owner, never anything from the machine, the workspace or
+ * group_settings), the request itself is the OK: the card is still posted as an audit record and
+ * the ticket is issued right away ("approved by the owner's own request").
  *
  * The owner, and only the owner (the /callok command, checked by Telegram id), may widen this for
  * one group to plain members with standing: someone in the bot's own member record who first wrote
@@ -40,7 +46,7 @@ import { query, type Options, type SDKUserMessage } from '@anthropic-ai/claude-a
 import { config } from '../config.js';
 import { accountEnv, pickAccount } from './accounts.js';
 import { subprocessEnv } from './agent.js';
-import { getGroup, listGroups, sandboxUidFor, type GroupState } from './state.js';
+import { getGroup, isOwner, listGroups, sandboxUidFor, type GroupState } from './state.js';
 import { groupDir, localTime, memberHistory, memberName } from './transcript.js';
 import { userMessage } from './steering.js';
 import { quietRedirect } from './quiet-topics.js';
@@ -114,6 +120,8 @@ export interface PendingCall {
   purpose: string;
   asker: string;
   askerId: number;
+  /** The asker is the bot's owner (isOwner on askerId when filed): the request is its own OK. */
+  ownerAsked: boolean;
   threadId?: number;
   /** Who could OK this card when it was posted (the group's /callok rule then). */
   approvers: CallApprovers;
@@ -166,6 +174,7 @@ export function requestOutgoingCall(
     purpose: oneLine(info.purpose, 600),
     asker: oneLine(info.asker, 80),
     askerId: info.askerId,
+    ownerAsked: isOwner(info.askerId),
     threadId: info.threadId,
     approvers: callApproversOf(chatId),
     created: now,
@@ -190,7 +199,11 @@ export function pendingCallByMessage(chatId: number, messageId: number, now = Da
 /** Drops a request whose card could not be posted (no call). */
 export function cancelPendingCall(chatId: number, id: string): void {
   const p = pendingCalls.get(id);
-  if (p && p.chatId === chatId) pendingCalls.delete(id);
+  if (!p || p.chatId !== chatId) return;
+  pendingCalls.delete(id);
+  const waiter = p.waiter;
+  p.waiter = undefined;
+  waiter?.(undefined, 'The call request was cancelled.');
 }
 
 export function setPendingCallMessage(chatId: number, id: string, messageId: number): void {
@@ -228,13 +241,18 @@ export function membersMayApprove(p: PendingCall): boolean {
 /** The text of the approval card: exactly what will be said and to whom. */
 export function renderPendingCall(p: PendingCall): string {
   const until = new Date(p.expires).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: config.SECRETARY_TIMEZONE });
-  return (
+  const head =
     `📞 Call request ${p.id}: ${p.asker} wants the bot to call someone from the group's Telegram account.\n` +
-    `To: ${p.person}\nOpening line: «${p.opening}»\nPurpose: ${p.purpose}\n\n` +
+    `To: ${p.person}\nOpening line: «${p.opening}»\nPurpose: ${p.purpose}\n\n`;
+  if (p.ownerAsked) {
+    return head + `Approved by the owner's own request (no second OK needed). One request = one call. If it cannot start yet, the owner can tap ✅ OK or reply "OK" here by ${until} to try again.`;
+  }
+  return (
+    head +
     (p.approvers === 'members'
-      ? `Needs an OK from the owner, a manager or another member of this group (in it for ${MEMBER_MIN_DAYS}+ days with ${MEMBER_MIN_MESSAGES}+ messages): tap ✅ OK or reply "OK" to this message by ${until}. `
-      : `Needs an OK from the owner or a manager (tap ✅ OK or reply "OK" to this message) by ${until}. `) +
-    `One OK = one call. The person who asked cannot OK it themselves.`
+      ? `Needs an OK by ${until}: the person who asked, the owner, a manager or another member of this group (in it for ${MEMBER_MIN_DAYS}+ days with ${MEMBER_MIN_MESSAGES}+ messages) taps ✅ OK or replies "OK" to this message. `
+      : `Needs an OK by ${until}: the person who asked, the owner or a manager taps ✅ OK or replies "OK" to this message. `) +
+    `One OK = one call.`
   );
 }
 
@@ -247,8 +265,9 @@ export type CallDecision =
  * An approver's (or the asker's) answer to a call card. Rights come only from the Telegram id
  * checks the caller passes in: isApprover = owner or manager of the group (canManage);
  * hasStanding = a plain member with standing who is still in the group (memberHasStanding +
- * getChatMember), which counts only while membersMayApprove(card) (the owner's /callok members).
- * An OK from anyone else, or from the asker, changes nothing. An OK issues exactly one ticket and
+ * getChatMember), which counts only while membersMayApprove(card) (the owner's /callok members);
+ * or userId === the asker's recorded id (the asker may OK their own request). An OK from anyone
+ * else changes nothing. An OK issues exactly one ticket and
  * removes the request; a "no" from someone who could OK it, or from the asker, removes it without
  * a call.
  */
@@ -272,8 +291,9 @@ export function decideOutgoingCall(
     p.waiter?.(undefined, `${by.label} said no.`);
     return { kind: 'declined', pending: p };
   }
-  if (by.userId === p.askerId) return { kind: 'refused', why: 'You asked for this call, so you cannot OK it yourself. Someone else has to.' };
-  if (!mayApprove) {
+  // The asker's own OK counts (by Telegram id against the id recorded when the request was filed).
+  const ownOk = Number.isSafeInteger(by.userId) && by.userId > 0 && by.userId === p.askerId;
+  if (!mayApprove && !ownOk) {
     return {
       kind: 'refused',
       why: memberRule
@@ -288,6 +308,19 @@ export function decideOutgoingCall(
   p.waiter = undefined;
   waiter?.(ticket, `OK by ${by.label}`);
   return { kind: 'approved', ticket, pending: p, placedByRun: waiter !== undefined };
+}
+
+/**
+ * The owner's own request is its OK: issues the ticket at once when the card's asker is the bot's
+ * owner (isOwner on the asker id the bot recorded, re-checked now). Anything else is refused and
+ * the card keeps waiting. Called by the bot right after posting the card, never by the machine.
+ */
+export function approveOwnersOwnRequest(chatId: number, id: string, now = Date.now()): CallDecision {
+  sweepPending(now);
+  const p = pendingCalls.get(id);
+  if (!p || p.chatId !== chatId) return { kind: 'refused', why: 'This call request is no longer waiting (expired, used or cancelled).' };
+  if (!p.ownerAsked || !isOwner(p.askerId)) return { kind: 'refused', why: "Only the bot's owner's own request is approved without a tap." };
+  return decideOutgoingCall(chatId, id, { userId: p.askerId, label: `${p.asker}, by the owner's own request`, isApprover: true }, true, now);
 }
 
 /**

@@ -120,6 +120,7 @@ import {
   MEMBER_MIN_MESSAGES,
   callApproversOf,
   decideOutgoingCall,
+  approveOwnersOwnRequest,
   inGroupStatus,
   memberHasStanding,
   membersMayApprove,
@@ -795,7 +796,14 @@ function callApprovalShower(api: Api, me: BotFullInfo, group: GroupState, target
       link_preview_options: { is_disabled: true },
     });
     setPendingCallMessage(group.chatId, pending.id, sent.message_id);
-    recordBotMessage(me, sent, text, 'asked for an OK to place a call', topic);
+    recordBotMessage(me, sent, text, pending.ownerAsked ? "posted a call approved by the owner's own request" : 'asked for an OK to place a call', topic);
+    // The owner's own request is its OK (by the owner's Telegram id, re-checked in talk.ts): the
+    // card above is the audit record, and the ticket is issued now. If it cannot be (e.g. two
+    // tickets already wait), the card stays open and the owner's own tap or "OK" retries.
+    if (pending.ownerAsked) {
+      const decision = approveOwnersOwnRequest(group.chatId, pending.id);
+      if (decision.kind === 'approved') void applyCallDecision(api, group.chatId, decision, `${pending.asker} (owner's own request)`);
+    }
   };
 }
 
@@ -2935,8 +2943,8 @@ async function handleGroupCommand(
         console.log(`[Talk] ${chatId}: call cards now OK'd by ${mode} (set by ${msg.from?.id})`);
         await say(
           mode === 'members'
-            ? `🟨 Call cards (phone_talk) can now be OK'd by the owner, a manager, or any other member who has been in this group for ${MEMBER_MIN_DAYS}+ days with ${MEMBER_MIN_MESSAGES}+ messages and is still in it. The asker can never OK their own call, one OK = one call, and the transcript names who OK'd it. /callok managers switches back at once, open cards included.`
-            : '🟩 Call cards (phone_talk) can only be OK\'d by the owner or a manager again (the asker never their own). This applies to cards already waiting too.',
+            ? `🟨 Call cards (phone_talk) can now be OK'd by the owner, a manager, or any other member who has been in this group for ${MEMBER_MIN_DAYS}+ days with ${MEMBER_MIN_MESSAGES}+ messages and is still in it. The asker can OK their own call too, one OK = one call, and the transcript names who OK'd it. /callok managers switches back at once, open cards included.`
+            : '🟩 Call cards (phone_talk) can only be OK\'d by the owner, a manager or the person who asked again. This applies to cards already waiting too.',
         );
         return;
       }
