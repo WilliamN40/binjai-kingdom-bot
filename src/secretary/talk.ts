@@ -266,6 +266,8 @@ function bridge(api: Api, chatId: number): void {
       active = Math.max(0, active - 1);
       call.inbox.close();
       console.log(`[Talk] ${chatId}: call ${call.id} closed by the watchdog (no end after 6 minutes)`);
+      const group = getGroup(chatId);
+      if (group?.enabled) void postTranscript(api, group, call, Math.round((Date.now() - call.started) / 1000), 'closed by the bot: the call never reported its end').catch(() => undefined);
     }
   }, 30_000);
   watchdog.unref();
