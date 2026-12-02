@@ -22,17 +22,17 @@ export interface RunTraceFields {
   effort?: string;
   /** Index of the Claude account the run ended on (1, 2, ...), never a token. */
   account?: number;
+  /** Largest context one model call had (input + cache read + cache write tokens). */
+  peakContext?: number;
+  /** Automatic or manual compactions of the conversation, and the token count before each (at most 20). */
+  compactions?: number;
+  compactedAt?: number[];
   /** How the model router chose `model`: fixed, fast, strong or escalated (see model-router.ts). */
   route?: string;
   /** The router's label for that choice (e.g. "default", "code", "background", "group model"). */
   routeReason?: string;
   /** The small model the run started on before it handed the question to `model`. */
   escalatedFrom?: string;
-  /** Largest context one model call had (input + cache read + cache write tokens). */
-  peakContext?: number;
-  /** Automatic or manual compactions of the conversation, and the token count before each (at most 20). */
-  compactions?: number;
-  compactedAt?: number[];
 }
 
 const SKILL_PREFIX = /^group-skills:/;
@@ -126,14 +126,14 @@ export class RunTrace {
     if (this.model) out.model = this.model;
     if (this.effort) out.effort = this.effort;
     if (this.account !== undefined) out.account = this.account;
-    if (this.route) out.route = this.route;
-    if (this.routeReason) out.routeReason = this.routeReason;
-    if (this.escalatedFrom) out.escalatedFrom = this.escalatedFrom;
     if (this.peakContext) out.peakContext = this.peakContext;
     if (this.compactedAt.length) {
       out.compactions = this.compactedAt.length;
       out.compactedAt = this.compactedAt.slice(0, 20);
     }
+    if (this.route) out.route = this.route;
+    if (this.routeReason) out.routeReason = this.routeReason;
+    if (this.escalatedFrom) out.escalatedFrom = this.escalatedFrom;
     return out;
   }
 }
