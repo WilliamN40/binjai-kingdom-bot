@@ -6,7 +6,7 @@ import { preventSleep, allowSleep } from './utils/caffeinate.js';
 import { stopCleanup } from './telegram/deduplication.js';
 import { getOwnerIds, getPendingClaimCode, listGroups } from './secretary/state.js';
 import { flushMembers } from './secretary/transcript.js';
-import { answersInFlight, createScheduleDeliverer, resumeJobs, resumePendingAnswers, startDeployWatcher } from './secretary/group.js';
+import { answersInFlight, callRecordHandler, createScheduleDeliverer, resumeJobs, resumePendingAnswers, startDeployWatcher } from './secretary/group.js';
 import { startTalkBridges, talksInProgress } from './secretary/talk.js';
 import { startScheduler, stopScheduler } from './secretary/schedule.js';
 import { sandboxEnabled } from './secretary/sandbox.js';
@@ -119,7 +119,7 @@ async function main() {
   // Questions that a restart or crash cut off are answered now.
   const resumed = resumePendingAnswers(bot.api, bot.botInfo);
   startDeployWatcher(bot.api, bot.botInfo);
-  startTalkBridges(bot.api);
+  startTalkBridges(bot.api, callRecordHandler(bot.api, bot.botInfo));
   resumeJobs(bot.api, bot.botInfo);
   if (resumed) console.log(`↩️ Resuming ${resumed} question(s) that were interrupted`);
 

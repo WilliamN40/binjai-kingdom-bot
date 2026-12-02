@@ -317,6 +317,12 @@ export function memberName(chatId: number, userId: number): string {
   return member.username ? `${member.name} (@${member.username})` : member.name;
 }
 
+/** A member's name and username from the bot's record, or undefined. */
+export function memberInfo(chatId: number, userId: number): { name: string; username?: string } | undefined {
+  const member = loadMembers(chatId)[String(userId)];
+  return member ? { name: member.name, username: member.username } : undefined;
+}
+
 /** When a member was first seen writing in the group (local day) and how many messages they wrote. */
 export function memberHistory(chatId: number, userId: number): { firstSeen: string; messages: number } | undefined {
   const member = loadMembers(chatId)[String(userId)];

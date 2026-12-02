@@ -1749,6 +1749,8 @@ async function runSecretary(
     // nothing (after a poll, a reaction, or an answer sent to another topic), so a stand-in text
     // like "I have nothing to say to that." would land exactly where it was meant to stay quiet.
     let final = text.trim();
+    // "NO_REPLY" is how a run with nothing to post says so (e.g. a call follow-up): it posts nothing.
+    if (/^NO_REPLY\W*$/i.test(final)) final = '';
     const mode = config.SECRETARY_SELF_CHECK;
     if (final && mode !== 'off') {
       const check = selfCheck(final, selfCheckContext(params, toolsUsed), { mode, timeoutMs: config.SECRETARY_SELF_CHECK_TIMEOUT_MS, model: selfCheckRuntime.model });

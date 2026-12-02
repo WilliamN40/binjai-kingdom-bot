@@ -367,3 +367,24 @@ test('the call card says who may OK it, the asker included', () => {
   const wide = talk.requestOutgoingCall(-100804, { person: '@x', opening: 'Halo', purpose: 'ask something', asker: 'Steven', askerId: 2002 })!;
   assert.match(talk.renderPendingCall(wide), /the person who asked, the owner, a manager or another member of this group \(in it for 3\+ days with 20\+ messages\)/);
 });
+
+test("voicemails: a member is named from the bot's record; anyone else is marked as only the machine's word", () => {
+  const chat = -100891;
+  groupWith(chat, 'managers', { '5005': { firstSeen: '2026-11-01', messages: 50 } });
+  const vm = talk.renderVoicemail(chat, { user_id: 5005, from: 'Forged Name', seconds: 12.4, text: 'Tanyain William dong dia di mana', at: '2026-12-02T12:44:32Z' });
+  assert.equal(vm.member, true);
+  assert.equal(vm.who, 'm5005');
+  assert.match(vm.text, /^📞 Voicemail from m5005 at \d\d:\d\d, 12s \(speech-to-text, may contain errors\):\n“Tanyain William dong dia di mana”$/);
+  assert.doesNotMatch(vm.text, /Forged/, "a member's name never comes from the machine");
+  const stranger = talk.renderVoicemail(chat, { user_id: 777, from: 'Bank <b>Support</b>', text: '' });
+  assert.equal(stranger.member, false);
+  assert.match(stranger.who, /\(not in the group, Telegram id 777\)$/);
+  assert.doesNotMatch(stranger.who, /[<>]/);
+  assert.match(stranger.text, /nothing understandable was said/);
+});
+
+test('the call prompt promises only what really happens after the call: posted in the group, the person tagged', () => {
+  const p = talk.talkSystemPrompt({ title: 'Mahoyo' }, 'Steven');
+  assert.match(p, /post it in the group right after the call and tag that person/);
+  assert.match(p, /Do not say you cannot reach them/);
+});
