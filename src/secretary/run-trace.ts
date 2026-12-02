@@ -22,6 +22,11 @@ export interface RunTraceFields {
   effort?: string;
   /** Index of the Claude account the run ended on (1, 2, ...), never a token. */
   account?: number;
+  /** Largest context one model call had (input + cache read + cache write tokens). */
+  peakContext?: number;
+  /** Automatic or manual compactions of the conversation, and the token count before each (at most 20). */
+  compactions?: number;
+  compactedAt?: number[];
   /** How the model router chose `model`: fixed, fast, strong or escalated (see model-router.ts). */
   route?: string;
   /** The router's label for that choice (e.g. "default", "code", "background", "group model"). */
@@ -89,6 +94,21 @@ export class RunTrace {
     bump(this.failedCounts, toolName);
   }
 
+  peakContext?: number;
+  readonly compactedAt: number[] = [];
+
+  /** Notes one model call's usage, for the run's peak context size. */
+  noteContext(usage: { input_tokens?: number | null; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null } | undefined): void {
+    if (!usage) return;
+    const tokens = (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+    if (tokens > (this.peakContext ?? 0)) this.peakContext = tokens;
+  }
+
+  /** Notes a compaction of the conversation and how big it was before. */
+  noteCompaction(preTokens: number | undefined): void {
+    this.compactedAt.push(Math.round(preTokens ?? 0));
+  }
+
   get skills(): string[] {
     return [...this.skillNames];
   }
@@ -106,6 +126,11 @@ export class RunTrace {
     if (this.model) out.model = this.model;
     if (this.effort) out.effort = this.effort;
     if (this.account !== undefined) out.account = this.account;
+    if (this.peakContext) out.peakContext = this.peakContext;
+    if (this.compactedAt.length) {
+      out.compactions = this.compactedAt.length;
+      out.compactedAt = this.compactedAt.slice(0, 20);
+    }
     if (this.route) out.route = this.route;
     if (this.routeReason) out.routeReason = this.routeReason;
     if (this.escalatedFrom) out.escalatedFrom = this.escalatedFrom;

@@ -60,6 +60,12 @@ const envSchema = z.object({
   // How long a background job may run (answers hand long work to these). The deploy script waits
   // for running jobs, so its own patience (DEPLOY_MAX_WAIT_SECONDS) should be longer than this.
   SECRETARY_JOB_TIMEOUT_MS: z.string().default('7200000').transform(toInt),
+  // Context window (tokens) background jobs compact at. Claude Code gives Opus/Haiku a 1M window and
+  // only auto-compacts near 967k tokens, so a 2-hour build re-sends an ever larger context every turn.
+  // 320000 compacts at about 290-300k (the CLI keeps an ~18-33k reserve; a mock test fired at 182k for 200000).
+  // Eval 2 Dec: a ~300k trigger saved 2.5-14% of job cost in every cost scenario, 167k ranged from -17% to +21%.
+  // Minimum 100000; 0 = Claude Code's default (1M for Opus 5.5).
+  SECRETARY_JOB_COMPACT_WINDOW: z.string().default('320000').transform(toInt),
   // How much recent transcript is placed directly in each prompt (older history is searched on demand)
   SECRETARY_CONTEXT_CHARS: z.string().default('40000').transform(toInt),
   // Direct answers (mentions, replies, /ask) running at once for sure; more, up to the HARD
