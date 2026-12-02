@@ -233,3 +233,13 @@ test('<settings> shows the router, and buildSecretaryOptions without a route sti
   assert.equal(options.model, HAIKU);
   assert.doesNotMatch(String(options.systemPrompt), /## Your model/, 'no escalate tool, so no note about it');
 });
+
+test('an empty final answer posts nothing, with or without the telegram tool', async () => {
+  const posted: string[] = [];
+  const { result, trace } = await run('look at this photo', [answer('  ')], { onAnswer: async (text: string) => void posted.push(text) });
+  assert.deepEqual(posted, [], 'no stand-in text such as "I have nothing to say to that."');
+  assert.equal(result.text, '');
+  assert.equal(trace.postedAnswers, 0);
+  const quiet = await run('look at this photo', [answer('')]);
+  assert.equal(quiet.result.text, '');
+});

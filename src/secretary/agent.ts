@@ -1403,9 +1403,10 @@ async function runSecretary(
   let handingOver: { reason: string; model: string } | undefined;
   const onAnswer = async (text: string, index: number) => {
     if (handingOver) throw new HandedOver();
-    // After posting through the telegram tool (a poll, buttons, a reaction) there may be nothing
-    // left to say; a further answer with nothing in it is simply not posted.
-    const final = text.trim() || (index === 0 && !toolsUsed.includes('telegram') ? 'I have nothing to say to that.' : '');
+    // An empty answer is never posted: the prompt tells the model an empty final answer posts
+    // nothing (after a poll, a reaction, or an answer sent to another topic), so a stand-in text
+    // like "I have nothing to say to that." would land exactly where it was meant to stay quiet.
+    const final = text.trim();
     if (final) trace.postedAnswers++;
     if (params.onAnswer) {
       if (final) await params.onAnswer(final, index);
