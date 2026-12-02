@@ -4,8 +4,9 @@
  * Ordinary answers start on a small, fast model (Haiku by default). That run gets an `escalate`
  * tool which restarts the same question on the group's default model (Opus) when it needs code,
  * multi-step research, careful judgement or keeps failing. Some requests skip the small model
- * altogether: background jobs, anything about code/PRs/deploys, bookings and payments, messages to
- * people outside the group, and group settings. Fable is only used when someone names it.
+ * altogether: background jobs, anything about code/PRs/deploys, bookings and payments, messages and
+ * phone calls to people outside the group, group settings, requests to automate something (repeat,
+ * react on its own, add a feature) and complaints about the bot's own output or eval labels. Fable is only used when someone names it.
  *
  * Nothing here applies when a model was chosen on purpose: a job or task that carries its own
  * model, a group whose owner or manager set /model to a specific model, or a scheduled task
@@ -88,6 +89,22 @@ const STRONG_RULES: [label: string, pattern: RegExp][] = [
     /\b(?:house rules?|settings?|\/model|\/effort|manager|managers|owner|secret|secrets|token|api key|password|permission|ban|mute|kick)\b/i,
   ],
   ['research', /\b(?:research|riset|analy[sz]e|analysis|analisis|analisa|compare|comparison|bandingin|bandingkan|investigate|step by step|in depth|deep dive|thorough)\b/i],
+  // From run traces (2 Dec): every request to set up something that repeats or reacts on its own
+  // ("ping them every hour until…", "whenever it's a Mahiru sticker…") or to add a bot feature was
+  // handed over by Haiku after a wasted first attempt; these need a hook, schedule or code.
+  [
+    'automation',
+    /\b(?:every|each|tiap|setiap)\s+(?:\d+\s*)?(?:min|mins|minute|minutes|menit|mnt|hour|hours|hr|hrs|jam|day|days|hari|morning|pagi|evening|sore|night|malam|week|weeks|minggu)\b|\b(?:whenever|tiap kali|setiap kali|automatic|automatically|auto|otomatis|otomatisin)\b|\buntil (?:he|she|they|each|both|everyone|someone)\b|\bsampai (?:dia|mereka|semua)\b|\b(?:add|tambahin|tambah|bikin|bikinin|buat|build|make)\s+(?:\w+\s+){0,3}(?:feature|features|fitur)\b/i,
+  ],
+  // Phone calls cost money or use the bot's outside accounts, like any other outbound contact.
+  ['outbound', /\b(?:telf?on|telpon|telepon|nelpon|nelfon|ditelfon|ditelpon|ditelepon|call (?:me|him|her|them|us|@\w+|\+?\d)|phone call|voice call|calls?\s+(?:dmark|steven|william|sean|parvez|eben))\b/i],
+  // Complaints about the bot's own output and eval labels need careful judgement (what went wrong,
+  // which rule, which failure mode). On Haiku these produced the "jawaban di Sekre" pointers in
+  // #General and a wrongly edited message (msgs 33917, 33920, 34006, 34093).
+  [
+    'feedback',
+    /\b(?:jelek|jlek|ngaco|ngawur|kecewa|disappointed|minim literasi|eval|evals|knp lu|kenapa lu|kok lu|why did you|why do you keep|you keep|stop (?:doing|sending|posting|replying)|jangan (?:kirim|ngirim|post|posting|ngetik|bales|balas)|masi(?:h)? (?:dikirim|ngetik|ngirim|kirim))\b/i,
+  ],
 ];
 
 /** Questions this long are rarely quick ones. */

@@ -56,6 +56,27 @@ test('code, bookings, outside contact, settings and research go straight to the 
   assert.equal(route('do this please', { repliedTo: 'Bob: the booking at SALAI needs a deposit' }).reason, 'booking', 'the replied-to message counts');
 });
 
+test('rules learned from run traces: automation, feature requests, phone calls, complaints about the bot', () => {
+  // Each of these was handed over by Haiku (or answered badly on it) on 2 Dec.
+  const cases: [string, string][] = [
+    ['can you ping @Dmark003 and @WilliamN40 to do mrtle.lol every 1 hr from 9am', 'automation'],
+    ['whenever its a mahiru sticker i want you to reply with your own', 'automation'],
+    ['telfon dmark setiap 5 menit kalau dia belum mengerjakan mrtle', 'automation'],
+    ['ping dmark until he says setuju', 'automation'],
+    ['can you add call feature', 'automation'],
+    ['try to call me', 'outbound'],
+    ['udah bisa telfon orang blom', 'outbound'],
+    ['ini jelek bgt si ga structured gitu pesannya', 'feedback'],
+    ['woi ini knp masi dikirim disini', 'feedback'],
+    ['masukin ke eval dataset pls', 'feedback'],
+  ];
+  for (const [q, reason] of cases) assert.deepEqual(route(q), { model: OPUS, kind: 'strong', reason }, q);
+  // Everyday questions that share words with them stay on the small model.
+  for (const q of ['what time is it every where', 'what is this called', 'remind me at 8pm to buy serapair', 'jam berapa sekarang', 'call it a day lol', 'automata theory meaning?']) {
+    assert.equal(route(q).kind, 'fast', q);
+  }
+});
+
 test('words that only contain a trigger do not count', () => {
   assert.equal(route('kalian lagi apa').kind, 'fast');
   assert.equal(route('what a wonderful pray day').kind, 'fast');
