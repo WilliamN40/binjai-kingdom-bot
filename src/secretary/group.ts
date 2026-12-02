@@ -639,8 +639,11 @@ async function showPaymentMessage(api: Api, me: BotFullInfo, req: PayRequest, th
     }
     return;
   }
+  // Never in a bot-free topic (e.g. #General): the card goes to the group's quiet answer topic instead.
+  const group = getGroup(req.chatId);
+  const moved = group ? quietRedirect(group, threadId) : null;
   const sent = await api.sendMessage(req.chatId, text, {
-    message_thread_id: threadId,
+    message_thread_id: moved ? moved.threadId : threadId,
     reply_markup,
     entities,
     link_preview_options: { is_disabled: true },
