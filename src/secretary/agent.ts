@@ -500,13 +500,13 @@ function buildPrompt(params: AskParams): string {
   const sections: string[] = [];
   if (notes) sections.push(`<notes>\n${notes}\n</notes>`);
   if (schedules.length) {
-    const full = !diet || params.scheduled || wantsSchedules(about, schedules.map((s) => s.id));
+    const full = !diet || params.scheduled || wantsSchedules(about, schedules.map((s) => s.id), schedules.map(describeSchedule).join('\n'));
     const lines = schedules.map((s) => (full ? describeSchedule(s) : shortLine(describeSchedule(s))));
     sections.push(`<schedules>${full ? '' : ' (shortened; ask about schedules or reminders for the full list)'}\n${lines.join('\n')}\n</schedules>`);
   }
   const hooks = sandboxEnabled() && config.SECRETARY_HOOKS ? listHooks(group.chatId) : [];
   if (hooks.length) {
-    const full = !diet || wantsHooks(about, hooks.map((h) => h.name));
+    const full = !diet || wantsHooks(about, hooks.map((h) => h.name), hooks.map(describeHook).join('\n'));
     const lines = hooks.map((h) => (full ? describeHook(h) : shortLine(describeHook(h))));
     sections.push(`<hooks>${full ? '' : ' (shortened; ask about hooks for the full list)'}\n${lines.join('\n')}\n</hooks>`);
   }
@@ -1567,7 +1567,7 @@ export function buildSecretaryOptions(
     cwd: root,
     model,
     effort,
-    systemPrompt: route.kind === 'fast' && params.escalate ? `${buildSystemPrompt(group, params.botName)}\n\n${FAST_MODEL_NOTE}` : buildSystemPrompt(group, params.botName),
+    systemPrompt: `${route.kind === 'fast' && params.escalate ? `${buildSystemPrompt(group, params.botName)}\n\n${FAST_MODEL_NOTE}` : buildSystemPrompt(group, params.botName)}${jobInstructionNote(params)}`,
     tools: builtinTools,
     allowedTools: [...builtinTools, ...ownToolNames, ...groupMcpNames.map((name) => `mcp__${name}`)],
     // Anything not explicitly allowed above is refused instead of prompting.
@@ -1604,6 +1604,16 @@ export function buildSecretaryOptions(
  * a long build does not re-send hundreds of thousands of tokens of old tool output on every turn.
  * Passed as flag settings (they apply even with settingSources: []). Answers and tasks are left alone.
  */
+/**
+ * For background jobs (which may compact their conversation): the job's instruction and asker
+ * again in the system prompt, which compaction never summarises, so constraints and approvals
+ * given at the start cannot be lost mid-job.
+ */
+export function jobInstructionNote(params: Pick<AskParams, 'background' | 'question' | 'asker'>): string {
+  if (!params.background || !config.SECRETARY_JOB_COMPACT_WINDOW) return '';
+  return `\n\n<job_instruction>\nThis background job's instruction, from ${params.asker}, kept here because older parts of the conversation may be summarised. Its constraints and limits always apply:\n${params.question.slice(0, 6000)}\n</job_instruction>`;
+}
+
 export function jobCompactSettings(params: Pick<AskParams, 'background'>): { settings?: { autoCompactEnabled: boolean; autoCompactWindow: number } } {
   const window = config.SECRETARY_JOB_COMPACT_WINDOW;
   if (!params.background || !window) return {};

@@ -33,6 +33,14 @@ const STUB_CHARS = 110;
 const ALWAYS_NOTE =
   /outbound|outsider|outside the group|outside (?:of )?this group|never contact|never message|do(?:n't| not) contact|blocklist|bot-free|house rule|answer format|callout|quote\/reply|don't pad|tag ALL|no duplicate|owner only|owner-only|for everyone|group default|group-wide|\brule \([^)]{0,40}\b(?:owner|manager)\b/i;
 
+/**
+ * A note that reads like a rule or a limit (in English or Indonesian). Rules are worded in many ways,
+ * so this errs wide: any note with a "never / don't / only / must / always / no ... / jangan /
+ * harus / dilarang / tidak boleh"-style word is shown whole, never shortened.
+ */
+const RULE_LIKE =
+  /\b(?:never|don'?t|do not|does not|must(?:n'?t)?|always|only|not allowed|no (?:more|posting|post|dm|dms|pin|pins|reply|replies|tag|tags|mention|calls?|messages?)|stop|avoid|forbid(?:den)?|ban(?:ned)?|block(?:ed)?|limit|rule|policy|permission|approve|approval|owner|manager|admin|privacy|private|secret|password|token|pay|wallet|sats?|money|jangan|harus|wajib|dilarang|tidak boleh|nggak boleh|gak boleh|ga boleh|cuma|hanya|selalu|aturan)\b/i;
+
 /** A note that is someone's preference for their own answers. */
 const PREFERENCE = /answers? (?:to|for)|repl(?:y|ies) to|replies|style|language|bahasa|gaya|caveman|voice|short|kept short|bullet|sentences|paragraph|mahiru/i;
 
@@ -134,19 +142,19 @@ export function selectNotes(notes: Note[], query: string, asker = ''): NoteSelec
   if (all.join('\n').length <= NOTES_FULL_CHARS) return { text: all.join('\n'), full: notes.map((n) => n.number), shortened: [] };
 
   const keep = new Set<number>();
+  // Guessed overrides only add a hint to a note; they never decide whether it is shown whole
+  // (a wrong guess must not hide a rule that still applies).
   const overridden = overriddenNotes(notes);
-  for (const n of notes) if (ALWAYS_NOTE.test(n.text) && !overridden.get(n.number)?.whole) keep.add(n.number);
-  // The asker's own preferences (language, length, style) apply to this answer: never shorten them,
-  // unless a later group-wide note replaced them entirely.
+  // Rules and limits are never shortened, however they are worded.
+  for (const n of notes) if (ALWAYS_NOTE.test(n.text) || RULE_LIKE.test(n.text)) keep.add(n.number);
+  // The asker's own preferences (language, length, style) apply to this answer: never shorten them.
   const handle = /@\w+/.exec(asker)?.[0]?.toLowerCase();
-  if (handle) for (const n of notes) if (n.text.toLowerCase().includes(handle) && PREFERENCE.test(n.text) && !overridden.get(n.number)?.whole) keep.add(n.number);
-  for (const n of notes.slice(-RECENT_NOTES)) if (!overridden.get(n.number)?.whole) keep.add(n.number);
+  if (handle) for (const n of notes) if (n.text.toLowerCase().includes(handle) && PREFERENCE.test(n.text)) keep.add(n.number);
+  for (const n of notes.slice(-RECENT_NOTES)) keep.add(n.number);
   const ranked = [...scoreNotes(notes, query).entries()].sort((a, b) => b[1] - a[1]);
   let added = 0;
   for (const [number] of ranked) {
     if (added >= RELEVANT_NOTES) break;
-    // A preference a later group-wide note fully replaced stays a marked one-liner even when it matches.
-    if (overridden.get(number)?.whole) continue;
     if (!keep.has(number)) added++;
     keep.add(number);
   }
@@ -155,9 +163,8 @@ export function selectNotes(notes: Note[], query: string, asker = ''): NoteSelec
   const tag = (n: Note) => {
     const o = overridden.get(n.number);
     if (!o) return '';
-    return o.whole
-      ? ` [older preference: the later group-wide note #${o.by} overrides it; follow #${o.by}]`
-      : ` [its ${o.points.join(' and ')} part is overridden by the later group-wide note #${o.by}; the rest still applies]`;
+    // A hint, not an order: the guess can be wrong, so the model decides from both notes.
+    return ` [possibly superseded on ${o.points.join(' and ')} by the later group-wide note #${o.by}; read both and follow what the owner meant, asking if unsure]`;
   };
   const lines = notes.map((n) => {
     if (keep.has(n.number)) return `#${n.number} ${n.line}${tag(n)}`;
@@ -186,14 +193,20 @@ export function shortLine(line: string, max = 140): string {
   return line.length > max ? `${line.slice(0, max).trimEnd()}…` : line;
 }
 
-/** Whether the hooks should be listed in full for this question. */
-export function wantsHooks(query: string, hookNames: string[]): boolean {
-  return HOOK_TOPIC.test(query) || mentionsAny(query, hookNames);
+/**
+ * Below this many characters the hooks or schedules are always listed in full: shortening a
+ * modest list saves little and risks the bot acting on an incomplete view of the automations.
+ */
+export const AUTOMATIONS_FULL_CHARS = 8_000;
+
+/** Whether the hooks should be listed in full for this question (`listed`: their full text). */
+export function wantsHooks(query: string, hookNames: string[], listed = ''): boolean {
+  return listed.length <= AUTOMATIONS_FULL_CHARS || HOOK_TOPIC.test(query) || mentionsAny(query, hookNames);
 }
 
-/** Whether the schedules should be listed in full for this question. */
-export function wantsSchedules(query: string, scheduleIds: string[]): boolean {
-  return SCHEDULE_TOPIC.test(query) || scheduleIds.some((id) => new RegExp(`\\b${id}\\b`, 'i').test(query));
+/** Whether the schedules should be listed in full for this question (`listed`: their full text). */
+export function wantsSchedules(query: string, scheduleIds: string[], listed = ''): boolean {
+  return listed.length <= AUTOMATIONS_FULL_CHARS || SCHEDULE_TOPIC.test(query) || scheduleIds.some((id) => new RegExp(`\\b${id}\\b`, 'i').test(query));
 }
 
 /** Words that point at one of the usual MCP servers, so its tools are loaded up front. */

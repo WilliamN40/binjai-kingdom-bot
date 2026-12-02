@@ -43,7 +43,7 @@ test("the asker's own style notes stay whole", () => {
   assert.ok(sel.full.includes(1));
 });
 
-test('an older personal preference that a later group-wide note replaced is not pinned, and is marked', () => {
+test('a guessed override only adds a hint: rule-like and asker notes stay whole, nothing is told to be ignored', () => {
   const at = (number: number, stamp: string, text: string) => ({ number, askedBy: 'x', text, line: `- [${stamp}] (asked by x) ${text}` });
   const many = [
     // The real 27 Nov sequence: sean's Chinese, William's Javanese, sean's 2 sentences, then William's English for everyone.
@@ -63,25 +63,27 @@ test('an older personal preference that a later group-wide note replaced is not 
   assert.equal(ov.get(50), undefined);
 
   const william = diet.selectNotes(many, 'apa kabar', 'William N (@WilliamN40)');
-  assert.ok(!william.full.includes(2), 'Javanese note not pinned for William');
+  assert.ok(william.full.includes(2), "the asker's own note stays whole even when a later rule may supersede it");
   assert.ok(william.full.includes(4), 'English-for-everyone stays whole');
-  assert.match(william.text, /#2 [^\n]*\[older preference: the later group-wide note #4 overrides it; follow #4\]/);
+  assert.match(william.text, /#2 [^\n]*\[possibly superseded on language by the later group-wide note #4; read both/);
+  assert.doesNotMatch(william.text, /follow #4\]/, 'never an order to ignore a note');
   const sean = diet.selectNotes(many, 'apa kabar', 'sean (@seanwinst)');
-  assert.ok(!sean.full.includes(1), 'Chinese note not pinned for sean');
-  assert.ok(sean.full.includes(3), "sean's 2-sentence note is still pinned");
-  assert.match(sean.text, /#3 [^\n]*\[its language part is overridden by the later group-wide note #4; the rest still applies\]/);
+  assert.ok(sean.full.includes(1) && sean.full.includes(3), "sean's notes stay whole");
+  assert.match(sean.text, /#3 [^\n]*\[possibly superseded on language by the later group-wide note #4/);
   const eben = diet.selectNotes(many, 'apa kabar', 'Eben Lim (@ebenl_08)');
   assert.ok(eben.full.includes(50));
   assert.doesNotMatch(eben.text, /#50 [^\n]*overrid/);
 });
 
-test('hooks and schedules are listed in full only when the question is about them', () => {
-  assert.equal(diet.wantsHooks('kenapa pesan gw kehapus', []), true);
-  assert.equal(diet.wantsHooks('turn off mahiru_pic please', ['mahiru_pic']), true);
-  assert.equal(diet.wantsHooks('what is the weather today', ['mahiru_pic']), false);
-  assert.equal(diet.wantsSchedules('remind me at 8pm', []), true);
-  assert.equal(diet.wantsSchedules('cancel 16b2', ['16b2']), true);
-  assert.equal(diet.wantsSchedules('what is the weather today', ['16b2']), false);
+test('hooks and schedules are listed in full when the list is modest, or when the question is about them', () => {
+  const long = 'x'.repeat(diet.AUTOMATIONS_FULL_CHARS + 1);
+  assert.equal(diet.wantsHooks('what is the weather today', ['mahiru_pic'], 'short list'), true, 'a modest list is always whole');
+  assert.equal(diet.wantsHooks('kenapa pesan gw kehapus', [], long), true);
+  assert.equal(diet.wantsHooks('turn off mahiru_pic please', ['mahiru_pic'], long), true);
+  assert.equal(diet.wantsHooks('what is the weather today', ['mahiru_pic'], long), false);
+  assert.equal(diet.wantsSchedules('remind me at 8pm', [], long), true);
+  assert.equal(diet.wantsSchedules('cancel 16b2', ['16b2'], long), true);
+  assert.equal(diet.wantsSchedules('what is the weather today', ['16b2'], long), false);
   assert.equal(diet.shortLine('x'.repeat(300)).length, 141);
 });
 
@@ -92,4 +94,17 @@ test('MCP servers load up front only when the question points at them', () => {
   assert.equal(diet.serverRelevant('gmaps', 'why isnt this codeblocked'), false);
   assert.equal(diet.serverRelevant('sats4ai', 'summarize yesterday'), false);
   assert.equal(diet.serverRelevant('mytool', 'use mytool to do it'), true, 'unknown servers match by name');
+});
+
+test('rule-like notes are never shortened, however they are worded', () => {
+  const at = (number: number, text: string) => ({ number, askedBy: 'x', text, line: `- [2026-12-01 10:00] (asked by x) ${text}` });
+  const many = [
+    at(1, "Don't DM Dmark about money, only remind him in the group."),
+    at(2, 'Jangan pin pesan apa pun di topik Food.'),
+    at(3, 'No posting in the Kuliah topic after 11pm.'),
+    ...Array.from({ length: 60 }, (_, i) => at(i + 4, filler(i + 4))),
+  ];
+  const sel = diet.selectNotes(many, 'what is the weather today', 'Alice');
+  for (const n of [1, 2, 3]) assert.ok(sel.full.includes(n), `rule note #${n} stays whole`);
+  assert.ok(sel.shortened.length > 0, 'plain notes are still shortened');
 });

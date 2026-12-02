@@ -35,7 +35,7 @@ test('0 switches it off, and a window under the CLI minimum is raised to 100k', 
     setWindow(50_000);
     assert.deepEqual(jobCompactSettings({ background: true }), { settings: { autoCompactEnabled: true, autoCompactWindow: 100_000 } });
   } finally {
-    setWindow(200_000);
+    setWindow(320_000);
   }
 });
 
@@ -73,4 +73,10 @@ test('a run notes compact_boundary messages and assistant usage from the SDK str
   }
   const fields = trace.fields('answered');
   assert.deepEqual([fields.peakContext, fields.compactions, fields.compactedAt], [303_003, 1, [303_003]]);
+});
+
+test('a background job keeps its instruction in the system prompt (compaction cannot drop it)', async () => {
+  const { jobInstructionNote } = await import('../src/secretary/agent.js');
+  assert.match(jobInstructionNote({ background: true, question: 'Build X but never spend money', asker: 'Parvez' }), /<job_instruction>[\s\S]*never spend money/);
+  assert.equal(jobInstructionNote({ background: false, question: 'q', asker: 'a' }), '');
 });

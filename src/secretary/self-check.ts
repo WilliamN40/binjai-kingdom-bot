@@ -232,13 +232,13 @@ class TimeoutError extends Error {
   }
 }
 
-const CASE_LOG_MAX_BYTES = 5 * 1024 * 1024;
+const CASE_LOG_MAX_BYTES = 1024 * 1024;
 
 /**
  * One line per draft the check did not pass (flagged, fixed, error or timeout): the draft, the
  * proposed fix and whether that fix keeps every fact. Labelled offline before fix mode is switched
  * on (/work/evals/selfcheck_week). The draft is the bot's own answer, which the transcript holds
- * anyway; nothing a member wrote is stored. The file stops growing at 5 MB.
+ * anyway; nothing a member wrote is stored. Past 1 MB the older half is dropped.
  */
 export function selfCheckCase(draft: string, result: SelfCheckResult, now = new Date()): Record<string, unknown> | undefined {
   if (result.verdict === 'pass' || result.verdict === 'skipped') return undefined;
@@ -255,9 +255,13 @@ export function selfCheckCase(draft: string, result: SelfCheckResult, now = new 
 export function appendSelfCheckCase(file: string, entry: Record<string, unknown> | undefined): void {
   if (!entry) return;
   try {
-    if (fs.existsSync(file) && fs.statSync(file).size > CASE_LOG_MAX_BYTES) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, JSON.stringify(entry) + '\n');
+    if (fs.existsSync(file) && fs.statSync(file).size > CASE_LOG_MAX_BYTES) {
+      // Keep the newer half: old drafts (which may name people) do not pile up forever.
+      const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+      fs.writeFileSync(file, lines.slice(Math.floor(lines.length / 2)).join('\n') + '\n', { mode: 0o600 });
+    }
+    fs.appendFileSync(file, JSON.stringify(entry) + '\n', { mode: 0o600 });
   } catch (error) {
     console.warn('[SelfCheck] Could not log a case:', (error as Error).message);
   }
