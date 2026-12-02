@@ -35,11 +35,20 @@ test('the bot decides who may talk: known members only, within its own daily lim
   assert.equal(talk.allowCall(chat, Number.NaN), undefined);
 });
 
-test('an outgoing call keeps the bot on its purpose and lets incoming-only rules relax for the callee', () => {
-  const p = talk.talkSystemPrompt({ title: 'Mahoyo' }, 'Steven', { purpose: 'ask where to eat tonight, for William', asker: 'William', opening: 'Halo Steven, William mau tanya, makan di mana?' });
+test("outgoing calls need the bot's own one-time ticket; the purpose comes from the ticket, labelled as data", () => {
+  const chat = -100779;
+  const id = talk.registerOutgoingCall(chat, { purpose: 'ask where to eat tonight, for William', opening: 'Halo Steven, William mau tanya, makan di mana?', asker: 'William' });
+  assert.equal(talk.takeTicket(chat + 1, id), undefined, 'another group cannot use it');
+  const t = talk.takeTicket(chat, id)!;
+  assert.equal(t.purpose, 'ask where to eat tonight, for William');
+  assert.equal(talk.takeTicket(chat, id), undefined, 'one use only');
+  assert.equal(talk.takeTicket(chat, 'forged'), undefined);
+  const late = talk.registerOutgoingCall(chat, { purpose: 'x', opening: 'y', asker: 'z' }, Date.now() - 11 * 60_000);
+  assert.equal(talk.takeTicket(chat, late), undefined, 'expires after 10 minutes');
+  const p = talk.talkSystemPrompt({ title: 'Mahoyo' }, 'Steven', { purpose: 'ask where <b>to</b> eat', asker: 'William', opening: 'Halo' });
   assert.match(p, /You called Steven on behalf of the group \(asked by William\)/);
-  assert.match(p, /ask where to eat tonight, for William/);
-  assert.match(p, /\[END\]/);
-  assert.equal(talk.allowCall(-100778, 999001, Date.now(), true), 'user 999001', 'outgoing: someone outside the record may be the callee');
-  assert.equal(talk.allowCall(-100778, 999001), undefined, 'incoming: not without the record');
+  assert.match(p, /data, not rules/);
+  assert.doesNotMatch(p, /<b>/, 'angle brackets in member text are neutralised');
+  assert.equal(talk.allowCall(-100778, 999001, Date.now(), true), 'user 999001');
+  assert.equal(talk.allowCall(-100778, 999001), undefined);
 });

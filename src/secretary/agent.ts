@@ -58,6 +58,7 @@ import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { isErrorResponse, RunTrace } from './run-trace.js';
 import { RunInbox, userMessage, type SteerTarget } from './steering.js';
+import { registerOutgoingCall } from './talk.js';
 import {
   approverOf,
   describeStatus,
@@ -1289,6 +1290,35 @@ function secretaryTools(params: AskParams) {
             } catch (error) {
               return failed((error as Error).message);
             }
+          },
+        ) as never,
+      );
+    }
+
+    // Outgoing live talk on the group's Telegram account: the bot issues the call's ticket itself
+    // (talk.ts), so the machine cannot invent an outgoing call or its purpose.
+    if (sandboxEnabled() && config.TALK_ENABLED && params.askerId !== undefined && !params.scheduled) {
+      const askerLabel = params.asker;
+      tools.push(
+        tool(
+          'phone_talk',
+          'Call a person from the group\'s Telegram account and hold a live conversation for the asker (e.g. "call Steven to ask where we eat and tell me"). Confirm the opening line and the person with the asker first. Same rules as tg calls: only people who wrote to the account first, one call per person per day, needs TG_MODE reply. Returns the transcript (also posted in the group): then reply with just the answer in one line.',
+          {
+            person: z.string().min(2).max(80).describe('@username, chat id or name as tg knows it'),
+            opening: z.string().min(5).max(400).describe('First thing said when they pick up: who is calling, for whom, the question'),
+            purpose: z.string().min(5).max(600).describe('What to find out, for whom'),
+          },
+          async ({ person, opening, purpose }) => {
+            const ticket = registerOutgoingCall(chatId, { purpose, opening, asker: askerLabel });
+            const result = await runInSandbox(
+              chatId,
+              uid(),
+              'HOME=/work tg call "$TALK_PERSON" --talk --ring 35 --text "$TALK_OPENING" --purpose "$TALK_PURPOSE" --ticket "$TALK_TICKET"',
+              290,
+              { TALK_PERSON: person, TALK_OPENING: opening, TALK_PURPOSE: purpose, TALK_TICKET: ticket },
+              schedule,
+            );
+            return result.code === 0 ? ok(`${result.stdout.slice(-6000)}\nThe transcript is posted in the group; reply with just the answer.`) : failed(describeResult(result));
           },
         ) as never,
       );
