@@ -104,6 +104,7 @@ import {
   GENERAL_TOPIC,
   appendNote,
   appendTranscript,
+  forgetMessages,
   deleteGroupData,
   findMedia,
   findMember,
@@ -1034,6 +1035,11 @@ function telegramCaller(
     if (movedFrom !== null) console.log(`[Telegram] ${chatId} ${label}: ${method} aimed at bot-free topic ${movedFrom}, posted in ${payload.message_thread_id ?? 'General'} instead`);
     const result = await callTelegram(api, method, payload);
     if (method === 'setMessageReaction') noteChosenReaction(chatId, payload.message_id, payload.reaction);
+    // Deleted in Telegram: deleted from the record too.
+    if ((method === 'deleteMessage' || method === 'deleteMessages') && result) {
+      const ids = method === 'deleteMessage' ? [Number(payload.message_id)] : ((payload.message_ids as unknown[]) ?? []).map(Number);
+      if (Number(payload.chat_id ?? chatId) === chatId) forgetMessages(chatId, ids, label);
+    }
     for (const sent of sentMessages(result)) {
       const poll = (sent as { poll?: { id: string; question: string; options: Array<{ text: string }>; is_anonymous: boolean } }).poll;
       if (poll) {
@@ -2277,6 +2283,7 @@ async function applyHookActions(
             // hook can keep a list of message ids and clean them up later.
             const id = action.message_id ?? msg.message_id;
             await api.deleteMessage(chatId, id);
+            forgetMessages(chatId, [id], `hook ${hook.name}`);
             const who = id === msg.message_id ? ` from ${senderOf(msg).name}` : '';
             appendTranscript(chatId, new Date(), `* msg ${id}${who} was removed by the hook "${hook.name}"`, topic);
             break;
@@ -2366,6 +2373,7 @@ async function applyEventActions(
         case 'delete':
           if (action.message_id === undefined || !mayModerate()) break;
           await api.deleteMessage(chatId, action.message_id);
+          forgetMessages(chatId, [action.message_id], label);
           appendTranscript(chatId, new Date(), `* msg ${action.message_id} was removed by ${label}`, schedule.topic);
           break;
         case 'pin':

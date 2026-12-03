@@ -94,6 +94,65 @@ export function appendTranscript(chatId: number, date: Date, body: string, topic
   fs.appendFileSync(path.join(transcriptDir(chatId), `${day}.txt`), line, 'utf8');
 }
 
+// ── Deleted messages ─────────────────────────────────────────────────
+
+/** "[stamp] [#topic] <author> [msg N, ...]: ..." : the head of a message line and its number. */
+const MESSAGE_LINE = /^(\[[^\]]+\](?: \[#[^\]]*\])?) .*?\[msg (\d+)[,\]]/;
+
+/**
+ * Erases deleted messages from the record (owner, 3 Dec 2026): every line of message N (and its
+ * edits) becomes "* msg N was deleted", with no author, words or media; its entry leaves
+ * media.jsonl; and N is listed in deleted.jsonl (the sandbox sees it at /record/deleted.jsonl).
+ * The group's recall index re-reads changed transcript files, so the text leaves search on its next
+ * catch-up. Returns how many lines were erased.
+ */
+export function forgetMessages(chatId: number, ids: number[], by: string): number {
+  const wanted = new Set(ids.filter((id) => Number.isInteger(id) && id > 0));
+  if (!wanted.size) return 0;
+  let files: string[];
+  try {
+    files = fs.readdirSync(transcriptDir(chatId)).filter((f) => /^\d{4}-\d{2}-\d{2}\.txt$/.test(f));
+  } catch {
+    return 0;
+  }
+  let erased = 0;
+  // Synchronous on purpose: the recorder appends synchronously in this same process, so nothing
+  // can be appended between the read and the rename below.
+  for (const f of files) {
+    const file = path.join(transcriptDir(chatId), f);
+    const text = fs.readFileSync(file, 'utf8');
+    if (![...wanted].some((id) => text.includes(`[msg ${id}`))) continue;
+    let hits = 0;
+    const lines = text.split('\n').map((line) => {
+      const m = MESSAGE_LINE.exec(line);
+      if (!m || !wanted.has(Number(m[2]))) return line;
+      hits++;
+      return `${m[1]} * msg ${m[2]} was deleted`;
+    });
+    if (hits) {
+      atomicWriteFileSync(file, lines.join('\n'));
+      erased += hits;
+    }
+  }
+  try {
+    const media = fs.readFileSync(mediaPath(chatId), 'utf8').split('\n').filter(Boolean);
+    const kept = media.filter((l) => {
+      try {
+        return !wanted.has((JSON.parse(l) as MediaEntry).msg);
+      } catch {
+        return true;
+      }
+    });
+    if (kept.length !== media.length) atomicWriteFileSync(mediaPath(chatId), kept.map((l) => `${l}\n`).join(''));
+  } catch {
+    // no media index yet
+  }
+  ensureGroupDir(chatId);
+  const at = new Date().toISOString();
+  fs.appendFileSync(path.join(groupDir(chatId), 'deleted.jsonl'), [...wanted].map((msg) => `${JSON.stringify({ msg, at, by: flatten(by) })}\n`).join(''), 'utf8');
+  return erased;
+}
+
 // ── Media index ──────────────────────────────────────────────────────
 
 /**

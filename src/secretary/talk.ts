@@ -6,8 +6,9 @@
  * runner's stream mode (the same mechanism as the MCP servers), so no Claude login ever goes into
  * the machine. Messages, one JSON object per line:
  *   machine -> bot  {type:"start", call, user_id, from, direction, ticket} | {type:"heard", call, turn, text, lang} | {type:"end", call, seconds, reason}
+ *                   | {type:"deleted", id, chat, ids} (messages deleted in the group, seen by the group's Telegram account)
  *                   | {type:"voicemail", id, user_id, from, seconds, text, at}
- *   bot -> machine  {type:"say", call, turn, text, end} | {type:"vm_ack", id}
+ *   bot -> machine  {type:"say", call, turn, text, end} | {type:"vm_ack", id} | {type:"deleted_ack", id}
  *
  * Each call gets one warm Claude session with no tools: text in, text out, nothing else. What
  * the caller "said" comes from speech recognition (and could be forged by anything in the
@@ -55,7 +56,7 @@ import { config } from '../config.js';
 import { accountEnv, pickAccount } from './accounts.js';
 import { subprocessEnv } from './agent.js';
 import { getGroup, isOwner, listGroups, sandboxUidFor, type GroupState } from './state.js';
-import { findTopicId, groupDir, localTime, memberHistory, memberName } from './transcript.js';
+import { findTopicId, forgetMessages, groupDir, localTime, memberHistory, memberName } from './transcript.js';
 import { userMessage } from './steering.js';
 import { quietRedirect } from './quiet-topics.js';
 import { runInSandbox } from './sandbox.js';
@@ -379,6 +380,9 @@ export function placeOutgoingCall(
 
 interface TalkMessage {
   ticket?: string;
+  /** type "deleted": the chat and the message numbers deleted there. */
+  chat?: number;
+  ids?: unknown[];
   type?: string;
   call?: string;
   /** A voicemail's id (type "voicemail"); the bot confirms it with {type:"vm_ack", id}. */
@@ -795,6 +799,18 @@ function bridge(api: Api, chatId: number, onPosted?: CallRecordHandler): void {
         postedVoicemails.delete(key);
         throw error;
       }
+      return;
+    }
+    if (msg.type === 'deleted') {
+      // Deleted in the group (by anyone, or auto-deleted): erased from the bot's record too. Only
+      // this group's own messages; confirmed so the machine stops offering it.
+      const id = String(msg.id ?? '');
+      if (Number(msg.chat) === chatId) {
+        const ids = (Array.isArray(msg.ids) ? msg.ids : []).map(Number).filter(Number.isInteger).slice(0, 500);
+        const erased = forgetMessages(chatId, ids, 'deleted in Telegram');
+        console.log(`[Talk] ${chatId}: ${ids.length} deleted message(s), ${erased} record line(s) erased`);
+      }
+      if (/^[\w.-]{1,80}$/.test(id)) send({ type: 'deleted_ack', id });
       return;
     }
     if (!msg.call) return;
