@@ -28,6 +28,8 @@ import { randomBytes } from 'crypto';
 import * as path from 'path';
 import { z } from 'zod';
 import { config } from '../config.js';
+import type { PendingChange } from './aircon.js';
+import { airconTools } from './aircon-chat.js';
 import type { ImageAttachment } from '../providers/types.js';
 import { checkToolUse, SECRETARY_TOOL_PREFIX } from './guard.js';
 import { deployEnabled, deployQueuedNote, requestAutoDeploy } from './deploy.js';
@@ -165,6 +167,13 @@ export interface AskParams {
   showPaymentSeries?: (proposal: PaymentSeries) => Promise<void>;
   /** Posts an outgoing call's approval card (callee, opening, purpose) with its OK/No buttons (talk.ts). */
   showCallApproval?: (pending: PendingCall) => Promise<void>;
+  /**
+   * The asker's own typed message, when this run is a person's direct question (never for hooks,
+   * schedules, jobs or resumed runs). The aircon changes at once only when these words ask for it.
+   */
+  ownWords?: string;
+  /** Posts an aircon change as a card only its owner can confirm (aircon-chat.ts). */
+  showAirconCard?: (pending: PendingChange) => Promise<void>;
   /** Posts a file in the chat the question came from. */
   sendFile?: (data: Buffer, fileName: string, caption?: string) => Promise<void>;
   /** Fetches a picture posted earlier in the group, by message number. */
@@ -1527,6 +1536,22 @@ function secretaryTools(params: AskParams) {
         ) as never);
       }
     }
+  }
+
+  // The asker's own hall aircon, by their Telegram id (aircon-chat.ts). Only for a person's direct
+  // question: scheduled tasks, background jobs and hook runs never get these tools.
+  if (config.SECRETARY_AIRCON && params.askerId !== undefined && !params.scheduled && !params.background) {
+    tools.push(
+      ...(airconTools({
+        userId: params.askerId,
+        who: params.asker,
+        chatId,
+        threadId: params.threadId,
+        ownWords: params.ownWords,
+        joinedByOthers: () => params.steer?.joinedByOthers === true,
+        showCard: params.showAirconCard,
+      }) as never[]),
+    );
   }
 
   return tools;

@@ -12,6 +12,7 @@ import { startScheduler, stopScheduler } from './secretary/schedule.js';
 import { sandboxEnabled } from './secretary/sandbox.js';
 import { startDigests, stopDigests } from './secretary/digest.js';
 import { startBackups, stopBackups } from './secretary/backup.js';
+import { startAirconTimers, stopAirconTimers } from './secretary/aircon-chat.js';
 import { markStarted } from './secretary/deploy.js';
 import { seedAccountPlans } from './secretary/accounts.js';
 
@@ -115,6 +116,8 @@ async function main() {
   // Daily digests for long-term recall, and a weekly backup of the records to the owners.
   startDigests();
   startBackups(bot.api);
+  // Hall aircon timers people set for their own unit ("/aircon off in 2h").
+  startAirconTimers(bot.api);
 
   // Questions that a restart or crash cut off are answered now.
   const resumed = resumePendingAnswers(bot.api, bot.botInfo);
@@ -141,6 +144,7 @@ async function main() {
     stopScheduler();
     stopDigests();
     stopBackups();
+    stopAirconTimers();
     // Stop taking new messages (Telegram keeps them for the next start), then let the
     // answers already in progress finish. Whatever is still running at the deadline
     // stays saved on disk and is resumed on the next start.

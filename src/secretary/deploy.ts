@@ -68,7 +68,7 @@ export interface DeployPlan {
 }
 
 /** Files whose change alters the containers, the sandbox or the deploy itself, not just the bot's code. */
-const SENSITIVE = /^(Dockerfile|docker-compose\.yml|package(-lock)?\.json|sandbox\/|deploy\/|\.env\.example|src\/secretary\/(payments|lnbot|sats4ai|bolt11|deploy-review|qwen|qwen-vm)\.ts)/;
+const SENSITIVE = /^(Dockerfile|docker-compose\.yml|package(-lock)?\.json|sandbox\/|deploy\/|\.env\.example|src\/secretary\/(payments|lnbot|sats4ai|bolt11|deploy-review|qwen|qwen-vm|personal|aircon|aircon-chat)\.ts)/;
 const PLAN_TTL_MS = 15 * 60_000;
 
 const pendingPlans = new Map<number, DeployPlan & { expires: number }>();
