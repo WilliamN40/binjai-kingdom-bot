@@ -30,6 +30,8 @@ import { appendNote, editNote, groupDir, listNotes, removeNotes, restoreNoteLine
 export const QWEN_MAX_PROMPT = 6000;
 /** jobq may hold the run up to 10 minutes behind other jobs, and the run itself is capped at 25. */
 export const QWEN_TIMEOUT_SECONDS = 37 * 60;
+/** How often the bot looks at a run in progress. */
+export const QWEN_POLL_MS = 10_000;
 export const HOUSE_RULES_MAX = 3000;
 const NOTE_MAX = 800;
 
@@ -59,10 +61,32 @@ export function qwenUser(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32) || 'owner';
 }
 
-export const QWEN_COMMAND =
-  'mkdir -p /work/llm/req && f=$(mktemp /work/llm/req/q.XXXXXX) && printf "%s" "$QWEN_PROMPT" > "$f" && ' +
-  'env -u QWEN_PROMPT jobq run --remote -u "$QWEN_USER" -n qwen -m 7500 --hard 9500 --max-wait 600 --timeout 1500 -- python3 -I /work/llm/qwen.py "$f"; ' +
-  'rc=$?; rm -f "$f"; exit $rc';
+/*
+ * The sandbox runner ends any one command after 5 minutes, and a run takes longer, so the run is
+ * started in the background (its own session, so it outlives the starting command) and the bot
+ * then looks at it every QWEN_POLL_MS with short commands. Files per run, in /work/llm/runs/:
+ * <id>.prompt (removed when read), .out (the agent's stdout), .err (jobq's lines: its job id),
+ * .rc (exit code, written last) and .progress (the agent's current stage, as JSON).
+ */
+const RUN_FILES = 'r=/work/llm/runs/"$QWEN_RUN"';
+
+export const QWEN_START =
+  `mkdir -p /work/llm/runs && find /work/llm/runs -type f -mmin +1440 -delete 2>/dev/null; ${RUN_FILES} && ` +
+  'printf "%s" "$QWEN_PROMPT" > "$r.prompt" && ' +
+  // The whole wrapper gets its own session ($0 is the run's file prefix), so nothing that ends the
+  // starting command's process group can stop the run or the .rc it writes at the end.
+  "setsid bash -c 'env -u QWEN_PROMPT jobq run --remote -u \"$QWEN_USER\" -n qwen -m 7500 --hard 9500 --max-wait 600 --timeout 1500 " +
+  "-- python3 -I /work/llm/qwen.py \"$0.prompt\" > \"$0.out\" 2> \"$0.err\" < /dev/null; echo $? > \"$0.rc.tmp\"; mv \"$0.rc.tmp\" \"$0.rc\"; rm -f \"$0.prompt\"' " +
+  '"$r" > /dev/null 2>&1 < /dev/null & echo started';
+
+export const QWEN_POLL =
+  `${RUN_FILES}; if [ -f "$r.rc" ]; then echo "@@RC $(cat "$r.rc")"; cat "$r.out"; echo "@@ERR"; tail -c 3000 "$r.err"; ` +
+  'else echo "@@RUNNING"; cat "$r.progress" 2>/dev/null; echo; echo "@@READ $(tail -c 2000 /work/llm/last.log 2>/dev/null | grep -o "progress = [0-9.]*" | tail -1)"; ' +
+  'echo "@@ERR"; tail -c 600 "$r.err"; fi';
+
+export const QWEN_STOP =
+  `${RUN_FILES}; id=$(grep -o -m1 "jobq [0-9a-f]*" "$r.err" 2>/dev/null | cut -d" " -f2); ` +
+  'if [ -n "$id" ]; then jobq cancel "$id"; else echo "not started yet"; fi';
 
 export type QwenRunner = typeof runInSandbox;
 
@@ -101,22 +125,117 @@ export function parseQwenOutput(stdout: string): QwenResult {
   return { answer: stdout.trim(), actions: [] };
 }
 
-/** Runs one /qwen request in the jobs machine. */
-export async function askQwen(chatId: number, uid: number, request: QwenRequest, asker: string, run: QwenRunner = runInSandbox): Promise<QwenResult> {
-  const env: Record<string, string> = { QWEN_PROMPT: request.prompt, QWEN_USER: qwenUser(asker), QWEN_CONTEXT: qwenContext(chatId, asker) };
+/** A run's id: also its file names, so hex only. */
+export function newQwenRun(): string {
+  return Array.from({ length: 12 }, () => '0123456789abcdef'[Math.floor(Math.random() * 16)]).join('');
+}
+
+/** What a run in progress is doing, in words, from what the poll command printed. */
+export function describeProgress(polled: string): string {
+  const progress = /@@RUNNING\n(.*)\n/.exec(polled)?.[1] ?? '';
+  let stage: { stage?: string; step?: number; max?: number; tool?: string; detail?: string } = {};
+  try {
+    stage = JSON.parse(progress) as typeof stage;
+  } catch {
+    // not written yet
+  }
+  const read = /@@READ progress = ([0-9.]+)/.exec(polled)?.[1];
+  const err = polled.split('@@ERR\n')[1] ?? '';
+  if (/waiting/i.test(err) && !/running in/.test(err)) return 'waiting for other jobs on the jobs machine to finish';
+  switch (stage.stage) {
+    case 'loading':
+      return 'loading the model (about 30 s)';
+    case 'thinking': {
+      const pct = read ? Math.round(Number(read) * 100) : undefined;
+      const what = stage.step && stage.step > 1 ? `working on step ${stage.step}` : 'reading your message';
+      return `${what}${pct !== undefined && pct < 100 ? ` (${pct}% read)` : pct === 100 ? ', now writing' : ''}`;
+    }
+    case 'tool':
+      return `step ${stage.step ?? '?'}: ${stage.tool ?? 'a tool'}${stage.detail ? ` (${stage.detail.slice(0, 80)})` : ''}`;
+    default:
+      return 'starting';
+  }
+}
+
+/** Why a run ended without an answer, from jobq's lines. */
+export function failureReason(rc: number | null, err: string, timedOut: boolean): string {
+  if (timedOut) return 'it ran longer than 37 minutes';
+  if (/gave up after waiting/.test(err)) return 'the jobs machine stayed busy with other jobs for 10 minutes';
+  const killed = /killed: (.*)/.exec(err)?.[1];
+  if (killed) return `jobq stopped it: ${killed.slice(0, 200)}`;
+  if (/cancel/i.test(err) || rc === 143 || rc === 137) return 'it was stopped';
+  const last = err
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !/^\[jobq [0-9a-f]+\] (running|started|queued|waiting)/.test(l))
+    .pop();
+  return last?.slice(0, 300) || `exit ${rc ?? '?'}`;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Runs one /qwen request in the jobs machine: starts it in the background, then looks every
+ * QWEN_POLL_MS, telling onProgress what it is doing, until it ends or QWEN_TIMEOUT_SECONDS pass.
+ */
+export async function askQwen(
+  chatId: number,
+  uid: number,
+  request: QwenRequest,
+  asker: string,
+  opts: { run?: QwenRunner; runId?: string; onProgress?: (text: string) => void; pollMs?: number; now?: () => number } = {},
+): Promise<QwenResult> {
+  const run = opts.run ?? runInSandbox;
+  const now = opts.now ?? Date.now;
+  const runId = opts.runId ?? newQwenRun();
+  const schedule = { priority: 'background' as const, flow: 'qwen' };
+  const env: Record<string, string> = { QWEN_RUN: runId, QWEN_PROMPT: request.prompt, QWEN_USER: qwenUser(asker), QWEN_CONTEXT: qwenContext(chatId, asker) };
   if (request.think) env.QWEN_THINK = '1';
-  const result = await run(chatId, uid, QWEN_COMMAND, QWEN_TIMEOUT_SECONDS, env, { priority: 'background', flow: 'qwen' });
-  const parsed = parseQwenOutput(result.stdout);
-  if (result.code === 0 && parsed.answer) return parsed;
-  const why = result.timedOut
-    ? 'it took too long'
-    : /gave up after waiting/.test(result.stderr)
-      ? 'the jobs machine stayed busy with other jobs for 10 minutes'
-      : result.stderr.trim().split('\n').filter(Boolean).pop()?.slice(0, 300) || `exit ${result.code}`;
-  return {
-    answer: parsed.answer ? `${parsed.answer}\n\n(Local Qwen stopped early: ${why}.)` : `Local Qwen gave no answer: ${why}.`,
-    actions: parsed.actions,
-  };
+  const started = await run(chatId, uid, QWEN_START, 30, env, schedule);
+  if (started.code !== 0 || !started.stdout.includes('started')) {
+    return { answer: `Local Qwen could not start: ${failureReason(started.code, started.stderr, started.timedOut)}.`, actions: [] };
+  }
+  const deadline = now() + QWEN_TIMEOUT_SECONDS * 1000;
+  let lastProgress = '';
+  let misses = 0;
+  while (now() < deadline) {
+    await sleep(opts.pollMs ?? QWEN_POLL_MS);
+    let polled: string;
+    try {
+      const r = await run(chatId, uid, QWEN_POLL, 30, { QWEN_RUN: runId }, schedule);
+      polled = r.stdout;
+      misses = 0;
+    } catch {
+      // the runner was busy or restarting: try again, but not forever
+      if (++misses >= 30) break;
+      continue;
+    }
+    const done = /^@@RC (\d+)\n/.exec(polled);
+    if (done) {
+      const rc = Number(done[1]);
+      const [out, err = ''] = polled.slice(done[0].length).split('@@ERR\n');
+      const parsed = parseQwenOutput(out);
+      if (rc === 0 && parsed.answer) return parsed;
+      const why = failureReason(rc, err, false);
+      return {
+        answer: parsed.answer ? `${parsed.answer}\n\n(Local Qwen stopped early: ${why}.)` : `Local Qwen gave no answer: ${why}.`,
+        actions: parsed.actions,
+      };
+    }
+    const progress = describeProgress(polled);
+    if (progress !== lastProgress) {
+      lastProgress = progress;
+      opts.onProgress?.(progress);
+    }
+  }
+  await run(chatId, uid, QWEN_STOP, 30, { QWEN_RUN: runId }, schedule).catch(() => undefined);
+  return { answer: `Local Qwen gave no answer: ${failureReason(null, '', true)}.`, actions: [] };
+}
+
+/** Stops a run in progress (jobq cancels it, waiting or running). */
+export async function stopQwen(chatId: number, uid: number, runId: string, run: QwenRunner = runInSandbox): Promise<string> {
+  const r = await run(chatId, uid, QWEN_STOP, 30, { QWEN_RUN: runId }, { priority: 'interactive', flow: 'qwen-stop' });
+  return (r.stdout + r.stderr).trim();
 }
 
 /** How to put back what one /qwen run changed. */

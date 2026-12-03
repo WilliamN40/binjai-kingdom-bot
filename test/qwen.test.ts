@@ -27,28 +27,54 @@ test('/qwen: task, "think", and the replied-to message', () => {
   assert.equal(q.qwenUser('!!!'), 'owner');
 });
 
-test('/qwen: the prompt travels as data, through jobq on the jobs machine; the result line is read; failures are explained', async () => {
+test('/qwen: started in the background (the runner ends commands after 5 min), then polled; the prompt travels as data', async () => {
   const chatId = -501;
   state.enableGroup(chatId, { title: 'Q', enabledBy: 1 });
   const calls: Array<{ command: string; env?: Record<string, string>; schedule?: unknown }> = [];
   const prompt = 'hi"; rm -rf / #$(id)';
-  const ok = await q.askQwen(chatId, 2, { prompt, think: true }, 'WilliamN40', async (_c, _u, command, _t, env, schedule) => {
-    calls.push({ command, env, schedule });
-    return result({ stdout: 'noise\nQWEN_RESULT {"answer":"done","actions":[{"do":"note_add","text":"x"}]}\n' });
+  const polls = [
+    '@@RUNNING\n{"stage":"loading"}\n@@READ \n@@ERR\n[jobq ab12cd] running in the jobs machine\n',
+    '@@RUNNING\n{"stage":"thinking","step":1}\n@@READ progress = 0.42\n@@ERR\n',
+    '@@RUNNING\n{"stage":"tool","step":2,"tool":"shell","detail":"ls /work/skills"}\n@@READ progress = 1.00\n@@ERR\n',
+    '@@RC 0\nnoise\nQWEN_RESULT {"answer":"done","actions":[{"do":"note_add","text":"x"}]}\n@@ERR\n[jobq ab12cd] running in the jobs machine\n',
+  ];
+  const seen: string[] = [];
+  const ok = await q.askQwen(chatId, 2, { prompt, think: true }, 'WilliamN40', {
+    runId: 'abc123abc123',
+    pollMs: 1,
+    onProgress: (t) => seen.push(t),
+    run: async (_c, _u, command, timeout, env, schedule) => {
+      calls.push({ command, env, schedule });
+      assert.ok(timeout <= 30, 'every command is short');
+      return result({ stdout: command === q.QWEN_START ? 'started\n' : polls.shift()! });
+    },
   });
   assert.deepEqual(ok, { answer: 'done', actions: [{ do: 'note_add', text: 'x' }] });
-  assert.equal(calls[0].command, q.QWEN_COMMAND);
-  assert.ok(!calls[0].command.includes(prompt));
-  assert.match(q.QWEN_COMMAND, /jobq run --remote .* -- python3 -I \/work\/llm\/qwen\.py "\$f"/);
+  assert.equal(calls[0].command, q.QWEN_START);
+  assert.ok(!q.QWEN_START.includes(prompt));
+  assert.match(q.QWEN_START, /setsid bash -c 'env -u QWEN_PROMPT jobq run --remote .* -- python3 -I \/work\/llm\/qwen\.py "\$0\.prompt"/);
   assert.equal(calls[0].env!.QWEN_PROMPT, prompt);
+  assert.equal(calls[0].env!.QWEN_RUN, 'abc123abc123');
   assert.equal(calls[0].env!.QWEN_THINK, '1');
   assert.equal(JSON.parse(calls[0].env!.QWEN_CONTEXT).asker, 'WilliamN40');
+  assert.deepEqual(calls[1].env, { QWEN_RUN: 'abc123abc123' });
   assert.deepEqual(calls[0].schedule, { priority: 'background', flow: 'qwen' });
+  assert.deepEqual(seen, ['loading the model (about 30 s)', 'reading your message (42% read)', 'step 2: shell (ls /work/skills)']);
+  assert.match(q.newQwenRun(), /^[0-9a-f]{12}$/);
+});
 
-  const busy = await q.askQwen(chatId, 2, { prompt: 'q', think: false }, 'x', async () => result({ code: 1, stderr: '[jobq ab12] gave up after waiting 600s\n' }));
-  assert.match(busy.answer, /no answer: the jobs machine stayed busy/);
-  const cut = await q.askQwen(chatId, 2, { prompt: 'q', think: false }, 'x', async () => result({ code: null, timedOut: true, stdout: 'half an answer' }));
-  assert.equal(cut.answer, 'half an answer\n\n(Local Qwen stopped early: it took too long.)');
+test('/qwen: why a run ended without an answer', async () => {
+  assert.equal(q.failureReason(1, '[jobq ab12] gave up after waiting 600s\n', false), 'the jobs machine stayed busy with other jobs for 10 minutes');
+  assert.equal(q.failureReason(137, '[jobq ab12] running in the jobs machine\n[jobq ab12] killed: used 9600 MB, over its 9500 MB limit\n', false), 'jobq stopped it: used 9600 MB, over its 9500 MB limit');
+  assert.equal(q.failureReason(143, '[jobq ab12] running in the jobs machine\n', false), 'it was stopped');
+  assert.equal(q.failureReason(1, '[jobq ab12] running in the jobs machine\nTraceback\nRuntimeError: llama-server exited (1)\n', false), 'RuntimeError: llama-server exited (1)');
+  const stopped = await q.askQwen(-501, 2, { prompt: 'q', think: false }, 'x', {
+    pollMs: 1,
+    run: async (_c, _u, command) => result({ stdout: command === q.QWEN_START ? 'started' : '@@RC 143\n@@ERR\n[jobq ab12] running in the jobs machine\n' }),
+  });
+  assert.equal(stopped.answer, 'Local Qwen gave no answer: it was stopped.');
+  const noStart = await q.askQwen(-501, 2, { prompt: 'q', think: false }, 'x', { run: async () => result({ code: 1, stderr: 'mkdir: Permission denied' }) });
+  assert.equal(noStart.answer, 'Local Qwen could not start: mkdir: Permission denied.');
 });
 
 test('/qwen changes: only the fixed list, each checked, reported, and undone', () => {

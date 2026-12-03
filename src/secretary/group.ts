@@ -68,7 +68,7 @@ import { jobGate, serverLoad, SoftSemaphore, type JobLimits } from './capacity.j
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { busyPrivateChats } from '../claude/request-queue.js';
 import { clearSandbox, readSandboxFile, runInSandbox, sandboxEnabled, sandboxMachineAction, uploadToSandbox } from './sandbox.js';
-import { applyQwenActions, askQwen, parseQwen, undoQwen, type QwenUndo } from './qwen.js';
+import { applyQwenActions, askQwen, newQwenRun, parseQwen, stopQwen, undoQwen, type QwenUndo } from './qwen.js';
 import { decideVm, newVmProposal, renderVmCard, renderVmResult, setVmCardMessage, takeVmResults, VM_PER_RUN } from './qwen-vm.js';
 import { formatUsage, logUsage, usageOfFailure, usageOfRun, type UsageBase } from './usage.js';
 import { RunTrace } from './run-trace.js';
@@ -1188,8 +1188,8 @@ function noteAnswerOutcome(api: Api, ok: boolean, reason = ''): void {
 
 /** Answers and scheduled tasks currently running; shutdown waits for this to reach zero. */
 let inFlight = 0;
-/** Groups with a /qwen run going (one at a time per group). */
-const qwenBusy = new Set<number>();
+/** Groups with a /qwen run going (one at a time per group), and that run's id (for /qwen stop). */
+const qwenBusy = new Map<number, string>();
 /** What the last /qwen run in each group changed, for /qwen undo (kept until the bot restarts). */
 const qwenUndo = new Map<number, QwenUndo>();
 
@@ -2944,6 +2944,20 @@ async function handleGroupCommand(
         await say("Only the bot's owner or a manager can use /qwen.");
         return;
       }
+      if (args.trim().toLowerCase() === 'stop') {
+        const running = qwenBusy.get(chatId);
+        if (!running) {
+          await say('No /qwen is running.');
+          return;
+        }
+        try {
+          const out = await stopQwen(chatId, sandboxUidFor(chatId), running);
+          await say(/cancelled [1-9]/.test(out) ? '⏹ Stopping local Qwen. Nothing it had not finished is applied.' : `Could not stop it yet (${out || 'no answer'}). Try again in a few seconds.`);
+        } catch (error) {
+          await say(`Could not stop it: ${(error as Error).message}`);
+        }
+        return;
+      }
       if (args.trim().toLowerCase() === 'undo') {
         const undo = qwenUndo.get(chatId);
         if (!undo) {
@@ -2962,7 +2976,7 @@ async function handleGroupCommand(
           '/qwen <task> gives a task to the local Qwen model (Qwen3.5-9B on this server) instead of Claude. ' +
             "It has a shell in the group's workspace (files, skills, hook scripts, the chat record to read) and can change Claude's memory notes, house rules, effort, model, silent hours, quiet reactions and hook switches. " +
             'Every change is listed with its answer, and /qwen undo puts the last run\'s changes back. ' +
-            'Reply to a message with /qwen <instruction> to include that message; /qwen think <task> lets it reason first. ' +
+            'Reply to a message with /qwen <instruction> to include that message; /qwen think <task> lets it reason first; /qwen stop stops a run. ' +
             'It runs on the server CPU: a plain answer takes 1–4 minutes, a task with several steps up to 25.',
         );
         return;
@@ -2972,18 +2986,31 @@ async function handleGroupCommand(
         return;
       }
       if (qwenBusy.has(chatId)) {
-        await say('Local Qwen is still on the previous /qwen. Ask again once it has answered.');
+        await say('Local Qwen is still on the previous /qwen. Ask again once it has answered, or /qwen stop.');
         return;
       }
-      qwenBusy.add(chatId);
+      const runId = newQwenRun();
+      qwenBusy.set(chatId, runId);
       // Runs in the background: updates for this chat are handled in order, so waiting here would hold up the group.
       // It counts as an answer in progress, so a deploy waits for it.
       inFlight++;
       const asker = senderOf(msg);
       void (async () => {
         try {
-          await say(`🧠 Local Qwen is on it (runs on the server CPU: 1–4 minutes for an answer, longer for a task with steps${request.think ? ' or while it thinks' : ''}).`);
-          const result = await askQwen(chatId, sandboxUidFor(chatId), request, asker.username ?? asker.name);
+          const startedAt = Date.now();
+          const head = `🧠 Local Qwen is on it (server CPU: a few minutes for an answer, longer for a task with steps${request.think ? ' or while it thinks' : ''}). /qwen stop stops it.`;
+          const status = await sendPlain(api, target, head);
+          recordBotMessage(ctx.me, status, head, `reply to /qwen by ${senderLabel(asker)}`, recorded.topic);
+          // The status message shows what it is doing now (edited at most every 20 s).
+          let lastEdit = 0;
+          const onProgress = (text: string) => {
+            if (Date.now() - lastEdit < 20_000) return;
+            lastEdit = Date.now();
+            const mins = Math.floor((Date.now() - startedAt) / 60_000);
+            void api.editMessageText(chatId, status.message_id, `${head}\n\nNow: ${text} (${mins} min in)`).catch(() => undefined);
+          };
+          const result = await askQwen(chatId, sandboxUidFor(chatId), request, asker.username ?? asker.name, { runId, onProgress });
+          void api.editMessageText(chatId, status.message_id, `${head}\n\nDone after ${Math.max(1, Math.round((Date.now() - startedAt) / 60_000))} min.`).catch(() => undefined);
           const isVm = (a: unknown) => (a as { do?: unknown } | null)?.do === 'vm_run';
           const vmRuns = result.actions.filter(isVm) as Array<{ command?: unknown; why?: unknown }>;
           const others = result.actions.filter((a) => !isVm(a));
