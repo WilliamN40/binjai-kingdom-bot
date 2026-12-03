@@ -11,17 +11,21 @@
  *   nothing beyond the sandbox: no host, no private network, no group secrets (jobq drops them);
  * - changes to the group's Claude assistant, which it only proposes and the bot applies here,
  *   from a fixed list: memory notes, house rules, effort, model, silent hours, quiet reactions and
- *   hook switches. Never payments, secrets, deploys, Claude accounts or managers.
+ *   hook switches, and edits to the group's record (transcript/, digests/, notes.md), with a copy
+ *   of each file kept for undo. Never payments, secrets, deploys, Claude accounts or managers.
  * Every change is reported with the answer, and "/qwen undo" puts the last run's changes back.
  * The prompt reaches the machine as data (an environment variable written to a file), never as
  * part of the shell command; the answer is posted as plain text, labelled as the local model's.
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
+import { config } from '../config.js';
 import { runInSandbox } from './sandbox.js';
 import { listHooks, setHookEnabled } from './hooks.js';
 import { parseSilentHours } from './silent-hours.js';
 import { EFFORT_LEVELS, getGroup, resolveModel, setGroupEffort, setGroupModel, updateGroupSettings, type EffortLevel } from './state.js';
-import { appendNote, editNote, listNotes, removeNotes, restoreNoteLines } from './transcript.js';
+import { appendNote, editNote, groupDir, listNotes, removeNotes, restoreNoteLines } from './transcript.js';
 
 export const QWEN_MAX_PROMPT = 6000;
 /** jobq may hold the run up to 10 minutes behind other jobs, and the run itself is capped at 25. */
@@ -57,7 +61,7 @@ export function qwenUser(name: string): string {
 
 export const QWEN_COMMAND =
   'mkdir -p /work/llm/req && f=$(mktemp /work/llm/req/q.XXXXXX) && printf "%s" "$QWEN_PROMPT" > "$f" && ' +
-  'env -u QWEN_PROMPT jobq run --remote -u "$QWEN_USER" -n qwen -m 7000 --max-wait 600 --timeout 1500 -- python3 -I /work/llm/qwen.py "$f"; ' +
+  'env -u QWEN_PROMPT jobq run --remote -u "$QWEN_USER" -n qwen -m 7500 --hard 9500 --max-wait 600 --timeout 1500 -- python3 -I /work/llm/qwen.py "$f"; ' +
   'rc=$?; rm -f "$f"; exit $rc';
 
 export type QwenRunner = typeof runInSandbox;
@@ -124,6 +128,40 @@ export interface QwenUndo {
   silentHours?: string | null;
   quietReactions?: boolean | null;
   hooks?: Array<{ name: string; enabled: boolean }>;
+  /** Record files changed: where each was copied before the change (undefined: it did not exist). */
+  files?: Array<{ rel: string; backup?: string }>;
+}
+
+/** Record files /qwen may edit: the transcript, digests and notes (never hooks, MCP, schedules or other state). */
+const RECORD_FILE = /^(transcript\/[\w.-]+\.txt|digests\/[\w.\/-]+|notes\.md)$/;
+const RECORD_FILE_MAX = 5_000_000;
+
+function recordPath(chatId: number, rel: unknown): { rel: string; abs: string } {
+  const clean = String(rel ?? '').trim().replace(/^\/?record\//, '').replace(/^\/+/, '');
+  if (!RECORD_FILE.test(clean) || clean.split('/').includes('..')) throw new Error(`"${clean}" is not a transcript, digest or notes.md file`);
+  const base = groupDir(chatId);
+  const abs = path.resolve(base, clean);
+  if (!abs.startsWith(path.resolve(base) + path.sep)) throw new Error('outside the record');
+  return { rel: clean, abs };
+}
+
+/** Copies a record file aside once per run, so undo can put it back. */
+function keepFile(undo: QwenUndo, rel: string, abs: string, runId: string): void {
+  if (undo.files?.some((f) => f.rel === rel)) return;
+  let backup: string | undefined;
+  if (fs.existsSync(abs)) {
+    backup = path.join(config.DATA_DIR, 'qwen-undo', runId, rel);
+    fs.mkdirSync(path.dirname(backup), { recursive: true });
+    fs.copyFileSync(abs, backup);
+  }
+  (undo.files ??= []).push({ rel, backup });
+}
+
+function writeRecord(abs: string, text: string): void {
+  if (Buffer.byteLength(text) > RECORD_FILE_MAX) throw new Error('the file would pass 5 MB');
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(`${abs}.qwen-tmp`, text, 'utf8');
+  fs.renameSync(`${abs}.qwen-tmp`, abs);
 }
 
 const oneLine = (value: unknown, max: number): string => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
@@ -135,6 +173,7 @@ const oneLine = (value: unknown, max: number): string => String(value ?? '').rep
 export function applyQwenActions(chatId: number, actions: unknown[], by: string): { lines: string[]; undo: QwenUndo } {
   const lines: string[] = [];
   const undo: QwenUndo = {};
+  const runId = `${Date.now()}-${Math.abs(chatId)}`;
   const group = () => getGroup(chatId);
   const keepNotes = () => {
     if (!undo.notes) undo.notes = listNotes(chatId).map((n) => n.line);
@@ -214,6 +253,40 @@ export function applyQwenActions(chatId: number, actions: unknown[], by: string)
           lines.push(`🪝 Hook ${name} switched ${on ? 'on' : 'off'}.`);
           break;
         }
+        case 'record_edit': {
+          const { rel, abs } = recordPath(chatId, a.path);
+          const find = String(a.find ?? '');
+          const replace = String(a.replace ?? '');
+          if (!find) throw new Error('needs the exact text to find');
+          const text = fs.readFileSync(abs, 'utf8');
+          const count = text.split(find).length - 1;
+          if (count !== 1) throw new Error(`the text to find occurs ${count} times in ${rel} (it must occur exactly once)`);
+          if (rel === 'notes.md') keepNotes();
+          keepFile(undo, rel, abs, runId);
+          writeRecord(abs, text.replace(find, () => replace));
+          lines.push(`✏️ ${rel}: replaced "${oneLine(find, 80)}" with "${oneLine(replace, 80)}"`);
+          break;
+        }
+        case 'record_append': {
+          const { rel, abs } = recordPath(chatId, a.path);
+          const add = String(a.text ?? '');
+          if (!add.trim()) throw new Error('nothing to add');
+          if (rel === 'notes.md') keepNotes();
+          keepFile(undo, rel, abs, runId);
+          const old = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
+          writeRecord(abs, old + (old && !old.endsWith('\n') ? '\n' : '') + add + (add.endsWith('\n') ? '' : '\n'));
+          lines.push(`➕ ${rel}: added ${add.split('\n').filter(Boolean).length} line(s): "${oneLine(add, 100)}"`);
+          break;
+        }
+        case 'record_write': {
+          const { rel, abs } = recordPath(chatId, a.path);
+          const text = String(a.content ?? '');
+          if (rel === 'notes.md') keepNotes();
+          keepFile(undo, rel, abs, runId);
+          writeRecord(abs, text);
+          lines.push(`📄 ${rel}: rewritten (${text.split('\n').filter(Boolean).length} line(s)).`);
+          break;
+        }
         default:
           throw new Error(`"${String(a.do)}" is not a change /qwen may make`);
       }
@@ -228,6 +301,13 @@ export function applyQwenActions(chatId: number, actions: unknown[], by: string)
 /** Puts back what one run changed. The notes go back to how they were before that run. */
 export function undoQwen(chatId: number, undo: QwenUndo): string[] {
   const done: string[] = [];
+  for (const f of undo.files ?? []) {
+    const abs = path.join(groupDir(chatId), f.rel);
+    if (f.rel === 'notes.md') continue; // the notes go back below, from their own copy
+    if (f.backup) fs.copyFileSync(f.backup, abs);
+    else fs.rmSync(abs, { force: true });
+    done.push(f.rel);
+  }
   if (undo.notes) {
     restoreNoteLines(chatId, undo.notes);
     done.push('memory notes');

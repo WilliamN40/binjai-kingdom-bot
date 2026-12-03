@@ -84,3 +84,30 @@ test('/qwen changes: only the fixed list, each checked, reported, and undone', (
   assert.equal(state.getGroup(chatId)!.effort, undefined);
   assert.ok(done.includes('memory notes') && done.includes('house rules') && done.includes('effort'));
 });
+
+test('/qwen record edits: transcript, digests and notes only, each undone from its copy', () => {
+  const chatId = -503;
+  state.enableGroup(chatId, { title: 'Q3', enabledBy: 1 });
+  const dir = transcript.groupDir(chatId);
+  fs.mkdirSync(path.join(dir, 'transcript'), { recursive: true });
+  const day = path.join(dir, 'transcript', '2026-12-03.txt');
+  fs.writeFileSync(day, '[10:00] A: hello\n[10:01] B: typo here\n');
+  const { lines, undo } = q.applyQwenActions(
+    chatId,
+    [
+      { do: 'record_edit', path: 'transcript/2026-12-03.txt', find: 'typo here', replace: 'fixed' },
+      { do: 'record_append', path: '/record/digests/week.md', text: 'summary line' },
+      { do: 'record_edit', path: 'transcript/2026-12-03.txt', find: 'nope', replace: 'x' },
+      { do: 'record_write', path: 'hooks.json', content: '[]' },
+      { do: 'record_write', path: 'transcript/../hooks.json', content: '[]' },
+    ],
+    'William via /qwen',
+  );
+  assert.equal(fs.readFileSync(day, 'utf8'), '[10:00] A: hello\n[10:01] B: fixed\n');
+  assert.equal(fs.readFileSync(path.join(dir, 'digests', 'week.md'), 'utf8'), 'summary line\n');
+  assert.equal(lines.filter((l) => l.startsWith('⛔')).length, 3);
+  assert.ok(!fs.existsSync(path.join(dir, 'hooks.json')));
+  q.undoQwen(chatId, undo);
+  assert.equal(fs.readFileSync(day, 'utf8'), '[10:00] A: hello\n[10:01] B: typo here\n');
+  assert.ok(!fs.existsSync(path.join(dir, 'digests', 'week.md')));
+});
