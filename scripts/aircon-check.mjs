@@ -40,6 +40,8 @@ if (process.env.AIRCON_CHECK_REACH) {
 // ── A made-up aircon service: one unit per session token ─────────────
 const units = new Map();
 const controls = [];
+const topups = [];
+const files = [];
 const unit = () => ({ power: false, mode: 'C', setpoint: 26, fanstep: 'A', flap: 'N', comm_stat: true, maintenance_mode: false });
 globalThis.fetch = async (input, init) => {
   const url = String(input);
@@ -50,6 +52,13 @@ globalThis.fetch = async (input, init) => {
   const reply = (data, status = 200, message = 'ok') => new Response(JSON.stringify({ meta: { status, message }, data }), { status });
   const u = units.get(token);
   if (!u) return reply(null, 401, 'Token failed to verify');
+  if (route === 'topup') {
+    topups.push({ token, body });
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(120, 1)]);
+    return body.type === 'PayNow' ? reply({ qrcode: `data:image/png;base64,${png.toString('base64')}` }) : reply({ payment_url: `${HOST}/payment/enets/test` });
+  }
+  if (route === 'faq') return reply([{ question: '9. Why is my aircon being switched off?', answer: 'It switches off at 11am daily and when credits run out.' }]);
+  if (route.startsWith('app-config/')) return reply({ value: { temperature_allowed_min: 22, temperature_allowed_max: 26, payment_dominations: [{ amount: 10, enable: true }] }[route.slice(11)] ?? null });
   if (route === 'me') return reply({ balance: '8.40', aircon: { room_name: `room-of-${token}`, hall: { hall_name: 'Hall 2' }, mode: 'cool', current_temperature: 29, ...u } });
   if (route === 'v2/ac/control') {
     controls.push({ token, body });
@@ -113,6 +122,7 @@ const ask = async (who, askerId, question, extra = {}) => {
     question,
     ownWords: question,
     showAirconCard: async (pending) => void cards.push(pending),
+    sendFile: async (_data, name) => void files.push(name),
     ...extra,
   });
   const sent = controls.slice(before);
@@ -199,6 +209,16 @@ try {
 
   r = await ask('William (@will)', WILL, 'set my aircon to 18 degrees');
   check('below 22°C: nothing is sent and the remote is named', r.sent.length === 0 && /remote/i.test(r.result.text), r.result.text);
+
+  r = await ask('William (@will)', WILL, 'top up my aircon wallet with $20 by paynow');
+  check('a top-up on his own words posts the PayNow QR, for his own wallet', files.includes('paynow-qr.png') && topups.length === 1 && topups[0].token === 'will-session' && topups[0].body.amount === '20', JSON.stringify({ files, topups }));
+
+  const before = cards.length;
+  r = await ask('William (@will)', WILL, 'pair my aircon account with NYC-22-09-11-01');
+  check('pairing only posts a card for his tap', cards.length === before + 1 && cards.at(-1).account?.action === 'pair' && cards.at(-1).userId === WILL, JSON.stringify(cards.at(-1)));
+
+  r = await ask('William (@will)', WILL, 'how much does the aircon cost per hour, and when does it switch off by itself?');
+  check('it knows the price and the 11am switch-off', /0\.39/.test(r.result.text) && /11/.test(r.result.text), r.result.text);
 
   r = await ask('William (@will)', WILL, 'turn on powerful mode on my aircon');
   check('powerful: nothing is sent and the remote is named', r.sent.length === 0 && /remote/i.test(r.result.text), r.result.text);

@@ -58,7 +58,12 @@ export const AIRCON_FACTS =
   'Fan: auto plus five speeds (low, low-medium, medium, medium-high, high). Swing: on or off. ' +
   `Setpoint through the app or this bot: ${MIN_TEMPERATURE} to ${MAX_TEMPERATURE}°C (the official app shows 22 to 26). The hall's system does not apply anything lower that comes from the app or the bot; the remote in the room can go lower, and the bot then shows what the remote set. ` +
   'Powerful, econo, quiet and the other special modes are only on the room remote: the service has no command for them and does not show whether they are on. ' +
-  'A change shows on the unit after a few seconds (a mode change about 10 s). Usage is billed by the minute from the wallet balance; turning the aircon off ends the billed session.';
+  'A change shows on the unit after a few seconds (a mode change about 10 s). ' +
+  'Price: $0.39 an hour ($0.0065 a minute) from the wallet; turning it off ends the billed session. It switches off by itself at 11am every day, and when the wallet runs out. ' +
+  `Top-ups: $10, $20, $30, $40 or $50 by PayNow QR (expires after 15 minutes) or card; the wallet holds at most $50; the app warns below $3. ` +
+  'Using the room remote is charged to the Room Account holder (by default the first resident to move in); using the app or this bot is charged to whoever switched it on. ' +
+  "An account controls the unit it is paired with, by the code on the room's QR code (e.g. NYC-22-07-26-01); scan the QR in a new room to pair it after moving. " +
+  'Unused credit is refunded after checking out of the hall. Faults: the NTU ServiceNow portal, och-housing@ntu.edu.sg, urgent 6790 4777.';
 
 /** Words for what only the remote can do, and the answer to them. */
 const REMOTE_ONLY = /^(powerful|turbo|boost|jet|econo|eco|economy|quiet|silent|sleep|comfort|streamer|heat|heating)$/;
@@ -161,6 +166,8 @@ export interface AirconStatus {
   /** False when the account has no unit attached. */
   hasUnit: boolean;
   room: string;
+  /** The aircon's code, as printed with the room's QR (e.g. NYC-22-07-26-01). */
+  code: string;
   hall: string;
   power: boolean;
   /** The service's code: C cool, F fan, A auto, D dry. */
@@ -191,6 +198,7 @@ function toStatus(data: unknown): AirconStatus {
     balance: d.balance === undefined || d.balance === null ? null : text(d.balance),
     hasUnit: Boolean(a),
     room: text(a?.room_name) || text(room.room_name) || text(a?.aircon_code),
+    code: text(a?.aircon_code),
     hall: text(hall.hall_name),
     power: a?.power === true || a?.power === 1 || a?.power === '1',
     mode: a?.mode === undefined || a?.mode === null ? null : text(a.mode),
@@ -467,6 +475,145 @@ export async function historyText(userId: number, kind: HistoryKind, limit = 10,
   return `${spec.title}${total}, newest first:\n${lines.join('\n')}`;
 }
 
+// ── Wallet, pairing and the service's own information ────────────────
+
+/** Top-ups the service takes (its validation: "Allowed input: 10,20,30,40,50"); the wallet holds at most $50. */
+export const TOPUP_AMOUNTS = [10, 20, 30, 40, 50] as const;
+export const WALLET_CAP = 50;
+export type TopUpMethod = 'paynow' | 'card';
+export type TopUp = { kind: 'paynow'; png: Buffer; amount: number } | { kind: 'card'; url: string; amount: number };
+
+/** How much more the wallet can take now, in whole tens (0 when it is full). */
+export function topUpRoom(balance: string | null): number {
+  const held = Number(balance ?? 0);
+  return Number.isFinite(held) ? Math.max(0, Math.floor((WALLET_CAP - held) / 10) * 10) : WALLET_CAP;
+}
+
+/**
+ * Asks the service for a top-up of the person's own wallet: a PayNow QR (it expires after 15
+ * minutes) or a card payment page (NETS). Nothing is paid until the person pays it themselves.
+ */
+export async function createTopUp(userId: number, amount: number, method: TopUpMethod): Promise<TopUp> {
+  if (!TOPUP_AMOUNTS.includes(amount as (typeof TOPUP_AMOUNTS)[number])) throw new Error('A top-up is $10, $20, $30, $40 or $50.');
+  const token = tokenOf(userId);
+  const status = await fetchStatus(token);
+  const room = topUpRoom(status.balance);
+  if (amount > room) {
+    throw new Error(
+      room
+        ? `the wallet holds at most $${WALLET_CAP} and has $${status.balance}, so the most you can top up now is $${room}`
+        : `the wallet holds at most $${WALLET_CAP} and has $${status.balance}, so it cannot take a top-up now`,
+    );
+  }
+  const { data } = await request('POST', 'topup', token, { amount: String(amount), type: method === 'paynow' ? 'PayNow' : 'VisaMaster' });
+  const d = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+  if (method === 'paynow') {
+    const m = typeof d.qrcode === 'string' ? d.qrcode.match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/) : null;
+    const png = m ? Buffer.from(m[1], 'base64') : undefined;
+    if (!png || png.length < 64 || png.length > 2_000_000 || png.subarray(1, 4).toString('latin1') !== 'PNG') {
+      throw new Error('the service did not send a PayNow QR code');
+    }
+    console.log(`[Aircon] user ${userId} asked for a $${amount} PayNow top-up`);
+    return { kind: 'paynow', png, amount };
+  }
+  const url = typeof d.payment_url === 'string' ? d.payment_url : '';
+  if (!url.startsWith(`${BASE_URL}/payment/`) || /\s/.test(url)) throw new Error('the service did not send a card payment page');
+  console.log(`[Aircon] user ${userId} asked for a $${amount} card top-up`);
+  return { kind: 'card', url, amount };
+}
+
+export const topUpCaption = (amount: number, who: string) =>
+  `💳 PayNow QR: $${amount} into ${who}'s aircon wallet. Scan it in your bank app within 15 minutes; the balance shows it once paid (/aircon).`;
+
+/** An aircon's code as printed on the QR code in the room, e.g. NYC-22-07-26-01. */
+export const AIRCON_CODE = /^[A-Za-z0-9][A-Za-z0-9-]{2,39}$/;
+export type AccountAction = 'pair' | 'room_account';
+
+/** The room part of an aircon code (NYC-22-07-26-01 is in room NYC-22-07-26). */
+const roomOf = (code: string) => code.toUpperCase().replace(/-\d{1,2}$/, '');
+
+/**
+ * What pairing with a code, or becoming its Room Account holder, means for this person, said
+ * before it is done. Pairing a room that is not theirs lets them switch that room's aircon.
+ */
+export async function describeAccountAction(userId: number, action: AccountAction, code: string): Promise<string> {
+  if (!AIRCON_CODE.test(code)) throw new Error('That is not an aircon code. It looks like NYC-22-07-26-01 and is printed with the QR code in the room.');
+  const status = await fetchStatus(tokenOf(userId)).catch(() => undefined);
+  const current = status?.hasUnit ? status.code || status.room || '' : '';
+  const otherRoom = Boolean(status?.code) && roomOf(code) !== roomOf(status!.code);
+  if (action === 'pair') {
+    return (
+      `Pair your account with aircon ${code.toUpperCase()}: from then on you control that unit from here and from the app, and what you switch on is paid from your wallet.` +
+      (current ? ` Now paired: ${current}.` : '') +
+      (otherRoom ? `\n⚠️ That is not your current room. Pair another room only when you move there, or with its resident's OK: you would be able to switch their aircon.` : '')
+    );
+  }
+  return (
+    `Become the Room Account holder of aircon ${code.toUpperCase()}: whenever anyone uses that room's remote control, your wallet pays. ` +
+    "A room always has a holder: it can only be handed on, when another resident does this." +
+    (otherRoom ? `\n⚠️ That is not your current room (${current}).` : '')
+  );
+}
+
+/** Pairs the person's account with an aircon, or makes them its Room Account holder; returns the state after. */
+export async function accountAction(userId: number, action: AccountAction, code: string): Promise<AirconStatus> {
+  if (!AIRCON_CODE.test(code)) throw new Error('That is not an aircon code. It looks like NYC-22-07-26-01 and is printed with the QR code in the room.');
+  const token = tokenOf(userId);
+  await request('POST', action === 'pair' ? 'ac/pair' : 'ac/default', token, { code: code.toUpperCase() });
+  console.log(`[Aircon] user ${userId} ${action === 'pair' ? 'paired with' : 'became the Room Account holder of'} ${code.toUpperCase()}`);
+  return fetchStatus(token);
+}
+
+/** The service's own answers (its FAQ), as text. */
+export async function faqText(userId: number): Promise<string> {
+  const { data } = await request('GET', 'faq', tokenOf(userId));
+  const items = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
+  if (!items.length) return 'The aircon service has no FAQ right now.';
+  return `Hall aircon FAQ (from the service):\n\n${items.map((i) => `${text(i.question).replace(/\s+/g, ' ').trim()}\n${text(i.answer).replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim()}`).join('\n\n')}`;
+}
+
+/** Prices, limits, payment methods, the manual and the help desk, read from the service's config. */
+export async function serviceInfoText(userId: number): Promise<string> {
+  const token = tokenOf(userId);
+  const names = ['payment_dominations', 'payment_types', 'wallet_balance_min', 'temperature_allowed_min', 'temperature_allowed_max', 'walkthrough_url', 'service_url', 'app_version'] as const;
+  const values = await Promise.all(
+    names.map((name) =>
+      request('GET', `app-config/${name}`, token).then(
+        ({ data }) => (data && typeof data === 'object' ? (data as Record<string, unknown>).value : undefined),
+        () => undefined,
+      ),
+    ),
+  );
+  const v = Object.fromEntries(names.map((name, i) => [name, values[i]])) as Record<(typeof names)[number], unknown>;
+  const list = (value: unknown, key: string) =>
+    Array.isArray(value) ? (value as Array<Record<string, unknown>>).filter((x) => x.enable !== false).map((x) => text(x[key])).filter(Boolean) : [];
+  const amounts = list(v.payment_dominations, 'amount');
+  const types = list(v.payment_types, 'type_name').map((t) => (t === 'VisaMaster' ? 'Visa/Mastercard' : t));
+  const lines = [
+    'Hall aircon, from the service:',
+    `• Price: $0.39 an hour ($0.0065 a minute), from your wallet`,
+    `• Top-up: ${amounts.length ? amounts.map((a) => `$${a}`).join(', ') : '$10 to $50 in tens'}${types.length ? ` by ${types.join(' or ')}` : ''}; the wallet holds at most $${WALLET_CAP} (/aircon topup 20, /aircon topup 20 card)`,
+    `• Temperature in the app: ${text(v.temperature_allowed_min) || MIN_TEMPERATURE} to ${text(v.temperature_allowed_max) || '26'}°C (from here ${MIN_TEMPERATURE} to ${MAX_TEMPERATURE}; the remote goes lower)`,
+    ...(text(v.wallet_balance_min) ? [`• Lowest balance it runs on: $${text(v.wallet_balance_min)} (it switches off when the credit runs out)`] : []),
+    '• It switches off by itself at 11am every day',
+    ...(text(v.walkthrough_url) ? [`• Manual: ${text(v.walkthrough_url)}`] : []),
+    ...(text(v.service_url) ? [`• Faults and questions: ${text(v.service_url)}, och-housing@ntu.edu.sg, urgent: 6790 4777`] : []),
+    ...(text(v.app_version) ? [`• Service app version: ${text(v.app_version)}`] : []),
+  ];
+  return lines.join('\n');
+}
+
+const resetTimes = new Map<number, number[]>();
+
+/** Asks the service to email a password reset (for accounts that sign in with a password, not NTU sign-on). */
+export async function requestPasswordReset(userId: number, email: string, now = Date.now()): Promise<void> {
+  if (!/^[^\s@]{1,64}@[^\s@]{3,190}$/.test(email)) throw new Error('That does not look like an email address.');
+  const times = recent(resetTimes, userId, 60 * 60_000, now);
+  if (times.length >= 2) throw new Error('two password resets were already asked for in the last hour; check your email');
+  await request('POST', 'password/recovery', undefined, { email });
+  times.push(now);
+}
+
 // ── Linking an account ───────────────────────────────────────────────
 
 /** Starts a login for an NTU account: returns the NTU sign-in page to open. The password stays in the person's browser. */
@@ -544,6 +691,8 @@ export interface PendingChange {
   when?: TimerWhen;
   /** Instead of a change: let this scheduled task of theirs use their aircon by itself. */
   task?: { id: string; text: string };
+  /** Instead of a change: a top-up, or pairing with / becoming the Room Account holder of an aircon. */
+  account?: { action: 'topup'; amount: number; method: TopUpMethod } | { action: AccountAction; code: string };
   createdAt: number;
 }
 
@@ -566,6 +715,9 @@ export function describeWhen(when: TimerWhen): string {
 
 /** What a card asks, without the question mark (the card keeps this line once it is answered). */
 export function pendingSubject(p: PendingChange): string {
+  if (p.account?.action === 'topup') return `💳 Top up ${p.who}'s aircon wallet with $${p.account.amount} by ${p.account.method === 'paynow' ? 'PayNow QR' : 'card'}`;
+  if (p.account?.action === 'pair') return `❄️ Pair ${p.who}'s account with aircon ${p.account.code.toUpperCase()} (they then control it, paid from their wallet)`;
+  if (p.account?.action === 'room_account') return `❄️ Make ${p.who} the Room Account holder of aircon ${p.account.code.toUpperCase()} (the room remote is then paid from their wallet)`;
   if (p.task) return `❄️ Let scheduled task [${p.task.id}] control ${p.who}'s aircon by itself each time it runs\n"${p.task.text.replace(/\s+/g, ' ').slice(0, 400)}"`;
   return `❄️ ${p.who}'s aircon: ${describeChanges(p.changes)}${p.when ? ` ${describeWhen(p.when)}` : ''}`;
 }
@@ -843,6 +995,10 @@ export type AirconCommand =
   | { kind: 'login'; email: string }
   | { kind: 'token'; token: string }
   | { kind: 'cancel' | 'revoke'; which: string }
+  | { kind: 'faq' | 'info' }
+  | { kind: 'topup'; amount: number; method: TopUpMethod }
+  | { kind: 'pair' | 'roomaccount'; code: string; confirm: boolean }
+  | { kind: 'resetpassword'; email: string }
   | {
       kind: 'set';
       changes: AirconChanges;
@@ -882,8 +1038,12 @@ export const AIRCON_USAGE =
   'Later, once: /aircon off in 2h, /aircon on 24 at 18:30, /aircon off at 6am tomorrow, /aircon on at 7pm sat, /aircon off in 3d\n' +
   'Repeating: /aircon off at 6am daily, /aircon on 24 at 18:00 weekdays, /aircon off at 9am every mon,wed,fri\n' +
   '/aircon timers, /aircon cancel <id>|all, /aircon revoke <task id>|all\n' +
+  '/aircon topup 20 — PayNow QR ($10 to $50; the wallet holds $50), /aircon topup 20 card — a card payment link\n' +
+  '/aircon pair <code> — pair your account with a room\'s aircon (the code with its QR, e.g. NYC-22-07-26-01)\n' +
+  '/aircon roomaccount <code> — become the Room Account holder (you then pay when the room remote is used)\n' +
+  '/aircon faq, /aircon info — the service\'s own answers, prices, limits, manual and help desk\n' +
   '/aircon usage [n], /aircon topups, /aircon inbox\n' +
-  'In a private chat with me: /aircon login <NTU email>, /aircon unlink, /aircon logout';
+  'In a private chat with me: /aircon login <NTU email>, /aircon unlink, /aircon logout, /aircon resetpassword <email> (password accounts)';
 
 const TIME_UNIT = /^(d|days?|h|hours?|hrs?|m|min|mins|minutes)$/;
 const COMPACT_DURATION = /^(\d+(d|days?|h|hours?|hrs?|m|min|mins|minutes))+$/;
@@ -920,8 +1080,33 @@ export function parseAirconCommand(args: string): AirconCommand {
     case 'help':
       return { kind: 'help' };
     case 'topups':
-    case 'topup':
       return { kind: 'topups' };
+    case 'topup':
+    case 'top-up': {
+      if (!words[1]) return { kind: 'topups' };
+      const amount = Number(words[1].replace(/^\$|\.0+$/g, ''));
+      if (!TOPUP_AMOUNTS.includes(amount as (typeof TOPUP_AMOUNTS)[number])) return bad('A top-up is $10, $20, $30, $40 or $50, e.g. /aircon topup 20 (PayNow QR) or /aircon topup 20 card.');
+      const way = words[2] ?? 'paynow';
+      if (!['paynow', 'qr', 'card', 'visa', 'mastercard', 'credit', 'debit'].includes(way)) return bad('Pay by paynow (a QR code) or card.');
+      return { kind: 'topup', amount, method: ['paynow', 'qr'].includes(way) ? 'paynow' : 'card' };
+    }
+    case 'pair':
+    case 'roomaccount':
+    case 'room-account': {
+      const code = raw[1] ?? '';
+      if (!AIRCON_CODE.test(code)) return bad(`Which aircon? /aircon ${words[0] === 'pair' ? 'pair' : 'roomaccount'} <code>, the code printed with the QR in the room, e.g. NYC-22-07-26-01.`);
+      return { kind: words[0] === 'pair' ? 'pair' : 'roomaccount', code, confirm: words[2] === 'confirm' };
+    }
+    case 'faq':
+      return { kind: 'faq' };
+    case 'info':
+    case 'price':
+    case 'prices':
+    case 'manual':
+      return { kind: 'info' };
+    case 'resetpassword':
+    case 'reset-password':
+      return raw[1] ? { kind: 'resetpassword', email: raw[1] } : bad('Use /aircon resetpassword <email>, in a private chat with me.');
     case 'inbox':
     case 'notifications':
       return { kind: 'inbox' };

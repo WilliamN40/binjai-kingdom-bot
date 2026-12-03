@@ -3420,7 +3420,11 @@ async function handleGroupCommand(
         await say('I can only tell whose aircon it is when you write as yourself, not anonymously or as a channel.');
         return;
       }
-      await say(await airconReply({ id: msg.from.id, name: senderOf(msg).name }, { chatId, threadId: target.threadId, private: false }, args));
+      const sendPhoto = async (png: Buffer, caption: string) => {
+        const sent = await api.sendPhoto(chatId, new InputFile(png, 'paynow-qr.png'), { caption, ...sendOptions(target, true) });
+        recordBotMessage(ctx.me, sent, `[PayNow QR] ${caption}`, `reply to /aircon by ${senderOf(msg).name}`, recorded.topic);
+      };
+      await say(await airconReply({ id: msg.from.id, name: senderOf(msg).name }, { chatId, threadId: target.threadId, private: false, sendPhoto }, args));
       return;
     }
 

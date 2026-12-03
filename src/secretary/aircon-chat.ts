@@ -18,7 +18,7 @@
  */
 
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import type { Api, Context } from 'grammy';
+import { InputFile, type Api, type Context } from 'grammy';
 import type { Message } from 'grammy/types';
 import { z } from 'zod';
 import { config } from '../config.js';
@@ -32,17 +32,21 @@ import {
   MIN_TEMPERATURE,
   MODES,
   SAML_PREFIX,
+  accountAction,
   addTimer,
   allowTask,
   answerConfirmation,
   applyChanges,
   cancelTimers,
+  createTopUp,
   changesProblem,
+  describeAccountAction,
   describeChanges,
   describePending,
   describeRepeat,
   describeWhen,
   explain,
+  faqText,
   finishLogin,
   formatMinutes,
   hasAircon,
@@ -55,13 +59,17 @@ import {
   parseClock,
   pendingSubject,
   readStatus,
+  requestPasswordReset,
   repeatProblem,
   requestConfirmation,
   resultText,
   revokeTasks,
+  serviceInfoText,
   startLogin,
   statusText,
   takeDueTimers,
+  topUpCaption,
+  TOPUP_AMOUNTS,
   taskProblem,
   unlink,
   whenOf,
@@ -69,6 +77,8 @@ import {
   type AirconTimer,
   type PendingChange,
   type TimerWhen,
+  type TopUp,
+  type TopUpMethod,
 } from './aircon.js';
 import { listSchedules } from './schedule.js';
 import { isOwner, listGroups } from './state.js';
@@ -128,6 +138,16 @@ export interface AirconPlace {
   chatId: number;
   threadId?: number;
   private: boolean;
+  /** Posts a picture (a PayNow QR) where the command was given. */
+  sendPhoto?: (png: Buffer, caption: string) => Promise<void>;
+}
+
+/** Hands a top-up to the person: the QR posted as a picture, or the card payment link. Returns the line to say. */
+async function deliverTopUp(topUp: TopUp, who: string, sendPhoto?: (png: Buffer, caption: string) => Promise<void>): Promise<string> {
+  if (topUp.kind === 'card') return `💳 Pay $${topUp.amount} into ${who}'s aircon wallet by card on this NETS page: ${topUp.url}\nThe balance shows it once paid (/aircon).`;
+  if (!sendPhoto) return 'The PayNow QR could not be posted here. Use /aircon topup with card for a payment link instead.';
+  await sendPhoto(topUp.png, topUpCaption(topUp.amount, who));
+  return `PayNow QR for $${topUp.amount} posted: scan it within 15 minutes.`;
 }
 
 /** Carries out an /aircon command for the person who sent it and returns the reply. */
@@ -161,6 +181,10 @@ export async function airconReply(user: { id: number; name: string }, place: Air
       case 'unlink':
       case 'logout':
         return await unlink(user.id, command.kind === 'logout');
+      case 'resetpassword':
+        if (!place.private) return 'Ask for a password reset in a private chat with me.';
+        await requestPasswordReset(user.id, command.email);
+        return 'If that email has a hall aircon account that signs in with a password, the service has sent it a reset link. (NTU accounts sign in with NTU single sign-on instead: /aircon login <your NTU email>.)';
     }
     if (!hasAircon(user.id)) return HOW_TO_LINK;
     switch (command.kind) {
@@ -172,6 +196,21 @@ export async function airconReply(user: { id: number; name: string }, place: Air
         return await historyText(user.id, 'topups');
       case 'inbox':
         return await historyText(user.id, 'inbox');
+      case 'faq':
+        return await faqText(user.id);
+      case 'info':
+        return await serviceInfoText(user.id);
+      case 'topup':
+        return await deliverTopUp(await createTopUp(user.id, command.amount, command.method), user.name, place.sendPhoto);
+      case 'pair':
+      case 'roomaccount': {
+        const action = command.kind === 'pair' ? 'pair' : 'room_account';
+        if (!command.confirm) {
+          return `${await describeAccountAction(user.id, action, command.code)}\n\nTo go ahead, send: /aircon ${command.kind} ${command.code} confirm`;
+        }
+        const after = await accountAction(user.id, action, command.code);
+        return `✅ ${action === 'pair' ? `Paired with ${command.code.toUpperCase()}` : `You are now the Room Account holder of ${command.code.toUpperCase()}`}.\n${statusText(after)}`;
+      }
       case 'timers': {
         const timers = listTimers(user.id);
         const tasks = allowedTaskLines(user.id);
@@ -243,7 +282,8 @@ export async function handleAirconPrivate(ctx: Context): Promise<boolean> {
 
   const holdsToken = /^token\b/i.test(args!);
   const erased = holdsToken ? await erase() : true;
-  const reply = await airconReply(user, { chatId: msg.chat.id, private: true }, args!);
+  const sendPhoto = async (png: Buffer, caption: string) => void (await ctx.replyWithPhoto(new InputFile(png, 'paynow-qr.png'), { caption }));
+  const reply = await airconReply(user, { chatId: msg.chat.id, private: true, sendPhoto }, args!);
   await say(erased ? reply : `${reply}\n\n⚠️ I could not delete your message with the token: delete it yourself.`);
   return true;
 }
@@ -274,7 +314,15 @@ export async function handleAirconCallback(ctx: Context): Promise<void> {
   }
   await answer('On it…');
   try {
-    if (p.task) {
+    if (p.account?.action === 'topup') {
+      const topUp = await createTopUp(p.userId, p.account.amount, p.account.method);
+      const sendPhoto = async (png: Buffer, caption: string) =>
+        void (await ctx.api.sendPhoto(message.chat.id, new InputFile(png, 'paynow-qr.png'), { caption, ...(p.threadId !== undefined ? { message_thread_id: p.threadId } : {}) }));
+      await show(`✅ ${await deliverTopUp(topUp, p.who, sendPhoto)}`);
+    } else if (p.account) {
+      const after = await accountAction(p.userId, p.account.action, p.account.code);
+      await show(`✅ Done.\n${statusText(after)}`);
+    } else if (p.task) {
       // Exactly the task the card showed: one remade with other words since then gets nothing.
       const task = scheduleOf(p.chatId, p.task.id);
       if (!task || task.text !== p.task.text) return void (await show('Not allowed: that scheduled task has changed or is gone since this card was posted. Ask again.'));
@@ -355,6 +403,8 @@ export interface AirconRun {
   showCard?: (pending: PendingChange) => Promise<void>;
   /** A scheduled task its creator let use their aircon: it acts by itself, with nobody there to tap. */
   allowedTask?: boolean;
+  /** Posts a file in the chat the question came from (the PayNow QR). */
+  sendFile?: (data: Buffer, fileName: string, caption?: string) => Promise<void>;
 }
 
 const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
@@ -380,13 +430,15 @@ export function airconTools(run: AirconRun) {
         "It reaches only the unit of the person who asked this question, by their Telegram id: never offer to check or change someone else's. " +
         AIRCON_FACTS,
       {
-        show: z.enum(['status', 'usage', 'topups', 'inbox', 'timers']).default('status').describe('usage = past sessions and cost, topups = wallet top-ups, inbox = notices from the service, timers = their aircon timers and the scheduled tasks they let use it'),
+        show: z.enum(['status', 'usage', 'topups', 'inbox', 'timers', 'faq', 'info']).default('status').describe('usage = past sessions and cost, topups = past wallet top-ups, inbox = notices from the service, timers = their aircon timers and the scheduled tasks they let use it, faq = the service\'s own FAQ, info = prices, top-up amounts, limits, manual and help desk'),
         limit: z.number().int().min(1).max(30).optional().describe('How many records, for usage/topups/inbox'),
       },
       async ({ show, limit }) => {
         if (!hasAircon(run.userId)) return ok(HOW_TO_LINK);
         try {
           if (show === 'status') return ok(statusText(await readStatus(run.userId)));
+          if (show === 'faq') return ok(await faqText(run.userId));
+          if (show === 'info') return ok(await serviceInfoText(run.userId));
           if (show === 'timers') {
             const lines = [...listTimers(run.userId).map((t) => `timer ${timerLine(t)}`), ...allowedTaskLines(run.userId)];
             return ok(lines.length ? lines.join('\n') : 'No aircon timers and no scheduled tasks with their aircon.');
@@ -456,8 +508,46 @@ export function airconTools(run: AirconRun) {
       },
     ),
   ];
-  // A task that was given the aircon does not hand it on to other tasks.
+  // A task that was given the aircon does not hand it on to other tasks, and does not pay or pair.
   if (run.allowedTask) return tools;
+
+  (tools as unknown[]).push(
+    tool(
+      'aircon_account',
+      "The asker's OWN hall aircon account: top up their wallet (a PayNow QR posted in the chat, or a card payment link; nothing is paid until they pay it themselves), " +
+        "pair their account with an aircon by its code (the code printed with the room's QR, e.g. NYC-22-07-26-01; after moving rooms), or make them the Room Account holder of one (then the room remote is paid from their wallet). " +
+        'Only when the asker asks for it. Pairing and Room Account always post a card for their own tap, and so does a top-up unless their own message asked for it. If it says a card was posted, tell them in one line to tap it.',
+      {
+        action: z.enum(['topup', 'pair', 'room_account']),
+        amount: z.number().int().optional().describe('Top-up in dollars: 10, 20, 30, 40 or 50 (the wallet holds at most 50)'),
+        method: z.enum(['paynow', 'card']).default('paynow').describe('paynow = a QR to scan in their bank app (15 minutes), card = a NETS payment page'),
+        code: z.string().max(40).optional().describe('For pair and room_account: the aircon code'),
+      },
+      async ({ action, amount, method, code }) => {
+        if (!hasAircon(run.userId)) return ok(HOW_TO_LINK);
+        try {
+          if (action === 'topup') {
+            if (!TOPUP_AMOUNTS.includes(amount as never)) return failed('A top-up is 10, 20, 30, 40 or 50 dollars.');
+            const how = method as TopUpMethod;
+            if (direct()) {
+              const sendPhoto = run.sendFile ? (png: Buffer, caption: string) => run.sendFile!(png, 'paynow-qr.png', caption) : undefined;
+              return ok(`${await deliverTopUp(await createTopUp(run.userId, amount!, how), user.name, sendPhoto)} Tell them that in one line; do not repeat the link or describe the QR.`);
+            }
+            if (!run.showCard) return failed(`Not done from here. ${user.name} can send /aircon topup ${amount}${how === 'card' ? ' card' : ''}`);
+            await run.showCard(requestConfirmation({ userId: run.userId, who: user.name, ...place, changes: {}, account: { action: 'topup', amount: amount!, method: how } }));
+            return ok(`Nothing is done yet. A card is posted for ${user.name}'s own tap. Tell them in one short line to tap it.`);
+          }
+          if (!code) return failed('Give the aircon code (printed with the QR in the room, e.g. NYC-22-07-26-01).');
+          const what = await describeAccountAction(run.userId, action, code);
+          if (!run.showCard) return failed(`Not done from here. ${user.name} can send /aircon ${action === 'pair' ? 'pair' : 'roomaccount'} ${code}`);
+          await run.showCard(requestConfirmation({ userId: run.userId, who: user.name, ...place, changes: {}, account: { action, code } }));
+          return ok(`Nothing is done yet. A card is posted for ${user.name}'s own tap. What it means, to tell them in one or two lines: ${what}`);
+        } catch (error) {
+          return failed(explain(error));
+        }
+      },
+    ),
+  );
 
   return [
     ...tools,

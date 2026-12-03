@@ -1567,6 +1567,7 @@ function secretaryTools(params: AskParams) {
         followsAircon: params.scheduled ? undefined : params.followsAircon,
         joinedByOthers: () => params.steer?.joinedByOthers === true,
         showCard: params.showAirconCard,
+        sendFile: params.sendFile,
         allowedTask: params.scheduled === true,
       }) as never[]),
     );
