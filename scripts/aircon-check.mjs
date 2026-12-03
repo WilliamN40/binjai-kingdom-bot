@@ -18,6 +18,8 @@ if (process.env.SECRETARY_AIRCON !== 'true') throw new Error('Run this with SECR
 fs.rmSync(dataDir, { recursive: true, force: true });
 fs.mkdirSync(dataDir, { recursive: true });
 
+// The built bot. In the container that is /app/dist; elsewhere pass BOT_DIST (a file:// URL of dist).
+const DIST = process.env.BOT_DIST ?? '/app/dist';
 const HOST = 'https://apintu-prod.daikinpayu.com';
 const realFetch = globalThis.fetch;
 
@@ -68,12 +70,12 @@ fs.writeFileSync(
   JSON.stringify({ ownerIds: [WILL], groups: { '-1': { chatId: -1, title: 'placeholder', enabled: false, enabledAt: new Date().toISOString(), enabledBy: 0, sandboxUid: 29900 } } }),
 );
 
-const { askSecretary } = await import('/app/dist/secretary/agent.js');
-const state = await import('/app/dist/secretary/state.js');
-const transcript = await import('/app/dist/secretary/transcript.js');
-const sandbox = await import('/app/dist/secretary/sandbox.js');
-const personal = await import('/app/dist/secretary/personal.js');
-const aircon = await import('/app/dist/secretary/aircon.js');
+const { askSecretary } = await import(DIST + '/secretary/agent.js');
+const state = await import(DIST + '/secretary/state.js');
+const transcript = await import(DIST + '/secretary/transcript.js');
+const sandbox = await import(DIST + '/secretary/sandbox.js');
+const personal = await import(DIST + '/secretary/personal.js');
+const aircon = await import(DIST + '/secretary/aircon.js');
 aircon.timing.settleMs = 200;
 aircon.timing.gapMs = 50;
 
