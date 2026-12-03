@@ -77,7 +77,7 @@ const belowFloor = (temperature: number) =>
  * Waits that tests shorten. A change takes a few seconds to show (a mode change about 10 s), and
  * one sent before the previous has shown can be lost, so each step waits for the unit to show it.
  */
-export const timing = { pollMs: 3000, confirmMs: 25_000, requestMs: 20_000 };
+export const timing = { pollMs: 3000, confirmMs: 25_000, requestMs: 20_000, cardWaitMs: 90_000 };
 
 export class AirconError extends Error {
   constructor(
@@ -699,14 +699,48 @@ export interface PendingChange {
 const CONFIRM_TTL_MS = 10 * 60_000;
 const pendingChanges = new Map<string, PendingChange>();
 
+/**
+ * What became of each card, for the run that posted it. People often tap while the run is still
+ * working (seen 4 Dec: a pairing was done but the answer, written after, still said it was not),
+ * so the run waits a little for the tap and reports the outcome instead of "tap the card".
+ */
+const cardOutcomes = new Map<string, { settle: (text: string) => void; outcome: Promise<string> }>();
+
+function forgetCard(id: string): void {
+  pendingChanges.delete(id);
+  cardOutcomes.delete(id);
+}
+
 export function requestConfirmation(input: Omit<PendingChange, 'id' | 'createdAt'>, now = Date.now()): PendingChange {
-  for (const [id, p] of pendingChanges) if (now - p.createdAt > CONFIRM_TTL_MS) pendingChanges.delete(id);
+  for (const [id, p] of pendingChanges) if (now - p.createdAt > CONFIRM_TTL_MS) forgetCard(id);
   // A person never has more than a few cards open: the oldest gives way.
   const mine = [...pendingChanges.values()].filter((p) => p.userId === input.userId).sort((a, b) => a.createdAt - b.createdAt);
-  while (mine.length >= 3) pendingChanges.delete(mine.shift()!.id);
+  while (mine.length >= 3) forgetCard(mine.shift()!.id);
   const pending: PendingChange = { ...input, id: randomBytes(8).toString('hex'), createdAt: now };
   pendingChanges.set(pending.id, pending);
+  let settle!: (text: string) => void;
+  const outcome = new Promise<string>((resolve) => (settle = resolve));
+  cardOutcomes.set(pending.id, { settle, outcome });
   return pending;
+}
+
+/** The card's outcome (what it shows once answered and carried out), or undefined if it is not answered within `waitMs`. */
+export async function cardOutcome(id: string, waitMs = timing.cardWaitMs): Promise<string | undefined> {
+  const entry = cardOutcomes.get(id);
+  if (!entry) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>((resolve) => (timer = setTimeout(() => resolve(undefined), waitMs)));
+  try {
+    return await Promise.race([entry.outcome, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Records what a card ended in, for a run that may be waiting on it. */
+export function settleCard(id: string, text: string): void {
+  cardOutcomes.get(id)?.settle(text);
+  cardOutcomes.delete(id);
 }
 
 export function describeWhen(when: TimerWhen): string {

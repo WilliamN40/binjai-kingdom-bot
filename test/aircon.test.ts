@@ -20,6 +20,7 @@ const { RunTrace } = await import('../src/secretary/run-trace.js');
 
 aircon.timing.pollMs = 0;
 aircon.timing.confirmMs = 0;
+aircon.timing.cardWaitMs = 0;
 
 const ALICE = 1001;
 const BOB = 1002;
@@ -720,4 +721,39 @@ test('the service\'s own FAQ and information, and a password reset only in priva
   assert.match(tools[0].description, /\$0\.39 an hour/);
   assert.match(tools[0].description, /11am every day/);
   assert.match(tools[0].description, /Room Account holder/);
+});
+
+test('a card answered while the run waits: the run is told what happened, not "tap it"', async () => {
+  aircon.timing.cardWaitMs = 2000;
+  try {
+    // Alice taps at once, as people do while the answer is still being written.
+    const tapping = toolsFor({ userId: ALICE, ownWords: 'pair me with my new room' });
+    const realShow = tapping.cards;
+    const t = chat.airconTools({
+      userId: ALICE,
+      who: 'Alice Tan (@alice)',
+      chatId: group.chatId,
+      ownWords: 'pair me with my new room',
+      joinedByOthers: () => false,
+      showCard: async (pending) => {
+        realShow.push(pending);
+        setTimeout(() => {
+          assert.equal(aircon.answerConfirmation(pending.id, ALICE).kind, 'ok');
+          aircon.settleCard(pending.id, '✅ Paired with NYC-22-07-26-01.');
+        }, 50);
+      },
+    });
+    const tool = t.find((x) => x.name === 'aircon_account')!;
+    const result = (await tool.handler({ action: 'pair', code: 'NYC-22-07-26-01', method: 'paynow' } as never, {})) as { content: Array<{ text: string }> };
+    assert.match(result.content[0].text, /answered the card\. It now shows this, which is the current state/);
+    assert.match(result.content[0].text, /✅ Paired with NYC-22-07-26-01/);
+    assert.doesNotMatch(result.content[0].text, /Nothing is done yet/);
+
+    // Not tapped in time: the run says to tap it.
+    aircon.timing.cardWaitMs = 30;
+    const slow = toolsFor({ userId: ALICE, ownWords: 'pair me' });
+    assert.match((await slow.call('aircon_account', { action: 'pair', code: 'NYC-22-07-26-01', method: 'paynow' })).text, /Nothing is done yet/);
+  } finally {
+    aircon.timing.cardWaitMs = 0;
+  }
 });
