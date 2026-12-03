@@ -145,8 +145,20 @@ export interface AirconPlace {
 }
 
 /** Hands a top-up to the person: the QR posted as a picture, or the card payment link. Returns the line to say. */
-async function deliverTopUp(topUp: TopUp, who: string, sendPhoto?: (png: Buffer, caption: string) => Promise<void>): Promise<string> {
-  if (topUp.kind === 'card') return `💳 Pay $${topUp.amount} into ${who}'s aircon wallet by card on this NETS page: ${topUp.url}\nThe balance shows it once paid (/aircon).`;
+async function deliverTopUp(
+  topUp: TopUp,
+  who: string,
+  sendPhoto?: (png: Buffer, caption: string) => Promise<void>,
+  /** Posts the card payment link as a message of its own (the assistant's runs; a command's reply carries it anyway). */
+  postText?: (text: string) => Promise<void>,
+): Promise<string> {
+  if (topUp.kind === 'card') {
+    const link = `💳 Pay $${topUp.amount} into ${who}'s aircon wallet by card on this NETS page: ${topUp.url}\nThe balance shows it once paid (/aircon).`;
+    if (!postText) return link;
+    // Seen 4 Dec: the link went only to the model, which then said it was "posted above".
+    await postText(link);
+    return `Card payment link for $${topUp.amount} posted.`;
+  }
   if (!sendPhoto) return 'The PayNow QR could not be posted here. Use /aircon topup with card for a payment link instead.';
   await sendPhoto(topUp.png, topUpCaption(topUp.amount, who));
   return `PayNow QR for $${topUp.amount} posted: scan it within 15 minutes.`;
@@ -431,6 +443,8 @@ export interface AirconRun {
   allowedTask?: boolean;
   /** Posts a file in the chat the question came from (the PayNow QR). */
   sendFile?: (data: Buffer, fileName: string, caption?: string) => Promise<void>;
+  /** Posts a message in the chat the question came from (the card payment link). */
+  postText?: (text: string) => Promise<void>;
 }
 
 const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
@@ -558,7 +572,12 @@ export function airconTools(run: AirconRun) {
             const how = method as TopUpMethod;
             if (direct()) {
               const sendPhoto = run.sendFile ? (png: Buffer, caption: string) => run.sendFile!(png, 'paynow-qr.png', caption) : undefined;
-              return ok(`${await deliverTopUp(await createTopUp(run.userId, amount!, how), user.name, sendPhoto)} Tell them that in one line; do not repeat the link or describe the QR.`);
+              const said = await deliverTopUp(await createTopUp(run.userId, amount!, how), user.name, sendPhoto, run.postText);
+              return ok(
+                said.startsWith('💳')
+                  ? `This could not be posted by itself, so put this payment link in your answer exactly as it is:\n${said}`
+                  : `${said} It is already in the chat: say so in one line; do not repeat the link or describe the QR.`,
+              );
             }
             if (!run.showCard) return failed(`Not done from here. ${user.name} can send /aircon topup ${amount}${how === 'card' ? ' card' : ''}`);
             return await cardThenWait(

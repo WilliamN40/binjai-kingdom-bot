@@ -757,3 +757,16 @@ test('a card answered while the run waits: the run is told what happened, not "t
     aircon.timing.cardWaitMs = 0;
   }
 });
+
+test('a card top-up asked in words posts the payment link itself (the model never has to)', async () => {
+  const posted: string[] = [];
+  const own = toolsFor({ userId: ALICE, ownWords: 'top up my aircon with card', postText: async (text: string) => void posted.push(text) });
+  const result = await own.call('aircon_account', { action: 'topup', amount: 10, method: 'card' });
+  assert.equal(posted.length, 1);
+  assert.match(posted[0], /by card on this NETS page: https:\/\/apintu-prod\.daikinpayu\.com\/payment\/enets\/abc123/);
+  assert.match(result.text, /Card payment link for \$10 posted\. It is already in the chat/);
+
+  // Where nothing can be posted, the model is told to put the link in its answer as it is.
+  const quiet = toolsFor({ userId: ALICE, ownWords: 'top up my aircon with card' });
+  assert.match((await quiet.call('aircon_account', { action: 'topup', amount: 10, method: 'card' })).text, /put this payment link in your answer exactly as it is:\n.*https:\/\/apintu-prod/s);
+});

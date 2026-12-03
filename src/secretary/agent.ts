@@ -1568,6 +1568,9 @@ function secretaryTools(params: AskParams) {
         joinedByOthers: () => params.steer?.joinedByOthers === true,
         showCard: params.showAirconCard,
         sendFile: params.sendFile,
+        postText: params.telegramCall
+          ? async (text: string) => void (await params.telegramCall!('sendMessage', { text, link_preview_options: { is_disabled: true } }))
+          : undefined,
         allowedTask: params.scheduled === true,
       }) as never[]),
     );
