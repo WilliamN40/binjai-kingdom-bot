@@ -454,6 +454,9 @@ export function describeSettings(group: GroupState): string {
           `Bot-free topics: ${group.quietTopics.map(topic).join(', ')} (the bot posts nothing there; questions asked there are answered in ${group.quietAnswerTopic === undefined ? 'their own topic, because no answer topic is set' : topic(group.quietAnswerTopic)}, and telegram-tool posts aimed there are moved there too; deletions still work)`,
         ]
       : []),
+    ...(group.callTopic !== undefined
+      ? [`Phone calls: transcripts, voicemails and their follow-ups go to ${topic(group.callTopic)}`]
+      : []),
     `Model: ${describeModelSetting(group)}`,
     `Effort: ${group.effort ?? `default (${config.SECRETARY_EFFORT})`}`,
     `House rules: ${group.houseRules?.trim() ? group.houseRules.trim() : 'none'}`,
@@ -670,13 +673,18 @@ function secretaryTools(params: AskParams) {
           .max(100)
           .optional()
           .describe('Topic that receives the answers to questions asked in a bot-free topic: a topic name, or "here".'),
+        call_topic: z
+          .string()
+          .max(100)
+          .optional()
+          .describe('Topic that receives phone-call transcripts, voicemails and the follow-ups after them: a topic name, "here", or "off" for the answer topic.'),
         house_rules: z
           .string()
           .max(3000)
           .optional()
           .describe('The complete new house rules for every answer (replaces the old ones; keep what should stay). Empty string clears them.'),
       },
-      async ({ answer_topic, quiet_topics, quiet_answer_topic, model, effort, house_rules, min_repeat_seconds, task_min_repeat_minutes, silent_hours }) => {
+      async ({ answer_topic, quiet_topics, quiet_answer_topic, call_topic, model, effort, house_rules, min_repeat_seconds, task_min_repeat_minutes, silent_hours }) => {
         if (!canManage(group, params.askerId)) {
           return failed("Only the bot's owner or a manager of this group can change its settings. Tell the person that, and who those are (see <settings>).");
         }
@@ -713,6 +721,15 @@ function secretaryTools(params: AskParams) {
             const id = topicIdOf(quiet_answer_topic);
             if (id === undefined) return failed(`There is no topic called "${quiet_answer_topic}". Known topics: General, ${listTopicNames(chatId).join(', ')}.`);
             change.quietAnswerTopic = id;
+          }
+        }
+        if (call_topic !== undefined) {
+          if (['off', 'none', ''].includes(call_topic.trim().toLowerCase())) change.callTopic = null;
+          else {
+            const id = topicIdOf(call_topic);
+            if (id === undefined) return failed(`There is no topic called "${call_topic}". Known topics: General, ${listTopicNames(chatId).join(', ')}.`);
+            if (!group.isForum) return failed('This group has no topics.');
+            change.callTopic = id;
           }
         }
         const quietAfter = change.quietTopics === null ? [] : (change.quietTopics ?? group.quietTopics ?? []);
