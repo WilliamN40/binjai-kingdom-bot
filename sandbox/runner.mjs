@@ -552,6 +552,8 @@ const workbenchName = (group) => `binjai-wb-${group.replace(/\D/g, '')}`;
 // Not binjai-wb-: the deploy script waits for programs in those, and the worker never ends.
 const jobsName = (group) => `binjai-jobs-${group.replace(/\D/g, '')}`;
 const jobsEnabled = () => Number(WB_JOBS_CPUS) > 0;
+/** The jobs machine's limits as one label, so a changed setting rebuilds it (between jobs). */
+const JOBS_LIMITS = `${WB_JOBS_CPUS}/${WB_JOBS_MEMORY}/${WB_JOBS_CPU_SHARES}`;
 
 function workbenchEnv(request) {
   return commandEnv(request, { work: '/work', record: '/record', pathVar: WB_PATH });
@@ -678,6 +680,7 @@ async function inspectWorkbench(name) {
     imageId: info.Image,
     created: info.Created,
     startedAt: info.State?.StartedAt,
+    labels: info.Config?.Labels ?? {},
   };
 }
 
@@ -739,6 +742,7 @@ async function createJobsMachine(group, name) {
     '--pids-limit', WB_PIDS,
     '--restart', 'unless-stopped',
     '--label', `binjaibot.jobs=${group}`,
+    '--label', `binjaibot.jobs-limits=${JOBS_LIMITS}`,
     '--env', `TZ=${TZ}`,
     '--env', 'HOME=/work',
     '--env', `PATH=${WB_PATH}`,
@@ -760,14 +764,15 @@ async function jobsBusy(name) {
 }
 
 /**
- * Keeps the group's jobs machine up, on the current image (rebuilt only between jobs) and
+ * Keeps the group's jobs machine up, on the current image and limits (rebuilt only between jobs) and
  * isolated. Its failures never fail the workbench: jobq then runs jobs on the workbench, as before.
  */
 async function ensureJobsMachine(group, imageId) {
   const name = jobsName(group);
   let info = await inspectWorkbench(name);
-  if (info && info.imageId !== imageId && !(info.running && (await jobsBusy(name)))) {
-    console.log(`[sandbox] ${name}: new workbench image, recreating`);
+  const stale = info && (info.imageId !== imageId ? 'new workbench image' : info.labels['binjaibot.jobs-limits'] !== JOBS_LIMITS ? 'new CPU/memory settings' : '');
+  if (stale && !(info.running && (await jobsBusy(name)))) {
+    console.log(`[sandbox] ${name}: ${stale}, recreating`);
     await dockerOk(['rm', '-f', name]);
     info = null;
   }

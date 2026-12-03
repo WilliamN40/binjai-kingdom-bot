@@ -68,6 +68,7 @@ import { jobGate, serverLoad, SoftSemaphore, type JobLimits } from './capacity.j
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { busyPrivateChats } from '../claude/request-queue.js';
 import { clearSandbox, readSandboxFile, runInSandbox, sandboxEnabled, sandboxMachineAction, uploadToSandbox } from './sandbox.js';
+import { askQwen, parseQwen } from './qwen.js';
 import { formatUsage, logUsage, usageOfFailure, usageOfRun, type UsageBase } from './usage.js';
 import { RunTrace } from './run-trace.js';
 import { forgetSecrets, listSecrets, migrateSecrets, removeSecret, setSecret } from './secrets.js';
@@ -207,6 +208,7 @@ export const GROUP_COMMANDS = [
   { command: 'callok', description: 'Owner: who may OK phone_talk call cards (/callok managers|members)' },
   { command: 'version', description: 'Which version of the bot is running' },
   { command: 'machine', description: "Status of this group's own machine; /machine reset rebuilds it" },
+  { command: 'qwen', description: 'Owner/managers: ask the local Qwen model directly, not Claude (/qwen [think] <question>)' },
   { command: 'secret', description: 'List secrets, or add a key: /secret NAME value (owner/managers; best in DM)' },
   { command: 'status', description: 'Show what the secretary is recording' },
   { command: 'help', description: 'How to use the secretary' },
@@ -1171,6 +1173,8 @@ function noteAnswerOutcome(api: Api, ok: boolean, reason = ''): void {
 
 /** Answers and scheduled tasks currently running; shutdown waits for this to reach zero. */
 let inFlight = 0;
+/** Groups with a /qwen run going (one at a time per group). */
+const qwenBusy = new Set<number>();
 
 export function answersInFlight(): number {
   return inFlight;
@@ -2915,6 +2919,51 @@ async function handleGroupCommand(
       else managers.delete(member.id);
       updateGroupSettings(chatId, { managers: [...managers] });
       await say(`${member.name} is ${verb.toLowerCase() === 'add' ? 'now a manager' : 'no longer a manager'} of this group.`);
+      return;
+    }
+
+    case 'qwen': {
+      if (!canManage(group, msg.from?.id)) {
+        await say("Only the bot's owner or a manager can use /qwen.");
+        return;
+      }
+      const replied = msg.reply_to_message && !msg.reply_to_message.forum_topic_created ? msg.reply_to_message : undefined;
+      const request = parseQwen(args, replied ? (replied.text ?? replied.caption ?? '') : undefined);
+      if (!request) {
+        await say(
+          '/qwen <question> asks the local Qwen model (Qwen3.5-9B on this server) directly, not Claude. ' +
+            'Reply to a message with /qwen <instruction> to include that message. /qwen think <question> lets it reason first (much slower). ' +
+            'It runs on the server CPU, so an answer takes 1–4 minutes.',
+        );
+        return;
+      }
+      if (!sandboxEnabled() || config.SANDBOX_BACKEND !== 'workbench') {
+        await say("/qwen runs on this group's own machine, and this group has none.");
+        return;
+      }
+      if (qwenBusy.has(chatId)) {
+        await say('Local Qwen is still on the previous /qwen. Ask again once it has answered.');
+        return;
+      }
+      qwenBusy.add(chatId);
+      // Runs in the background: updates for this chat are handled in order, so waiting here would hold up the group.
+      // It counts as an answer in progress, so a deploy waits for it.
+      inFlight++;
+      const asker = senderOf(msg);
+      void (async () => {
+        try {
+          await say(`🧠 Local Qwen is on it (runs on the server CPU: about 1–4 minutes${request.think ? ', longer while it thinks' : ''}).`);
+          const answer = await askQwen(chatId, sandboxUidFor(chatId), request, asker.username ?? asker.name);
+          await say(`🧠 Qwen (local model, not Claude):
+
+${answer}`);
+        } catch (error) {
+          await say(`Local Qwen could not run: ${(error as Error).message}`).catch(() => undefined);
+        } finally {
+          qwenBusy.delete(chatId);
+          inFlight--;
+        }
+      })();
       return;
     }
 
