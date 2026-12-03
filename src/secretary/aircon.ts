@@ -3,7 +3,8 @@
  *
  * Talks to the same HTTPS API as the official hall aircon app, the way the unofficial
  * hall-aircon CLI does (https://github.com/dalzyu/hall-aircon-cli, MIT): GET me for the state,
- * POST v2/ac/control for one change at a time. Nothing here is guessed beyond what that CLI does.
+ * POST v2/ac/control for changes. What the service accepts (modes, fan speeds, the setpoint range)
+ * was read from its own validation messages and config and tested on a real unit (AIRCON_FACTS).
  *
  * Whose aircon it is comes from one place only: the Telegram user id of the person acting. Their
  * session token is a personal account (personal.ts), so it never reaches a group's machine, a
@@ -31,8 +32,47 @@ export const FAN_LEVELS = ['A', 'L', 'LM', 'M', 'MH', 'H'] as const;
 export type FanLevel = (typeof FAN_LEVELS)[number];
 const FAN_NAMES: Record<FanLevel, string> = { A: 'Auto', L: 'Low', LM: 'Low-Medium', M: 'Medium', MH: 'Medium-High', H: 'High' };
 
-/** Waits that tests shorten. A command takes a few seconds to reach the unit. */
-export const timing = { settleMs: 3000, gapMs: 1000, requestMs: 20_000 };
+/** The modes the service accepts (its own list, from its validation message, 4 Dec 2026). There is no heat. */
+export const MODES = ['cool', 'fan', 'auto', 'dry'] as const;
+export type AirconMode = (typeof MODES)[number];
+const MODE_CODES: Record<AirconMode, string> = { cool: 'C', fan: 'F', auto: 'A', dry: 'D' };
+const MODE_NAMES: Record<string, string> = { C: 'Cool', F: 'Fan only', A: 'Auto', D: 'Dry', H: 'Heat' };
+export const modeName = (code: string | null): string => (code === null ? 'not reported' : (MODE_NAMES[code] ?? code));
+
+/**
+ * Lowest setpoint the hall's system applies when it comes from the app or this bot (its config
+ * says temperature_allowed_min 22, and 18 or 16 sent through it were accepted but never applied;
+ * tested 4 Dec 2026). The remote in the room is not held to it.
+ */
+export const MIN_TEMPERATURE = 22;
+export const MAX_TEMPERATURE = 30;
+
+/**
+ * What is known about these units and this service, tested on a real unit (4 Dec 2026). The
+ * assistant's aircon tools carry it, so questions about the aircon get right answers.
+ */
+export const AIRCON_FACTS =
+  'Facts about the NTU hall aircon (tested on a real unit): ' +
+  'Modes: cool, fan (fan only), auto and dry (dehumidify); there is no heat. ' +
+  'Each mode keeps its own setpoint, fan and swing: switching mode can change those too, and switching back brings them back (on the tested unit, dry mode came back at 20°C, fan auto, swing off, so a setpoint below 22 right after a mode change is that mode\'s own, not the remote). ' +
+  'Fan: auto plus five speeds (low, low-medium, medium, medium-high, high). Swing: on or off. ' +
+  `Setpoint through the app or this bot: ${MIN_TEMPERATURE} to ${MAX_TEMPERATURE}°C (the official app shows 22 to 26). The hall's system does not apply anything lower that comes from the app or the bot; the remote in the room can go lower, and the bot then shows what the remote set. ` +
+  'Powerful, econo, quiet and the other special modes are only on the room remote: the service has no command for them and does not show whether they are on. ' +
+  'A change shows on the unit after a few seconds (a mode change about 10 s). Usage is billed by the minute from the wallet balance; turning the aircon off ends the billed session.';
+
+/** Words for what only the remote can do, and the answer to them. */
+const REMOTE_ONLY = /^(powerful|turbo|boost|jet|econo|eco|economy|quiet|silent|sleep|comfort|streamer|heat|heating)$/;
+const REMOTE_ONLY_ANSWER =
+  'Only the remote in your room can do that: the hall\'s system has no command for powerful, econo, quiet or heat, and does not show them. ' +
+  'From here: power, mode (cool, fan, auto, dry), temperature, fan speed and swing.';
+const belowFloor = (temperature: number) =>
+  `${temperature}°C is below what the hall's system takes from the app or from me (${MIN_TEMPERATURE} to ${MAX_TEMPERATURE}°C). The remote in your room can go lower.`;
+
+/**
+ * Waits that tests shorten. A change takes a few seconds to show (a mode change about 10 s), and
+ * one sent before the previous has shown can be lost, so each step waits for the unit to show it.
+ */
+export const timing = { pollMs: 3000, confirmMs: 25_000, requestMs: 20_000 };
 
 export class AirconError extends Error {
   constructor(
@@ -72,7 +112,9 @@ async function request(method: 'GET' | 'POST', route: string, token?: string, bo
   }
   const envelope = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
   const meta = envelope?.meta && typeof envelope.meta === 'object' ? (envelope.meta as Record<string, unknown>) : {};
-  const said = typeof meta.message === 'string' ? meta.message.slice(0, 200) : '';
+  // A validation error names what was wrong ("Only accept string, [C: Cool, ...]").
+  const issues = Array.isArray(meta.issues) ? (meta.issues as Array<Record<string, unknown>>).map((i) => text(i.msg)).filter(Boolean).join('; ') : '';
+  const said = [typeof meta.message === 'string' ? meta.message : '', issues].filter(Boolean).join(': ').slice(0, 300);
   if (!response.ok) throw new AirconError(response.status, said || `the aircon service answered HTTP ${response.status}`);
   if (!envelope) throw new AirconError(0, 'the aircon service sent something unreadable');
   const status = typeof meta.status === 'number' ? meta.status : 200;
@@ -121,6 +163,7 @@ export interface AirconStatus {
   room: string;
   hall: string;
   power: boolean;
+  /** The service's code: C cool, F fan, A auto, D dry. */
   mode: string | null;
   setpoint: number | null;
   roomTemperature: number | null;
@@ -142,11 +185,12 @@ function toStatus(data: unknown): AirconStatus {
   const d = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
   const a = (d.aircon && typeof d.aircon === 'object' ? d.aircon : undefined) as Record<string, unknown> | undefined;
   const hall = (a?.hall && typeof a.hall === 'object' ? a.hall : {}) as Record<string, unknown>;
+  const room = (a?.room && typeof a.room === 'object' ? a.room : {}) as Record<string, unknown>;
   const flap = a?.flap;
   return {
     balance: d.balance === undefined || d.balance === null ? null : text(d.balance),
     hasUnit: Boolean(a),
-    room: text(a?.room_name) || text(a?.aircon_code),
+    room: text(a?.room_name) || text(room.room_name) || text(a?.aircon_code),
     hall: text(hall.hall_name),
     power: a?.power === true || a?.power === 1 || a?.power === '1',
     mode: a?.mode === undefined || a?.mode === null ? null : text(a.mode),
@@ -173,12 +217,12 @@ export function statusLines(s: AirconStatus): string {
   if (!s.hasUnit) return `• No aircon unit is attached to this account.\n• Balance: SGD ${s.balance ?? '?'}`;
   const lines = [
     `• Power: ${s.power ? 'ON' : 'OFF'}`,
+    ...(s.mode ? [`• Mode: ${modeName(s.mode)}`] : []),
     `• Setpoint: ${s.setpoint === null ? '?' : `${s.setpoint}°C`}`,
     `• Room temperature: ${s.roomTemperature === null ? '?' : `${s.roomTemperature}°C`}`,
     `• Fan: ${fanName(s.fan)}`,
     `• Swing: ${s.swing ?? 'not reported'}`,
   ];
-  if (s.mode) lines.push(`• Mode: ${s.mode}`);
   if (!s.online) lines.push('• The unit is OFFLINE (not reachable right now)');
   if (s.maintenance) lines.push('• The unit is in maintenance mode');
   lines.push(`• Balance: SGD ${s.balance ?? '?'}`);
@@ -194,23 +238,24 @@ export function statusText(s: AirconStatus): string {
 
 export interface AirconChanges {
   power?: 'on' | 'off';
-  /** Whole degrees Celsius, 16 to 30. */
+  mode?: AirconMode;
+  /** Whole degrees Celsius, MIN_TEMPERATURE to MAX_TEMPERATURE. */
   temperature?: number;
   fan?: FanLevel;
   swing?: 'on' | 'off';
 }
 
-export const MIN_TEMPERATURE = 16;
-export const MAX_TEMPERATURE = 30;
-
 /** Why these changes cannot be asked for at all, or undefined. */
 export function changesProblem(changes: AirconChanges): string | undefined {
-  if (changes.power === undefined && changes.temperature === undefined && changes.fan === undefined && changes.swing === undefined) {
+  if (changes.power === undefined && changes.mode === undefined && changes.temperature === undefined && changes.fan === undefined && changes.swing === undefined) {
     return 'Nothing to change was given.';
   }
   if (changes.power !== undefined && changes.power !== 'on' && changes.power !== 'off') return 'Power is on or off.';
-  if (changes.temperature !== undefined && (!Number.isInteger(changes.temperature) || changes.temperature < MIN_TEMPERATURE || changes.temperature > MAX_TEMPERATURE)) {
-    return `The temperature must be a whole number from ${MIN_TEMPERATURE} to ${MAX_TEMPERATURE}°C.`;
+  if (changes.mode !== undefined && !MODES.includes(changes.mode)) return `The mode is one of ${MODES.join(', ')} (there is no heat).`;
+  if (changes.temperature !== undefined) {
+    if (!Number.isInteger(changes.temperature)) return 'The temperature is a whole number of degrees.';
+    if (changes.temperature < MIN_TEMPERATURE) return belowFloor(changes.temperature);
+    if (changes.temperature > MAX_TEMPERATURE) return `The highest setpoint is ${MAX_TEMPERATURE}°C.`;
   }
   if (changes.fan !== undefined && !FAN_LEVELS.includes(changes.fan)) return `The fan speed is one of ${FAN_LEVELS.join(', ')}.`;
   if (changes.swing !== undefined && changes.swing !== 'on' && changes.swing !== 'off') return 'Swing is on or off.';
@@ -220,6 +265,7 @@ export function changesProblem(changes: AirconChanges): string | undefined {
 export function describeChanges(changes: AirconChanges): string {
   const parts: string[] = [];
   if (changes.power === 'on') parts.push('turn ON');
+  if (changes.mode !== undefined) parts.push(`${modeName(MODE_CODES[changes.mode])} mode`);
   if (changes.temperature !== undefined) parts.push(`set ${changes.temperature}°C`);
   if (changes.fan !== undefined) parts.push(`fan ${FAN_NAMES[changes.fan]}`);
   if (changes.swing !== undefined) parts.push(`swing ${changes.swing}`);
@@ -252,10 +298,24 @@ export interface ChangeResult {
   status: AirconStatus;
 }
 
+/** Reads the unit until it shows what was sent (or the wait is over); undefined if it could not be read at all. */
+async function waitUntil(token: string, shown: (s: AirconStatus) => boolean): Promise<AirconStatus | undefined> {
+  const deadline = Date.now() + timing.confirmMs;
+  let last: AirconStatus | undefined;
+  do {
+    await sleep(timing.pollMs);
+    last = (await fetchStatus(token).catch(() => undefined)) ?? last;
+    if (last && shown(last)) return last;
+  } while (Date.now() < deadline);
+  return last;
+}
+
 /**
  * Carries out changes on the person's own unit: looks first (online, not in maintenance, the
- * unit supports it), sends only what differs, one command at a time, then looks again.
- * `via` is for the log only.
+ * unit supports it), sends only what differs, and reads it back. Power on goes first and power
+ * off last; a mode change goes alone before the rest, because each mode brings back its own
+ * setpoint, fan and swing; setpoint, fan and swing then go together. Each step waits until the
+ * unit shows it, since a command sent too soon after another can be lost. `via` is for the log.
  */
 export async function applyChanges(userId: number, changes: AirconChanges, via: string, now = Date.now()): Promise<ChangeResult> {
   const problem = changesProblem(changes);
@@ -268,55 +328,94 @@ export async function applyChanges(userId: number, changes: AirconChanges, via: 
   if (changes.fan !== undefined && before.fan === null) throw new Error('your unit does not report a fan speed, so it cannot be set from here');
   if (changes.swing !== undefined && before.swing === null) throw new Error('your unit does not report a swing position, so it cannot be set from here');
 
-  const steps: Array<{ body: Record<string, string>; label: string; power?: boolean }> = [];
-  const already: string[] = [];
-  const consider = (same: boolean, label: string, body: Record<string, string>, power = false) => {
-    if (same) already.push(label);
-    else steps.push({ body, label, power });
+  const modeCode = changes.mode === undefined ? undefined : MODE_CODES[changes.mode];
+  const shows = {
+    power: (s: AirconStatus) => changes.power === undefined || s.power === (changes.power === 'on'),
+    mode: (s: AirconStatus) => modeCode === undefined || s.mode === modeCode,
+    temperature: (s: AirconStatus) => changes.temperature === undefined || s.setpoint === changes.temperature,
+    fan: (s: AirconStatus) => changes.fan === undefined || s.fan === changes.fan,
+    swing: (s: AirconStatus) => changes.swing === undefined || s.swing === changes.swing,
   };
-  if (changes.power === 'on') consider(before.power, 'power ON', { power: '1' }, true);
-  if (changes.temperature !== undefined) consider(before.setpoint === changes.temperature, `setpoint ${changes.temperature}°C`, { setpoint: String(changes.temperature) });
-  if (changes.fan !== undefined) consider(before.fan === changes.fan, `fan ${FAN_NAMES[changes.fan]}`, { fanstep: changes.fan });
-  if (changes.swing !== undefined) consider(before.swing === changes.swing, `swing ${changes.swing}`, { flap: changes.swing === 'on' ? 'S' : 'N' });
-  if (changes.power === 'off') consider(!before.power, 'power OFF', { power: '0' }, true);
-  if (!steps.length) return { sent: [], already, unconfirmed: [], status: before };
+  const settingsShown = (s: AirconStatus) => shows.temperature(s) && shows.fan(s) && shows.swing(s);
 
+  // At most this many commands (fewer if some are already as asked).
+  const planned =
+    (changes.power === 'on' && !before.power ? 1 : 0) +
+    (modeCode !== undefined && before.mode !== modeCode ? 1 : 0) +
+    (!settingsShown(before) || modeCode !== undefined ? 1 : 0) +
+    (changes.power === 'off' && before.power ? 1 : 0);
+  const switching = (changes.power === 'on' && !before.power) || (changes.power === 'off' && before.power);
   const switches = recent(powerTimes, userId, POWER_SWITCHES.windowMs, now);
-  if (steps.some((s) => s.power) && switches.length >= POWER_SWITCHES.max) {
+  if (switching && switches.length >= POWER_SWITCHES.max) {
     const minutes = Math.ceil((POWER_SWITCHES.windowMs - (now - switches[0])) / 60_000);
     throw new Error(`the aircon was switched on or off ${POWER_SWITCHES.max} times in the last 15 minutes; to spare the compressor, try again in ${minutes} min`);
   }
   const commands = recent(commandTimes, userId, COMMANDS.windowMs, now);
-  if (commands.length + steps.length > COMMANDS.max) throw new Error('too many aircon commands in the last 10 minutes; try again a little later');
+  if (commands.length + planned > COMMANDS.max) throw new Error('too many aircon commands in the last 10 minutes; try again a little later');
 
   const sent: string[] = [];
+  const already: string[] = [];
+  let current = before;
+  let unreadable = false;
+  let trying = '';
+  const step = async (body: Record<string, string>, labels: string[], power: boolean, shown: (s: AirconStatus) => boolean) => {
+    trying = labels.join(', ');
+    await request('POST', 'v2/ac/control', token, body);
+    commands.push(now);
+    if (power) switches.push(now);
+    sent.push(...labels);
+    const seen = await waitUntil(token, shown);
+    unreadable = !seen;
+    if (seen) current = seen;
+  };
+
   try {
-    for (const [index, step] of steps.entries()) {
-      if (index) await sleep(timing.gapMs);
-      await request('POST', 'v2/ac/control', token, step.body);
-      commands.push(now);
-      if (step.power) switches.push(now);
-      sent.push(step.label);
+    if (changes.power === 'on') {
+      if (current.power) already.push('power ON');
+      else await step({ power: '1' }, ['power ON'], true, shows.power);
+    }
+    if (modeCode !== undefined) {
+      const label = `${modeName(modeCode)} mode`;
+      if (current.mode === modeCode) already.push(label);
+      else await step({ mode: modeCode }, [label], false, shows.mode);
+    }
+    // Against the state after the mode change: the new mode may already have what was asked.
+    const body: Record<string, string> = {};
+    const labels: string[] = [];
+    const consider = (same: boolean, label: string, key: string, value: string) => {
+      if (same) already.push(label);
+      else {
+        body[key] = value;
+        labels.push(label);
+      }
+    };
+    if (changes.temperature !== undefined) consider(current.setpoint === changes.temperature, `setpoint ${changes.temperature}°C`, 'setpoint', String(changes.temperature));
+    if (changes.fan !== undefined) consider(current.fan === changes.fan, `fan ${FAN_NAMES[changes.fan]}`, 'fanstep', changes.fan);
+    if (changes.swing !== undefined) consider(current.swing === changes.swing, `swing ${changes.swing}`, 'flap', changes.swing === 'on' ? 'S' : 'N');
+    if (labels.length) await step(body, labels, false, settingsShown);
+    if (changes.power === 'off') {
+      if (!current.power) already.push('power OFF');
+      else await step({ power: '0' }, ['power OFF'], true, shows.power);
     }
   } catch (error) {
     console.warn(`[Aircon] user ${userId} via ${via}: ${describeChanges(changes)} stopped after [${sent.join(', ')}]: ${(error as Error).message}`);
-    const reason = isAuthFailure(error) ? explain(error) :`the service refused "${steps[sent.length].label}" (${(error as Error).message})`;
+    const reason = isAuthFailure(error) ? explain(error) : `the service refused "${trying}" (${(error as Error).message})`;
     throw new Error(sent.length ? `${reason}. Already accepted before that: ${sent.join(', ')}.` : reason);
   }
+  if (!sent.length) return { sent, already, unconfirmed: [], status: before };
 
-  await sleep(timing.settleMs);
-  const status = await fetchStatus(token).catch(() => undefined);
   const unconfirmed: string[] = [];
-  if (status) {
-    if (changes.power !== undefined && status.power !== (changes.power === 'on')) unconfirmed.push(`power still shows ${status.power ? 'ON' : 'OFF'}`);
-    if (changes.temperature !== undefined && status.setpoint !== changes.temperature) unconfirmed.push(`setpoint still shows ${status.setpoint ?? '?'}°C`);
-    if (changes.fan !== undefined && status.fan !== changes.fan) unconfirmed.push(`fan still shows ${fanName(status.fan)}`);
-    if (changes.swing !== undefined && status.swing !== changes.swing) unconfirmed.push(`swing still shows ${status.swing ?? '?'}`);
-  } else {
+  if (unreadable && current === before) {
     unconfirmed.push('the state could not be read back');
+  } else {
+    if (!shows.power(current)) unconfirmed.push(`power still shows ${current.power ? 'ON' : 'OFF'}`);
+    if (!shows.mode(current)) unconfirmed.push(`mode still shows ${modeName(current.mode)}`);
+    if (!shows.temperature(current)) unconfirmed.push(`setpoint still shows ${current.setpoint ?? '?'}°C`);
+    if (!shows.fan(current)) unconfirmed.push(`fan still shows ${fanName(current.fan)}`);
+    if (!shows.swing(current)) unconfirmed.push(`swing still shows ${current.swing ?? '?'}`);
   }
   console.log(`[Aircon] user ${userId} via ${via}: ${sent.join(', ')}${unconfirmed.length ? ` (not confirmed: ${unconfirmed.join('; ')})` : ' (confirmed)'}`);
-  return { sent, already, unconfirmed, status: status ?? before };
+  return { sent, already, unconfirmed, status: current };
 }
 
 /** What happened, for the person: never "done" on the strength of the command alone. */
@@ -760,6 +859,14 @@ const FAN_WORDS: Record<string, FanLevel> = {
   a: 'A', auto: 'A', l: 'L', low: 'L', lm: 'LM', m: 'M', med: 'M', medium: 'M', mid: 'M', mh: 'MH', h: 'H', high: 'H', max: 'H',
 };
 
+const MODE_WORDS: Record<string, AirconMode> = {
+  cool: 'cool', cooling: 'cool', fan: 'fan', fanonly: 'fan', 'fan-only': 'fan', auto: 'auto', dry: 'dry', dehumidify: 'dry', dehumidifier: 'dry', dehumid: 'dry',
+};
+/** Mode words that need no "mode" before them ("/aircon dry"); "fan" alone is the fan speed. */
+const BARE_MODES: Record<string, AirconMode> = {
+  cool: 'cool', dry: 'dry', dehumidify: 'dry', dehumidifier: 'dry', auto: 'auto', fanonly: 'fan', 'fan-only': 'fan',
+};
+
 const DAY_WORDS: Record<string, number> = {
   sun: 0, sunday: 0, mon: 1, monday: 1, tue: 2, tues: 2, tuesday: 2, wed: 3, wednesday: 3, thu: 4, thur: 4, thurs: 4, thursday: 4, fri: 5, friday: 5, sat: 6, saturday: 6,
 };
@@ -770,6 +877,7 @@ export const AIRCON_USAGE =
   '/aircon 24 — set the temperature (16 to 30)\n' +
   '/aircon fan auto|low|lm|medium|mh|high\n' +
   '/aircon swing on|off\n' +
+  '/aircon dry | cool | auto | fan only (or /aircon mode dry) — the mode\n' +
   'Several at once: /aircon on 24 fan high\n' +
   'Later, once: /aircon off in 2h, /aircon on 24 at 18:30, /aircon off at 6am tomorrow, /aircon on at 7pm sat, /aircon off in 3d\n' +
   'Repeating: /aircon off at 6am daily, /aircon on 24 at 18:00 weekdays, /aircon off at 9am every mon,wed,fri\n' +
@@ -851,11 +959,26 @@ export function parseAirconCommand(args: string): AirconCommand {
     if (word === 'on' || word === 'off') {
       if (changes.power) return bad('Say on or off once.');
       changes.power = word;
+    } else if (word === 'fan' && (next === 'only' || next === 'mode')) {
+      if (changes.mode) return bad('Give one mode.');
+      changes.mode = 'fan';
+      i++;
     } else if (word === 'fan') {
       const level = FAN_WORDS[next ?? ''];
       if (!level) return bad('Fan speed: auto, low, lm, medium, mh or high.');
       changes.fan = level;
       i++;
+    } else if (word === 'mode') {
+      const mode = Object.hasOwn(MODE_WORDS, next ?? '') ? MODE_WORDS[next!] : undefined;
+      if (!mode) return bad('Mode: cool, fan, auto or dry (there is no heat).');
+      if (changes.mode) return bad('Give one mode.');
+      changes.mode = mode;
+      i++;
+    } else if (Object.hasOwn(BARE_MODES, word)) {
+      if (changes.mode) return bad('Give one mode.');
+      changes.mode = BARE_MODES[word];
+    } else if (REMOTE_ONLY.test(word)) {
+      return { kind: 'error', text: REMOTE_ONLY_ANSWER };
     } else if (word === 'swing') {
       if (next !== 'on' && next !== 'off') return bad('Swing: on or off.');
       changes.swing = next;
