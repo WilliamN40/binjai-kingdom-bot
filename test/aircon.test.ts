@@ -38,6 +38,9 @@ interface Unit {
   stuck?: boolean;
 }
 const units = new Map<string, Unit>();
+const paired: Array<{ route: string; token: string; code: string }> = [];
+// The PNG signature, then enough bytes to look like a picture.
+const TINY_PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(120, 1)]);
 const calls: Array<{ method: string; route: string; token?: string; body?: Record<string, unknown> }> = [];
 const freshUnit = (): Unit => ({ power: false, mode: 'C', setpoint: 25, fanstep: 'A', flap: 'N', comm_stat: true, maintenance_mode: false });
 
@@ -54,6 +57,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   const reply = (data: unknown, status = 200, message = 'ok', extra: Record<string, unknown> = {}) =>
     new Response(JSON.stringify({ meta: { status, message, ...extra }, data }), { status: status === 200 ? 200 : status });
 
+  if (route === 'password/recovery') return reply(null, 200, 'sent');
   if (route === 'auth/ad/verify') {
     if (body?.email === 'nobody@e.ntu.edu.sg') return reply(null, 404, 'not found');
     return reply({ ad_status: body?.email !== 'staff@example.com', login_url: 'https://login.example.edu/adfs/ls/?x=1' });
@@ -65,8 +69,30 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   }
   const unit = token ? units.get(token) : undefined;
   if (!unit) return reply(null, 401, 'Unauthenticated');
+  if (route === 'topup') {
+    if (!['10', '20', '30', '40', '50'].includes(String(body?.amount))) {
+      return reply(null, 422, 'Validation errors', { issues: [{ msg: 'Allowed input: 10,20,30,40,50' }] });
+    }
+    if (body?.type === 'PayNow') return reply({ qrcode: `data:image/png;base64,${TINY_PNG.toString('base64')}` }, 200, 'Successfully create topup transaction');
+    return reply({ payment_url: 'https://apintu-prod.daikinpayu.com/payment/enets/abc123' }, 200, 'Successfully create topup transaction');
+  }
+  if (route === 'ac/pair' || route === 'ac/default') {
+    if (!/^[A-Z]{3}-\d\d-\d\d-\d\d-\d\d$/.test(String(body?.code))) return reply(null, 500, `Aircon with code: ${body?.code} not found`);
+    paired.push({ route, token: token!, code: String(body?.code) });
+    return reply(null, 200, 'ok');
+  }
+  if (route === 'faq') return reply([{ question: '1.\tHow do I control the aircon?', answer: 'Use the app or the remote.' }]);
+  if (route.startsWith('app-config/')) {
+    const values: Record<string, unknown> = {
+      payment_dominations: [{ amount: 10, enable: true }, { amount: 20, enable: true }],
+      payment_types: [{ type_name: 'PayNow', enable: true }, { type_name: 'VisaMaster', enable: true }],
+      wallet_balance_min: 0, temperature_allowed_min: 22, temperature_allowed_max: 26,
+      walkthrough_url: 'https://example.invalid/manual.pdf', service_url: 'https://example.invalid/help', app_version: '1.0.0',
+    };
+    return reply({ value: values[route.slice('app-config/'.length)] });
+  }
   if (route === 'me') {
-    return reply({ balance: '12.50', aircon: { room_name: `Room of ${token}`, hall: { hall_name: 'Hall 2' }, mode: 'cool', current_temperature: 28, ...unit, stuck: undefined } });
+    return reply({ balance: '12.50', aircon: { aircon_code: 'NYC-22-07-26-01', room: { room_name: token === 'bob-token' ? 'NYC-22-07-27' : 'NYC-22-07-26' }, hall: { hall_name: 'Hall 2' }, mode: 'cool', current_temperature: 28, ...unit, stuck: undefined } });
   }
   if (route === 'v2/ac/control') {
     if (body?.mode !== undefined && !['C', 'F', 'A', 'D'].includes(String(body.mode))) {
@@ -104,6 +130,7 @@ beforeEach(() => {
   aircon.resetAirconState();
   fs.rmSync(path.join(dataDir, 'aircon-timers.json'), { force: true });
   calls.length = 0;
+  paired.length = 0;
   units.clear();
   units.set('alice-token', freshUnit());
   units.set('bob-token', freshUnit());
@@ -292,7 +319,7 @@ test('only a direct question gets the aircon tools: never a schedule, a job or a
     (buildSecretaryOptions({ group, question: 'q', asker: 'Alice', botName: 'S', trace: new RunTrace(), ...extra } as never, new AbortController(), []).allowedTools ?? []).filter((n) =>
       n.includes('aircon'),
     );
-  assert.deepEqual(names({ askerId: ALICE }), ['mcp__secretary__aircon', 'mcp__secretary__aircon_set', 'mcp__secretary__aircon_task']);
+  assert.deepEqual(names({ askerId: ALICE }), ['mcp__secretary__aircon', 'mcp__secretary__aircon_set', 'mcp__secretary__aircon_account', 'mcp__secretary__aircon_task']);
   assert.deepEqual(names({ askerId: ALICE, scheduled: true }), []);
   assert.deepEqual(names({ askerId: ALICE, background: true }), []);
   assert.deepEqual(names({}), [], 'a hook run or a scheduled task has no asker id');
@@ -585,4 +612,112 @@ test('the assistant\'s tools know the modes and what only the remote can do', as
   const below = await own.call('aircon_set', { temperature: 18 });
   assert.equal(below.isError, true);
   assert.match(below.text, /remote in your room can go lower/);
+});
+
+// ── Top-ups, pairing, Room Account, the service's own information ────
+
+test('account commands are parsed', () => {
+  const p = aircon.parseAirconCommand;
+  assert.deepEqual(p('topup 20'), { kind: 'topup', amount: 20, method: 'paynow' });
+  assert.deepEqual(p('topup $30 card'), { kind: 'topup', amount: 30, method: 'card' });
+  assert.deepEqual(p('topup'), { kind: 'topups' }, 'alone it is still the history');
+  assert.deepEqual(p('pair NYC-22-07-26-01'), { kind: 'pair', code: 'NYC-22-07-26-01', confirm: false });
+  assert.deepEqual(p('roomaccount NYC-22-07-26-01 confirm'), { kind: 'roomaccount', code: 'NYC-22-07-26-01', confirm: true });
+  assert.deepEqual(p('faq'), { kind: 'faq' });
+  assert.deepEqual(p('info'), { kind: 'info' });
+  assert.deepEqual(p('resetpassword me@example.com'), { kind: 'resetpassword', email: 'me@example.com' });
+  for (const bad of ['topup 15', 'topup 60', 'topup 20 bitcoin', 'pair', 'pair x', 'roomaccount']) assert.equal(p(bad).kind, 'error', bad);
+});
+
+test('a top-up hands over a PayNow QR or a card link, for the asker\'s own wallet', async () => {
+  const photos: Array<{ png: Buffer; caption: string }> = [];
+  const place = { ...inGroup, sendPhoto: async (png: Buffer, caption: string) => void photos.push({ png, caption }) };
+  let reply = await chat.airconReply({ id: ALICE, name: 'Alice' }, place, 'topup 20');
+  assert.match(reply, /PayNow QR for \$20 posted: scan it within 15 minutes/);
+  assert.equal(photos.length, 1);
+  assert.ok(photos[0].png.equals(TINY_PNG));
+  assert.match(photos[0].caption, /\$20 into Alice's aircon wallet/);
+  assert.deepEqual(calls.find((c) => c.route === 'topup')?.body, { amount: '20', type: 'PayNow' });
+  assert.equal(calls.find((c) => c.route === 'topup')?.token, 'alice-token');
+
+  reply = await chat.airconReply({ id: ALICE, name: 'Alice' }, place, 'topup 10 card');
+  assert.match(reply, /by card on this NETS page: https:\/\/apintu-prod\.daikinpayu\.com\/payment\/enets\/abc123/);
+
+  // The wallet holds $50: with $12.50 in it, $40 is too much and $30 is the most.
+  calls.length = 0;
+  reply = await chat.airconReply({ id: ALICE, name: 'Alice' }, place, 'topup 40');
+  assert.match(reply, /the most you can top up now is \$30/);
+  assert.equal(calls.filter((c) => c.route === 'topup').length, 0);
+  assert.equal(aircon.topUpRoom('50'), 0);
+  assert.equal(aircon.topUpRoom('4.13'), 40);
+
+  assert.equal(await chat.airconReply({ id: CAROL, name: 'Carol' }, place, 'topup 10'), aircon.HOW_TO_LINK);
+});
+
+test('pairing and Room Account: said first, done only with "confirm", on the asker\'s own account', async () => {
+  let reply = await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'pair NYC-22-07-26-01');
+  assert.match(reply, /Pair your account with aircon NYC-22-07-26-01/);
+  assert.match(reply, /send: \/aircon pair NYC-22-07-26-01 confirm/);
+  assert.doesNotMatch(reply, /not your current room/);
+  assert.equal(paired.length, 0, 'nothing is done without "confirm"');
+
+  reply = await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'pair NYC-22-09-11-01');
+  assert.match(reply, /⚠️ That is not your current room\. Pair another room only when you move there, or with its resident's OK/);
+
+  reply = await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'pair nyc-22-07-26-01 confirm');
+  assert.match(reply, /✅ Paired with NYC-22-07-26-01/);
+  assert.deepEqual(paired, [{ route: 'ac/pair', token: 'alice-token', code: 'NYC-22-07-26-01' }]);
+
+  reply = await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'roomaccount NYC-22-07-26-01');
+  assert.match(reply, /whenever anyone uses that room's remote control, your wallet pays/);
+  reply = await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'roomaccount NYC-22-07-26-01 confirm');
+  assert.match(reply, /You are now the Room Account holder of NYC-22-07-26-01/);
+  assert.equal(paired.at(-1)?.route, 'ac/default');
+
+  assert.match(await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'pair ZZZ-NOT-A-CODE confirm'), /not found/);
+});
+
+test('the assistant: a top-up on their own words posts the QR; pairing always waits for their tap', async () => {
+  const files: Array<{ name: string; caption?: string }> = [];
+  const own = toolsFor({ userId: ALICE, ownWords: 'top up my aircon $20', sendFile: async (_d: Buffer, name: string, caption?: string) => void files.push({ name, caption }) });
+  const t = await own.call('aircon_account', { action: 'topup', amount: 20, method: 'paynow' });
+  assert.match(t.text, /PayNow QR for \$20 posted/);
+  assert.deepEqual(files.map((f) => f.name), ['paynow-qr.png']);
+
+  const p = await own.call('aircon_account', { action: 'pair', code: 'NYC-22-07-26-01', method: 'paynow' });
+  assert.match(p.text, /Nothing is done yet\. A card is posted/);
+  assert.equal(own.cards.at(-1)?.userId, ALICE);
+  assert.equal(paired.length, 0);
+  assert.match(aircon.describePending(own.cards.at(-1) as never), /Pair Alice Tan's account with aircon NYC-22-07-26-01/);
+
+  // Someone else's words: even a top-up only becomes a card.
+  const vague = toolsFor({ userId: ALICE, ownWords: 'what did Bob say' });
+  await vague.call('aircon_account', { action: 'topup', amount: 10, method: 'card' });
+  assert.equal(vague.cards.length, 1);
+  assert.equal(calls.filter((c) => c.route === 'topup').length, 1, 'only the first one asked the service');
+
+  // A scheduled task given the aircon cannot pay or pair.
+  const task = chat.airconTools({ userId: ALICE, who: 'Alice', chatId: group.chatId, joinedByOthers: () => false, allowedTask: true });
+  assert.equal(task.some((x) => x.name === 'aircon_account'), false);
+});
+
+test('the service\'s own FAQ and information, and a password reset only in private', async () => {
+  assert.match(await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'faq'), /How do I control the aircon\?\nUse the app or the remote/);
+  const info = await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'info');
+  assert.match(info, /\$0\.39 an hour/);
+  assert.match(info, /Top-up: \$10, \$20 by PayNow or Visa\/Mastercard/);
+  assert.match(info, /Temperature in the app: 22 to 26°C/);
+  assert.match(info, /Manual: https:\/\/example\.invalid\/manual\.pdf/);
+  assert.match(info, /11am every day/);
+
+  assert.match(await chat.airconReply({ id: CAROL, name: 'Carol' }, inGroup, 'resetpassword c@example.com'), /private chat/);
+  const dm = { chatId: CAROL, private: true };
+  assert.match(await chat.airconReply({ id: CAROL, name: 'Carol' }, dm, 'resetpassword c@example.com'), /reset link/);
+  await chat.airconReply({ id: CAROL, name: 'Carol' }, dm, 'resetpassword c@example.com');
+  assert.match(await chat.airconReply({ id: CAROL, name: 'Carol' }, dm, 'resetpassword c@example.com'), /two password resets/);
+
+  const tools = chat.airconTools({ userId: ALICE, who: 'Alice', chatId: group.chatId, joinedByOthers: () => false });
+  assert.match(tools[0].description, /\$0\.39 an hour/);
+  assert.match(tools[0].description, /11am every day/);
+  assert.match(tools[0].description, /Room Account holder/);
 });
