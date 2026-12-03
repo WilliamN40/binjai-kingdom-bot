@@ -32,6 +32,8 @@ export interface GroupState {
   quietTopics?: number[];
   /** Topic (thread id, 0 = General) that receives the answers to questions asked in a quiet topic. */
   quietAnswerTopic?: number;
+  /** Reaction marks on questions asked in a quiet topic (👀 working, 👌 answered elsewhere); unset = on. */
+  quietReactions?: boolean;
   /** Topic (thread id, 0 = General) that receives phone-call transcripts, voicemails and their follow-ups; unset = the answer topic. */
   callTopic?: number;
   /** Rules for every answer in this group, set from the chat by the owner or a manager. */
@@ -233,6 +235,7 @@ export function enableGroup(
     answerTopic: existing?.answerTopic,
     quietTopics: existing?.quietTopics,
     quietAnswerTopic: existing?.quietAnswerTopic,
+    quietReactions: existing?.quietReactions,
     callTopic: existing?.callTopic,
     houseRules: existing?.houseRules,
     managers: existing?.managers,
@@ -307,6 +310,7 @@ export interface GroupSettingsChange {
   answerTopic?: number | null;
   quietTopics?: number[] | null;
   quietAnswerTopic?: number | null;
+  quietReactions?: boolean | null;
   callTopic?: number | null;
   houseRules?: string | null;
   managers?: number[];
@@ -331,6 +335,7 @@ export function updateGroupSettings(chatId: number, change: GroupSettingsChange)
   set('answerTopic');
   set('quietTopics');
   set('quietAnswerTopic');
+  set('quietReactions');
   set('callTopic');
   set('houseRules');
   set('minRepeatSeconds');

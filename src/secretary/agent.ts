@@ -451,7 +451,7 @@ export function describeSettings(group: GroupState): string {
     `Answers go to: ${group.answerTopic === undefined ? 'the topic each question was asked in' : `${topic(group.answerTopic)} (all answers)`}`,
     ...(group.quietTopics?.length
       ? [
-          `Bot-free topics: ${group.quietTopics.map(topic).join(', ')} (the bot posts nothing there; questions asked there are answered in ${group.quietAnswerTopic === undefined ? 'their own topic, because no answer topic is set' : topic(group.quietAnswerTopic)}, and telegram-tool posts aimed there are moved there too; deletions still work)`,
+          `Bot-free topics: ${group.quietTopics.map(topic).join(', ')} (the bot posts nothing there; questions asked there are answered in ${group.quietAnswerTopic === undefined ? 'their own topic, because no answer topic is set' : topic(group.quietAnswerTopic)}, and telegram-tool posts aimed there are moved there too; deletions still work; ${group.quietReactions === false ? 'no reaction marks on questions there' : 'the question there gets 👀 while it is answered and 👌 once the answer is posted'})`,
         ]
       : []),
     ...(group.callTopic !== undefined
@@ -533,7 +533,8 @@ function buildPrompt(params: AskParams): string {
     const to = group.quietAnswerTopic === 0 ? 'General' : (getTopicName(group.chatId, group.quietAnswerTopic) ?? `topic ${group.quietAnswerTopic}`);
     facts.push(
       `#${topic} is bot-free: the bot posts nothing there. Your final answer is posted in #${to} automatically, as a reply to the question, and anything you send there with the telegram tool is moved to #${to} too. ` +
-        `So just give the answer itself as your final answer: no telegram sendMessage to repost it, and no line saying where it went.`,
+        `So just give the answer itself as your final answer: no telegram sendMessage to repost it, and no line saying where it went` +
+        (group.quietReactions === false ? '.' : ` (the bot marks the question in #${topic} with 👀 and then 👌 by itself; do not react there yourself).`),
     );
   }
   const limitMs = params.timeoutMs ?? config.SECRETARY_TIMEOUT_MS;
@@ -673,6 +674,10 @@ function secretaryTools(params: AskParams) {
           .max(100)
           .optional()
           .describe('Topic that receives the answers to questions asked in a bot-free topic: a topic name, or "here".'),
+        quiet_reactions: z
+          .enum(['on', 'off'])
+          .optional()
+          .describe('Reaction marks on questions asked in a bot-free topic: "on" (default) = 👀 while answering, 👌 once the answer is posted in the quiet answer topic; "off" = no reactions there at all.'),
         call_topic: z
           .string()
           .max(100)
@@ -684,7 +689,7 @@ function secretaryTools(params: AskParams) {
           .optional()
           .describe('The complete new house rules for every answer (replaces the old ones; keep what should stay). Empty string clears them.'),
       },
-      async ({ answer_topic, quiet_topics, quiet_answer_topic, call_topic, model, effort, house_rules, min_repeat_seconds, task_min_repeat_minutes, silent_hours }) => {
+      async ({ answer_topic, quiet_topics, quiet_answer_topic, quiet_reactions, call_topic, model, effort, house_rules, min_repeat_seconds, task_min_repeat_minutes, silent_hours }) => {
         if (!canManage(group, params.askerId)) {
           return failed("Only the bot's owner or a manager of this group can change its settings. Tell the person that, and who those are (see <settings>).");
         }
@@ -723,6 +728,7 @@ function secretaryTools(params: AskParams) {
             change.quietAnswerTopic = id;
           }
         }
+        if (quiet_reactions !== undefined) change.quietReactions = quiet_reactions === 'off' ? false : null;
         if (call_topic !== undefined) {
           if (['off', 'none', ''].includes(call_topic.trim().toLowerCase())) change.callTopic = null;
           else {

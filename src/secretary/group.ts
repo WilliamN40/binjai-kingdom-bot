@@ -174,7 +174,7 @@ import {
 } from './accounts.js';
 import { checkAccount } from './account-check.js';
 import { accountHeading, describePlanLimits, localWhen, openWindow } from './plan-limits.js';
-import { isQuietTopic, quietRedirect, redirectQuietPost } from './quiet-topics.js';
+import { isQuietTopic, quietDoneReaction, quietMarks, quietRedirect, QUIET_WORKING_REACTION, redirectQuietPost } from './quiet-topics.js';
 
 /** Messages older than this are still recorded (Telegram replays them after downtime) but not answered. */
 const ANSWER_MAX_AGE_SECONDS = 300;
@@ -1192,8 +1192,11 @@ async function answer(
   savePending(msg, topic, ask, attempt);
   const stopTyping = startTyping(api, target);
   // Shows the asker their question was picked up. Never allowed to block the answer, but a
-  // failure is logged so it does not go unnoticed. Not in a bot-free topic: a reaction there counts as posting.
-  if (!(isForum(msg) && isQuietTopic(group, threadIdOf(msg)))) api.setMessageReaction(chatId, msg.message_id, [{ type: 'emoji', emoji: '👀' }]).catch((error) => {
+  // failure is logged so it does not go unnoticed. In a bot-free topic only if its reaction marks are on
+  // (then 👀 now and 👌 once the answer is posted in the answer topic): the reaction is the only trace there.
+  const quietQuestion = isForum(msg) && isQuietTopic(group, threadIdOf(msg));
+  const quietMarked = quietQuestion && quietMarks(group, threadIdOf(msg));
+  if (!quietQuestion || quietMarked) api.setMessageReaction(chatId, msg.message_id, [{ type: 'emoji', emoji: quietQuestion ? QUIET_WORKING_REACTION : '👀' }]).catch((error) => {
     console.warn(`[Secretary] Could not react to msg ${msg.message_id} in ${chatId}:`, (error as Error).message);
   });
 
@@ -1244,6 +1247,8 @@ async function answer(
   };
   // Set when this run passes its question to another run, which then owns the ✍ mark on it.
   let passedOn = false;
+  // Set when the run failed or was stopped: a quiet-topic question then gets no 👌.
+  let failed = false;
 
   try {
     const replied =
@@ -1372,6 +1377,7 @@ async function answer(
       `[Secretary] Answered in ${chatId} (${(result.durationMs / 1000).toFixed(1)}s, ${result.turns ?? '?'} turns,${cost} tools: ${result.toolsUsed.join(',') || 'none'})`,
     );
   } catch (error) {
+    failed = true;
     stopTyping();
     logUsage(chatId, usageOfFailure(usageBase, trace, error, entry.controller.signal.aborted, runStarted));
     const reason = error instanceof Error ? error.message : 'unknown error';
@@ -1402,7 +1408,15 @@ async function answer(
     // Answered, failed or stopped: either way it is settled and must not be retried.
     clearPending(msg);
     // Remove the 👀 mark and the ✍ marks on what was added while it worked (see clearMarks). A
-    // question passed on to another run keeps its ✍ until that run ends.
+    // question passed on to another run keeps its ✍ until that run ends. A question from a bot-free
+    // topic whose answer was posted elsewhere keeps a 👌 instead, so the asker sees it was answered.
+    const done = quietMarked ? quietDoneReaction(postedIds.length, passedOn, failed) : null;
+    if (done) {
+      noteChosenReaction(chatId, msg.message_id, [done]);
+      api.setMessageReaction(chatId, msg.message_id, [{ type: 'emoji', emoji: done as never }]).catch((error) => {
+        console.warn(`[Secretary] Could not mark msg ${msg.message_id} in ${chatId} as answered:`, (error as Error).message);
+      });
+    }
     clearMarks(api, chatId, [msg.message_id, ...steerTarget.steered].filter((id) => !(passedOn && id === msg.message_id)));
   }
 }
