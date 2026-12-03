@@ -1803,7 +1803,7 @@
           <div class="feature-card" data-category="core">
             <div class="feature-icon">❄️</div>
             <h3>Your Own Hall Aircon</h3>
-            <p>Each person links their NTU hall aircon once in a private chat, then switches it, sets the temperature, fan and swing, checks the balance, or sets timers, once or repeating ("off in 2 hours", "off at 6am every weekday"). They can also give one of their own scheduled tasks their aircon, for automation with conditions. The login is kept per Telegram account on the bot's side and never reaches the group's machine, so the owner of an aircon can do anything with it and nobody else can do anything. Asked in words, a change that the person's own message did not ask for waits for a button only they can tap.</p>
+            <p>Each person links their NTU hall aircon once in a private chat, then switches it, sets the mode (cool, dry, auto, fan only), temperature, fan and swing, checks the balance, or sets timers, once or repeating ("off in 2 hours", "off at 6am every weekday"). They can also give one of their own scheduled tasks their aircon, for automation with conditions. The login is kept per Telegram account on the bot's side and never reaches the group's machine, so the owner of an aircon can do anything with it and nobody else can do anything. Asked in words, a change that the person's own message did not ask for waits for a button only they can tap.</p>
           </div>
           <div class="feature-card" data-category="media">
             <div class="feature-icon">📲</div>
@@ -2103,8 +2103,8 @@
               <span class="command-desc">Hand over an API key (best in DM); the message is deleted and never recorded</span>
             </div>
             <div class="command-row">
-              <code class="command-code">/aircon [on | off | &lt;16-30&gt; | fan &lt;level&gt; | swing on|off] [in 2h | at 18:30 [tomorrow | sat | daily | weekdays | every mon,wed]]</code>
-              <span class="command-desc">Your own NTU hall aircon (never anyone else's): no arguments shows status and balance; several changes can be combined; "in"/"at" sets a timer, once or repeating (/aircon timers, /aircon cancel &lt;id&gt;); /aircon revoke &lt;task id&gt; takes your aircon back from a scheduled task you gave it to. /aircon usage, topups, inbox show history. Link it first in a private chat: /aircon login &lt;NTU email&gt;; /aircon unlink or logout removes it</span>
+              <code class="command-code">/aircon [on | off | cool | dry | auto | fan only | &lt;22-30&gt; | fan &lt;level&gt; | swing on|off] [in 2h | at 18:30 [tomorrow | sat | daily | weekdays | every mon,wed]]</code>
+              <span class="command-desc">Your own NTU hall aircon (never anyone else's): no arguments shows status and balance; several changes can be combined; modes are cool, dry, auto and fan only (each keeps its own setpoint, fan and swing); setpoints below 22°C, Powerful, econo and quiet are only on the room remote; "in"/"at" sets a timer, once or repeating (/aircon timers, /aircon cancel &lt;id&gt;); /aircon revoke &lt;task id&gt; takes your aircon back from a scheduled task you gave it to. /aircon usage, topups, inbox show history. Link it first in a private chat: /aircon login &lt;NTU email&gt;; /aircon unlink or logout removes it</span>
             </div>
             <div class="command-row">
               <code class="command-code">/machine [reset]</code>

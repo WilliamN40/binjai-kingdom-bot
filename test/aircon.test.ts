@@ -18,8 +18,8 @@ const secrets = await import('../src/secretary/secrets.js');
 const { buildSecretaryOptions } = await import('../src/secretary/agent.js');
 const { RunTrace } = await import('../src/secretary/run-trace.js');
 
-aircon.timing.settleMs = 0;
-aircon.timing.gapMs = 0;
+aircon.timing.pollMs = 0;
+aircon.timing.confirmMs = 0;
 
 const ALICE = 1001;
 const BOB = 1002;
@@ -28,6 +28,7 @@ const CAROL = 1003; // never links anything
 /** A stand-in for the aircon service: one unit per session token. */
 interface Unit {
   power: boolean;
+  mode: string;
   setpoint: number;
   fanstep: string | null;
   flap: string | null;
@@ -38,7 +39,7 @@ interface Unit {
 }
 const units = new Map<string, Unit>();
 const calls: Array<{ method: string; route: string; token?: string; body?: Record<string, unknown> }> = [];
-const freshUnit = (): Unit => ({ power: false, setpoint: 25, fanstep: 'A', flap: 'N', comm_stat: true, maintenance_mode: false });
+const freshUnit = (): Unit => ({ power: false, mode: 'C', setpoint: 25, fanstep: 'A', flap: 'N', comm_stat: true, maintenance_mode: false });
 
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -68,7 +69,14 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
     return reply({ balance: '12.50', aircon: { room_name: `Room of ${token}`, hall: { hall_name: 'Hall 2' }, mode: 'cool', current_temperature: 28, ...unit, stuck: undefined } });
   }
   if (route === 'v2/ac/control') {
+    if (body?.mode !== undefined && !['C', 'F', 'A', 'D'].includes(String(body.mode))) {
+      return reply(null, 422, 'Validation errors', { issues: [{ msg: 'Only accept string, [C: Cool, F: Fan, A: Auto, D: Dehumidifier]' }] });
+    }
     if (!unit.stuck) {
+      if (body?.mode !== undefined && body.mode !== unit.mode) {
+        unit.mode = String(body.mode);
+        if (unit.mode === 'D') Object.assign(unit, { setpoint: 20, fanstep: 'A', flap: 'N' });
+      }
       if (body?.power !== undefined) unit.power = body.power === '1';
       if (body?.setpoint !== undefined) unit.setpoint = Number(body.setpoint);
       if (body?.fanstep !== undefined) unit.fanstep = String(body.fanstep);
@@ -126,7 +134,7 @@ test('/aircon acts on the unit of whoever sent it, and on nobody else\'s', async
   assert.match(reply, /✅ Aircon: power ON, setpoint 24°C, fan High\./);
   assert.match(reply, /• Power: ON/);
   assert.match(reply, /• Balance: SGD 12\.50/);
-  assert.deepEqual(controls().map((c) => c.body), [{ power: '1' }, { setpoint: '24' }, { fanstep: 'H' }], 'one change per command, in order');
+  assert.deepEqual(controls().map((c) => c.body), [{ power: '1' }, { setpoint: '24', fanstep: 'H' }], 'power first, then the settings together');
   assert.ok(calls.every((c) => c.token === 'alice-token'), "only Alice's own session was used");
   assert.equal(units.get('bob-token')!.power, false, "Bob's unit is untouched");
 
@@ -193,7 +201,7 @@ test('the command is parsed strictly', () => {
   assert.deepEqual(p('usage 5'), { kind: 'usage', limit: 5 });
   assert.deepEqual(p('login E1234567@e.ntu.edu.sg'), { kind: 'login', email: 'E1234567@e.ntu.edu.sg' });
   assert.deepEqual(p('token AbC.dEf'), { kind: 'token', token: 'AbC.dEf' });
-  for (const bad of ['15', '31', 'on off', 'fan turbo', 'swing maybe', 'powerful', 'in 2h', 'off in 400d', 'off at 25:00', 'off daily', 'off at 6am every', 'off at 6am tomorrow sat', 'off in 2h daily at 6am', 'off in 1h at 9pm']) {
+  for (const bad of ['15', '18', '21', '31', 'mode heat', 'dry cool', 'on off', 'fan turbo', 'swing maybe', 'powerful', 'in 2h', 'off in 400d', 'off at 25:00', 'off daily', 'off at 6am every', 'off at 6am tomorrow sat', 'off in 2h daily at 6am', 'off in 1h at 9pm']) {
     assert.equal(p(bad).kind, 'error', bad);
   }
 });
@@ -510,4 +518,71 @@ test('a scheduled task has an aircon only when its creator gave it theirs', asyn
   personal.setPersonalAccount(ALICE, 'aircon', 'alice-token');
   assert.equal(aircon.taskAirconUser(chatId, mine), undefined);
   for (const s of [mine, bobs, reminder]) schedules.cancelSchedule(chatId, s.id);
+});
+
+// ── Modes, and what only the remote can do ───────────────────────────
+
+test('modes are parsed, and remote-only things are answered as such', () => {
+  const p = aircon.parseAirconCommand;
+  assert.deepEqual(p('dry'), { kind: 'set', changes: { mode: 'dry' } });
+  assert.deepEqual(p('mode fan'), { kind: 'set', changes: { mode: 'fan' } });
+  assert.deepEqual(p('fan only'), { kind: 'set', changes: { mode: 'fan' } });
+  assert.deepEqual(p('auto'), { kind: 'set', changes: { mode: 'auto' } });
+  assert.deepEqual(p('fan auto'), { kind: 'set', changes: { fan: 'A' } }, '"fan auto" is the fan speed');
+  assert.deepEqual(p('on cool 24 fan high'), { kind: 'set', changes: { power: 'on', mode: 'cool', temperature: 24, fan: 'H' } });
+  assert.deepEqual(p('dry at 2am daily'), { kind: 'set', changes: { mode: 'dry' }, at: { hour: 2, minute: 0 }, repeat: [0, 1, 2, 3, 4, 5, 6] });
+  for (const word of ['powerful', 'econo', 'quiet', 'heat', 'on powerful']) {
+    const c = p(word);
+    assert.equal(c.kind, 'error', word);
+    assert.match((c as { text: string }).text, /Only the remote in your room can do that/, word);
+  }
+  assert.match((p('18') as { text: string }).text, /18°C is below what the hall's system takes .*remote in your room can go lower/s);
+  assert.equal(aircon.changesProblem({ temperature: 22 }), undefined);
+  assert.match(aircon.changesProblem({ temperature: 21 })!, /below/);
+  assert.match(aircon.describeChanges({ power: 'on', mode: 'dry', fan: 'L' }), /^turn ON, Dry mode, fan Low$/);
+});
+
+test('a mode change goes alone, before the rest, and the new mode\'s own settings count', async () => {
+  const alice = units.get('alice-token')!;
+  Object.assign(alice, { power: true, mode: 'C', setpoint: 25, fanstep: 'H', flap: 'S' });
+
+  let reply = await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'dry fan auto');
+  assert.match(reply, /✅ Aircon: Dry mode\./);
+  assert.match(reply, /Already as asked: fan Auto/, 'dry mode brought fan auto back by itself');
+  assert.match(reply, /• Mode: Dry/);
+  assert.deepEqual(controls().map((c) => c.body), [{ mode: 'D' }]);
+
+  calls.length = 0;
+  reply = await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'cool 24 fan high swing on');
+  assert.match(reply, /✅ Aircon: Cool mode, setpoint 24°C, fan High, swing on\./);
+  assert.deepEqual(controls().map((c) => c.body), [{ mode: 'C' }, { setpoint: '24', fanstep: 'H', flap: 'S' }]);
+
+  calls.length = 0;
+  Object.assign(alice, { power: false });
+  await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'on dry');
+  assert.deepEqual(controls().map((c) => c.body), [{ power: '1' }, { mode: 'D' }], 'power on first');
+
+  // Nothing is sent for a setpoint the hall's system would not apply.
+  calls.length = 0;
+  assert.match(await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, '18'), /remote in your room can go lower/);
+  assert.equal(controls().length, 0);
+  // A unit the remote set lower is shown as it is.
+  Object.assign(alice, { mode: 'C', setpoint: 18 });
+  assert.match(await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, ''), /• Setpoint: 18°C/);
+});
+
+test('the assistant\'s tools know the modes and what only the remote can do', async () => {
+  const own = toolsFor({ userId: ALICE, ownWords: 'put my aircon on dry' });
+  units.get('alice-token')!.power = true;
+  assert.match((await own.call('aircon_set', { mode: 'dry' })).text, /✅ Aircon: Dry mode\./);
+  assert.equal(units.get('alice-token')!.mode, 'D');
+  const tools = chat.airconTools({ userId: ALICE, who: 'Alice', chatId: group.chatId, joinedByOthers: () => false });
+  for (const t of tools.filter((x) => x.name === 'aircon' || x.name === 'aircon_set')) {
+    assert.match(t.description, /Powerful, econo, quiet/, t.name);
+    assert.match(t.description, /22 to 30°C/, t.name);
+    assert.match(t.description, /Each mode keeps its own setpoint, fan and swing/, t.name);
+  }
+  const below = await own.call('aircon_set', { temperature: 18 });
+  assert.equal(below.isError, true);
+  assert.match(below.text, /remote in your room can go lower/);
 });

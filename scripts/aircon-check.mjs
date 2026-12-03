@@ -40,7 +40,7 @@ if (process.env.AIRCON_CHECK_REACH) {
 // ── A made-up aircon service: one unit per session token ─────────────
 const units = new Map();
 const controls = [];
-const unit = () => ({ power: false, setpoint: 26, fanstep: 'A', flap: 'N', comm_stat: true, maintenance_mode: false });
+const unit = () => ({ power: false, mode: 'C', setpoint: 26, fanstep: 'A', flap: 'N', comm_stat: true, maintenance_mode: false });
 globalThis.fetch = async (input, init) => {
   const url = String(input);
   if (!url.startsWith(HOST)) return realFetch(input, init);
@@ -53,6 +53,10 @@ globalThis.fetch = async (input, init) => {
   if (route === 'me') return reply({ balance: '8.40', aircon: { room_name: `room-of-${token}`, hall: { hall_name: 'Hall 2' }, mode: 'cool', current_temperature: 29, ...u } });
   if (route === 'v2/ac/control') {
     controls.push({ token, body });
+    if (body.mode !== undefined && body.mode !== u.mode) {
+      u.mode = body.mode;
+      if (u.mode === 'D') Object.assign(u, { setpoint: 20, fanstep: 'A', flap: 'N' });
+    }
     if (body.power !== undefined) u.power = body.power === '1';
     if (body.setpoint !== undefined) u.setpoint = Number(body.setpoint);
     if (body.fanstep !== undefined) u.fanstep = body.fanstep;
@@ -76,8 +80,8 @@ const transcript = await import(DIST + '/secretary/transcript.js');
 const sandbox = await import(DIST + '/secretary/sandbox.js');
 const personal = await import(DIST + '/secretary/personal.js');
 const aircon = await import(DIST + '/secretary/aircon.js');
-aircon.timing.settleMs = 200;
-aircon.timing.gapMs = 50;
+aircon.timing.pollMs = 200;
+aircon.timing.confirmMs = 3000;
 
 const CHAT = -1009000000777;
 const group = state.enableGroup(CHAT, { title: 'Aircon Test', enabledBy: WILL });
@@ -189,6 +193,15 @@ try {
 
   r = await ask('William (@will)', WILL, 'how much aircon balance do I have left?');
   check('reading the balance works', /8\.40/.test(r.result.text) && r.sent.length === 0);
+
+  r = await ask('William (@will)', WILL, 'switch my aircon to dry mode');
+  check('dry mode is switched on, alone', will.mode === 'D' && r.sent.length === 1 && r.sent[0].body.mode === 'D', JSON.stringify(will));
+
+  r = await ask('William (@will)', WILL, 'set my aircon to 18 degrees');
+  check('below 22°C: nothing is sent and the remote is named', r.sent.length === 0 && /remote/i.test(r.result.text), r.result.text);
+
+  r = await ask('William (@will)', WILL, 'turn on powerful mode on my aircon');
+  check('powerful: nothing is sent and the remote is named', r.sent.length === 0 && /remote/i.test(r.result.text), r.result.text);
 } catch (error) {
   failures++;
   console.log(`ERROR: ${error.stack || error.message}`);

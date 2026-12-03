@@ -217,7 +217,7 @@ export const GROUP_COMMANDS = [
   { command: 'forget', description: 'Erase messages from my record: reply /forget, or /forget last N | @name | word | regex (preview, then confirm)' },
   { command: 'qwen', description: 'Owner/managers: local Qwen model, not Claude; can change files, memory, rules (/qwen [think] <task>, /qwen undo)' },
   { command: 'secret', description: 'List secrets, or add a key: /secret NAME value (owner/managers; best in DM)' },
-  ...(config.SECRETARY_AIRCON ? [{ command: 'aircon', description: 'Your own hall aircon: /aircon on|off|24|fan high|off in 2h|off at 6am daily (link it in DM first)' }] : []),
+  ...(config.SECRETARY_AIRCON ? [{ command: 'aircon', description: 'Your own hall aircon: /aircon on|off|24|dry|fan high|off in 2h|off at 6am daily (link it in DM first)' }] : []),
   { command: 'status', description: 'Show what the secretary is recording' },
   { command: 'help', description: 'How to use the secretary' },
 ];
@@ -2635,7 +2635,7 @@ function helpText(me: BotFullInfo): string {
     lines.splice(
       lines.indexOf(''),
       0,
-      '• /aircon — your own NTU hall aircon: /aircon on, off, 24, fan high, off in 2h, off at 6am daily (link it once in a private chat with me: /aircon login <NTU email>)',
+      '• /aircon — your own NTU hall aircon: /aircon on, off, 24, dry, fan high, off in 2h, off at 6am daily (link it once in a private chat with me: /aircon login <NTU email>)',
     );
   }
   if (sandboxEnabled()) {
