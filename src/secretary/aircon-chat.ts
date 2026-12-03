@@ -38,6 +38,7 @@ import {
   answerConfirmation,
   applyChanges,
   cancelTimers,
+  cardOutcome,
   createTopUp,
   changesProblem,
   describeAccountAction,
@@ -65,6 +66,7 @@ import {
   resultText,
   revokeTasks,
   serviceInfoText,
+  settleCard,
   startLogin,
   statusText,
   takeDueTimers,
@@ -308,35 +310,59 @@ export async function handleAirconCallback(ctx: Context): Promise<void> {
     ctx.api
       .editMessageText(message.chat.id, message.message_id, `${pendingSubject(p)}\n\n${line}`.slice(0, 4096), { reply_markup: { inline_keyboard: [] } })
       .then(() => undefined, () => undefined);
+  // The card shows how it ended, and a run waiting on it (cardOutcome) is told the same.
+  const finish = async (line: string) => {
+    settleCard(p.id, line);
+    await show(line);
+  };
   if (m[2] === 'no') {
     await answer('Cancelled.');
-    return void (await show(`❌ Cancelled by ${p.who}. Nothing was changed.`));
+    return void (await finish(`❌ Cancelled by ${p.who}. Nothing was changed.`));
   }
   await answer('On it…');
   try {
-    if (p.account?.action === 'topup') {
-      const topUp = await createTopUp(p.userId, p.account.amount, p.account.method);
-      const sendPhoto = async (png: Buffer, caption: string) =>
-        void (await ctx.api.sendPhoto(message.chat.id, new InputFile(png, 'paynow-qr.png'), { caption, ...(p.threadId !== undefined ? { message_thread_id: p.threadId } : {}) }));
-      await show(`✅ ${await deliverTopUp(topUp, p.who, sendPhoto)}`);
-    } else if (p.account) {
-      const after = await accountAction(p.userId, p.account.action, p.account.code);
-      await show(`✅ Done.\n${statusText(after)}`);
-    } else if (p.task) {
-      // Exactly the task the card showed: one remade with other words since then gets nothing.
-      const task = scheduleOf(p.chatId, p.task.id);
-      if (!task || task.text !== p.task.text) return void (await show('Not allowed: that scheduled task has changed or is gone since this card was posted. Ask again.'));
-      allowTask(p.userId, p.who, p.chatId, task);
-      await show(`✅ Allowed by ${p.who}. This task now controls ${p.who}'s aircon by itself when it runs. Take it back with /aircon revoke ${task.id}`);
-    } else if (p.when) {
-      await show(setTimer({ id: p.userId, name: p.who }, { chatId: p.chatId, threadId: p.threadId }, p.changes, p.when));
-    } else {
-      await show('⏳ Confirmed, sending…');
-      await show(resultText(await applyChanges(p.userId, p.changes, 'card')));
-    }
+    await finish(await carryOutCard(ctx.api, message.chat.id, p, show));
   } catch (error) {
-    await show(explain(error));
+    await finish(explain(error));
   }
+}
+
+/** Does what a confirmed card asked; returns the line the card ends with. */
+async function carryOutCard(api: Api, chatId: number, p: PendingChange, progress: (line: string) => Promise<void>): Promise<string> {
+  if (p.account?.action === 'topup') {
+    const topUp = await createTopUp(p.userId, p.account.amount, p.account.method);
+    const sendPhoto = async (png: Buffer, caption: string) =>
+      void (await api.sendPhoto(chatId, new InputFile(png, 'paynow-qr.png'), { caption, ...(p.threadId !== undefined ? { message_thread_id: p.threadId } : {}) }));
+    return `✅ ${await deliverTopUp(topUp, p.who, sendPhoto)}`;
+  }
+  if (p.account) {
+    const after = await accountAction(p.userId, p.account.action, p.account.code);
+    const done = p.account.action === 'pair' ? `Paired with ${p.account.code.toUpperCase()}` : `${p.who} is now the Room Account holder of ${p.account.code.toUpperCase()}`;
+    return `✅ ${done}.\n${statusText(after)}`;
+  }
+  if (p.task) {
+    // Exactly the task the card showed: one remade with other words since then gets nothing.
+    const task = scheduleOf(p.chatId, p.task.id);
+    if (!task || task.text !== p.task.text) return 'Not allowed: that scheduled task has changed or is gone since this card was posted. Ask again.';
+    allowTask(p.userId, p.who, p.chatId, task);
+    return `✅ Allowed by ${p.who}. This task now controls ${p.who}'s aircon by itself when it runs. Take it back with /aircon revoke ${task.id}`;
+  }
+  if (p.when) return setTimer({ id: p.userId, name: p.who }, { chatId: p.chatId, threadId: p.threadId }, p.changes, p.when);
+  await progress('⏳ Confirmed, sending…');
+  return resultText(await applyChanges(p.userId, p.changes, 'card'));
+}
+
+/**
+ * Posts a card for the person's own tap and waits a while for it. People often tap while the run
+ * is still working; then the run reports what happened instead of asking them to tap.
+ */
+async function cardThenWait(run: AirconRun, pending: PendingChange, stillWaiting: string) {
+  await run.showCard!(pending);
+  const outcome = await cardOutcome(pending.id);
+  if (outcome === undefined) return ok(stillWaiting);
+  return ok(
+    `${run.who.split(' (')[0]} answered the card. It now shows this, which is the current state: report it as it is, and do not ask them to tap anything.\n${outcome}`,
+  );
 }
 
 // ── Timers ───────────────────────────────────────────────────────────
@@ -497,8 +523,9 @@ export function airconTools(run: AirconRun) {
           }
           if (!run.showCard) return failed(`Not changed: from here the aircon only changes on ${user.name}'s own command. They can send /aircon ${power ?? mode ?? temperature ?? 'help'}.`);
           const pending = requestConfirmation({ userId: run.userId, who: user.name, ...place, changes, when });
-          await run.showCard(pending);
-          return ok(
+          return await cardThenWait(
+            run,
+            pending,
             `Nothing has changed yet. A card is posted ("${describeChanges(changes)}${when ? ` ${describeWhen(when)}` : ''}") and waits up to 10 minutes for ${user.name}'s own tap; the bot then does it and shows the result on the card. ` +
               'Tell them in one short line to tap it. Do not ask again and do not report it as done.',
           );
@@ -534,14 +561,20 @@ export function airconTools(run: AirconRun) {
               return ok(`${await deliverTopUp(await createTopUp(run.userId, amount!, how), user.name, sendPhoto)} Tell them that in one line; do not repeat the link or describe the QR.`);
             }
             if (!run.showCard) return failed(`Not done from here. ${user.name} can send /aircon topup ${amount}${how === 'card' ? ' card' : ''}`);
-            await run.showCard(requestConfirmation({ userId: run.userId, who: user.name, ...place, changes: {}, account: { action: 'topup', amount: amount!, method: how } }));
-            return ok(`Nothing is done yet. A card is posted for ${user.name}'s own tap. Tell them in one short line to tap it.`);
+            return await cardThenWait(
+              run,
+              requestConfirmation({ userId: run.userId, who: user.name, ...place, changes: {}, account: { action: 'topup', amount: amount!, method: how } }),
+              `Nothing is done yet. A card is posted for ${user.name}'s own tap. Tell them in one short line to tap it.`,
+            );
           }
           if (!code) return failed('Give the aircon code (printed with the QR in the room, e.g. NYC-22-07-26-01).');
           const what = await describeAccountAction(run.userId, action, code);
           if (!run.showCard) return failed(`Not done from here. ${user.name} can send /aircon ${action === 'pair' ? 'pair' : 'roomaccount'} ${code}`);
-          await run.showCard(requestConfirmation({ userId: run.userId, who: user.name, ...place, changes: {}, account: { action, code } }));
-          return ok(`Nothing is done yet. A card is posted for ${user.name}'s own tap. What it means, to tell them in one or two lines: ${what}`);
+          return await cardThenWait(
+            run,
+            requestConfirmation({ userId: run.userId, who: user.name, ...place, changes: {}, account: { action, code } }),
+            `Nothing is done yet. A card is posted for ${user.name}'s own tap. What it means, to tell them in one or two lines: ${what}`,
+          );
         } catch (error) {
           return failed(explain(error));
         }
@@ -574,8 +607,11 @@ export function airconTools(run: AirconRun) {
             return ok(`Allowed: scheduled task ${task.id} now controls ${user.name}'s aircon by itself when it runs. They can take it back with /aircon revoke ${task.id}. Tell them that in one line.`);
           }
           if (!run.showCard) return failed(`Not allowed from here. ${user.name} has to ask for this themselves, naming the aircon.`);
-          await run.showCard(requestConfirmation({ userId: run.userId, who: user.name, ...place, changes: {}, task: { id: task.id, text: task.text } }));
-          return ok(`Nothing is allowed yet. A card is posted and waits up to 10 minutes for ${user.name}'s own tap. Tell them in one short line to tap it.`);
+          return await cardThenWait(
+            run,
+            requestConfirmation({ userId: run.userId, who: user.name, ...place, changes: {}, task: { id: task.id, text: task.text } }),
+            `Nothing is allowed yet. A card is posted and waits up to 10 minutes for ${user.name}'s own tap. Tell them in one short line to tap it.`,
+          );
         } catch (error) {
           return failed(explain(error));
         }
