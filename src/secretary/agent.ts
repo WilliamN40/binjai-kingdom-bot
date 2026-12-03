@@ -28,7 +28,7 @@ import { randomBytes } from 'crypto';
 import * as path from 'path';
 import { z } from 'zod';
 import { config } from '../config.js';
-import type { PendingChange } from './aircon.js';
+import { mentionsAircon, type PendingChange } from './aircon.js';
 import { airconTools } from './aircon-chat.js';
 import type { ImageAttachment } from '../providers/types.js';
 import { checkToolUse, SECRETARY_TOOL_PREFIX } from './guard.js';
@@ -172,6 +172,10 @@ export interface AskParams {
    * schedules, jobs or resumed runs). The aircon changes at once only when these words ask for it.
    */
   ownWords?: string;
+  /** Their message replies to one of the bot's own messages about the aircon. */
+  followsAircon?: boolean;
+  /** For a scheduled task its creator let use their aircon (aircon.ts, taskAirconUser): that person's Telegram id. */
+  airconFor?: number;
   /** Posts an aircon change as a card only its owner can confirm (aircon-chat.ts). */
   showAirconCard?: (pending: PendingChange) => Promise<void>;
   /** Posts a file in the chat the question came from. */
@@ -557,6 +561,16 @@ function buildPrompt(params: AskParams): string {
       `This is a scheduled task set up by ${asker}. Nobody is waiting to reply, so carry it out and write the message to post in the group.`,
       deadlineNote(now, limitMs),
     );
+    if (config.SECRETARY_AIRCON) {
+      if (params.airconFor !== undefined) {
+        facts.push(`${asker.split(' (')[0]} gave this task their own hall aircon: the aircon tools act on their unit, at once. No other person's aircon can be reached.`);
+      } else if (mentionsAircon(question)) {
+        const id = params.paymentSchedule?.id;
+        facts.push(
+          `This task has not been given anyone's aircon, so it cannot read or change one. If that is what it is for, post one line saying so: ${asker.split(' (')[0]} can allow it by asking you "let task ${id ?? '<its id>'} use my aircon" (or use an aircon timer for a plain "do this at that time").`,
+        );
+      }
+    }
     if (params.paymentSchedule && params.showPayment) {
       const series = resolvePaymentSeries(group.chatId, undefined, params.paymentSchedule);
       if (series) facts.push(`Payment series #${series.id} for this task: ${series.service}, ${series.phone}. Call call_payment_request once for that number and service if the task calls for it. The tool checks whether the approval is still valid.`);
@@ -1538,18 +1552,22 @@ function secretaryTools(params: AskParams) {
     }
   }
 
-  // The asker's own hall aircon, by their Telegram id (aircon-chat.ts). Only for a person's direct
-  // question: scheduled tasks, background jobs and hook runs never get these tools.
-  if (config.SECRETARY_AIRCON && params.askerId !== undefined && !params.scheduled && !params.background) {
+  // A person's own hall aircon, by their Telegram id (aircon-chat.ts): for their direct question,
+  // and for a scheduled task they gave their aircon to. Other scheduled tasks, background jobs
+  // and hook runs never get these tools.
+  const airconUser = params.scheduled ? params.airconFor : params.background ? undefined : params.askerId;
+  if (config.SECRETARY_AIRCON && airconUser !== undefined) {
     tools.push(
       ...(airconTools({
-        userId: params.askerId,
+        userId: airconUser,
         who: params.asker,
         chatId,
         threadId: params.threadId,
-        ownWords: params.ownWords,
+        ownWords: params.scheduled ? undefined : params.ownWords,
+        followsAircon: params.scheduled ? undefined : params.followsAircon,
         joinedByOthers: () => params.steer?.joinedByOthers === true,
         showCard: params.showAirconCard,
+        allowedTask: params.scheduled === true,
       }) as never[]),
     );
   }

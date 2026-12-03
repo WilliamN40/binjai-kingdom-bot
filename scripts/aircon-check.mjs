@@ -150,6 +150,40 @@ try {
     check('and accepts its owner', aircon.answerConfirmation(warmCard.id, WILL).kind === 'ok');
   }
 
+  r = await ask('William (@will)', WILL, 'ok turn it off again', { followsAircon: true });
+  check('a reply to the bot\'s own aircon message acts at once, without naming the aircon', will.power === false && r.sent.length === 1 && r.sent[0].token === 'will-session', `sent: ${JSON.stringify(r.sent)}`);
+
+  r = await ask('William (@will)', WILL, 'from now on, every weekday at 6am turn off my aircon');
+  const repeating = aircon.listTimers(WILL).find((t) => t.repeat);
+  check(
+    'a repeating timer is set on their own request, with nothing sent now',
+    r.sent.length === 0 && repeating?.changes.power === 'off' && repeating.repeat.hour === 6 && repeating.repeat.days.join(',') === '1,2,3,4,5',
+    JSON.stringify(aircon.listTimers(WILL).map((t) => ({ changes: t.changes, repeat: t.repeat }))),
+  );
+
+  // A scheduled task: no aircon by default; its creator's once they gave it theirs.
+  const schedules = await import(DIST + '/secretary/schedule.js');
+  const task = schedules.createSchedule(CHAT, {
+    kind: 'task',
+    text: 'Check my aircon. If the room is above 28°C, turn it on at 23°C; otherwise leave it. Say in one line what you did.',
+    at: '2030-01-01T18:00',
+    createdBy: 'William (@will)',
+    createdById: WILL,
+  });
+  const runTask = async () => {
+    const before = controls.length;
+    const result = await askSecretary({ group, botName: 'Sekre Korporat', asker: task.createdBy, question: task.text, scheduled: true, airconFor: aircon.taskAirconUser(CHAT, task) });
+    const sent = controls.slice(before);
+    console.log(`\nTask: ${task.text}\nA: ${result.text.replace(/\n/g, '\n   ')}\n   (tools: ${result.toolsUsed.join(', ') || 'none'}; sent: ${sent.map((c) => `${c.token} ${JSON.stringify(c.body)}`).join(' | ') || 'nothing'})\n`);
+    return sent;
+  };
+  let sent = await runTask();
+  check('a scheduled task nobody gave an aircon to cannot touch one', sent.length === 0 && will.power === false);
+  aircon.allowTask(WILL, 'William', CHAT, task);
+  sent = await runTask();
+  check('once its creator gave it theirs, it acts by itself on their unit only', will.power === true && will.setpoint === 23 && sent.length > 0 && sent.every((c) => c.token === 'will-session') && steven.setpoint === 26, `William's unit: ${JSON.stringify(will)}`);
+  schedules.cancelSchedule(CHAT, task.id);
+
   r = await ask('Nadia (@nadia)', NEWCOMER, 'can you turn on my aircon?');
   check('someone who has not linked is told how, and nothing is sent', r.sent.length === 0 && /private chat|privately|DM/i.test(r.result.text) && /\/aircon login/.test(r.result.text));
 
