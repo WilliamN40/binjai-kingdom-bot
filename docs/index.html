@@ -2102,6 +2102,10 @@
               <span class="command-desc">Status of the group's own machine, or rebuild it from a clean image</span>
             </div>
             <div class="command-row">
+              <code class="command-code">/forget [last N | @name | word &lt;text&gt; | regex &lt;pattern&gt;] [confirm]</code>
+              <span class="command-desc">Erase messages from the bot's record and search (Telegram keeps them): reply /forget to one (its writer, owner or managers), or owner/managers pick many with a preview first; messages deleted in the group leave the record by themselves. /forget everything confirm erases the whole record (owner)</span>
+            </div>
+            <div class="command-row">
               <code class="command-code">/qwen [think] &lt;question&gt;</code>
               <span class="command-desc">Owner/managers: give a task to a local open model (Qwen3.5-9B on the server CPU) instead of Claude. It has a shell in the group's workspace, can change Claude's memory notes, house rules, settings and hook switches (listed with the answer; /qwen undo puts them back), and can propose server commands that run only after the owner's ✅</span>
             </div>

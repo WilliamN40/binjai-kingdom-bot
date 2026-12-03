@@ -121,13 +121,22 @@ export function forgetMessages(chatId: number, ids: number[], by: string): numbe
   for (const f of files) {
     const file = path.join(transcriptDir(chatId), f);
     const text = fs.readFileSync(file, 'utf8');
-    if (![...wanted].some((id) => text.includes(`[msg ${id}`))) continue;
+    if (![...wanted].some((id) => text.includes(`[msg ${id}`) || text.includes(`reply to msg ${id} by `))) continue;
     let hits = 0;
     const lines = text.split('\n').map((line) => {
       const m = MESSAGE_LINE.exec(line);
-      if (!m || !wanted.has(Number(m[2]))) return line;
-      hits++;
-      return `${m[1]} * msg ${m[2]} was deleted`;
+      if (!m) return line;
+      if (wanted.has(Number(m[2]))) {
+        hits++;
+        return `${m[1]} * msg ${m[2]} was deleted`;
+      }
+      // A reply that quoted part of it (Telegram's quote): the quote goes, the reply stays.
+      const replied = /reply to msg (\d+) by /.exec(line);
+      if (replied && wanted.has(Number(replied[1])) && line.includes(']: (quoting "')) {
+        hits++;
+        return line.replace(/\]: \(quoting ".*?"\) /, ']: (quote removed) ');
+      }
+      return line;
     });
     if (hits) {
       atomicWriteFileSync(file, lines.join('\n'));
@@ -151,6 +160,75 @@ export function forgetMessages(chatId: number, ids: number[], by: string): numbe
   const at = new Date().toISOString();
   fs.appendFileSync(path.join(groupDir(chatId), 'deleted.jsonl'), [...wanted].map((msg) => `${JSON.stringify({ msg, at, by: flatten(by) })}\n`).join(''), 'utf8');
   return erased;
+}
+
+/** One message as the record has it now (its latest edit). */
+export interface RecordedMessage {
+  id: number;
+  stamp: string;
+  topic?: string;
+  /** "Name (@username)" as recorded. */
+  author: string;
+  text: string;
+}
+
+const MESSAGE_PARTS = /^\[([^\]]+)\](?: \[#([^\]]*)\])? (.*?) \[msg (\d+)[^\]]*\]: ?(.*)$/;
+
+/** Every message still in the record, oldest first (an edited message keeps its place, with its latest text). */
+export function recordedMessages(chatId: number): RecordedMessage[] {
+  let files: string[];
+  try {
+    files = fs.readdirSync(transcriptDir(chatId)).filter((f) => /^\d{4}-\d{2}-\d{2}\.txt$/.test(f)).sort();
+  } catch {
+    return [];
+  }
+  const byId = new Map<number, RecordedMessage>();
+  for (const f of files) {
+    for (const line of fs.readFileSync(path.join(transcriptDir(chatId), f), 'utf8').split('\n')) {
+      const m = MESSAGE_PARTS.exec(line);
+      if (!m) continue;
+      const id = Number(m[4]);
+      const found = byId.get(id);
+      if (found) found.text = m[5];
+      else byId.set(id, { id, stamp: m[1], topic: m[2] || undefined, author: m[3], text: m[5] });
+    }
+  }
+  return [...byId.values()];
+}
+
+export interface ForgetFilter {
+  /** The last n that match the rest. */
+  last?: number;
+  /** Only in this topic (name as recorded; '' = General). */
+  topic?: string;
+  /** Written by this person: "@username" or a name, ignoring case. */
+  author?: string;
+  /** The text contains this, ignoring case. */
+  word?: string;
+  /** The text matches this pattern (case-insensitive). */
+  regex?: RegExp;
+  /** Never these (e.g. the /forget command itself). */
+  except?: number[];
+}
+
+/** The recorded messages a /forget filter picks, oldest first. */
+export function pickMessages(chatId: number, filter: ForgetFilter): RecordedMessage[] {
+  const author = filter.author?.trim().toLowerCase();
+  const word = filter.word?.toLowerCase();
+  const except = new Set(filter.except ?? []);
+  let picked = recordedMessages(chatId).filter((m) => {
+    if (except.has(m.id)) return false;
+    if (filter.topic !== undefined && (m.topic ?? '') !== filter.topic) return false;
+    if (author) {
+      const a = m.author.toLowerCase();
+      if (author.startsWith('@') ? !a.includes(`(${author})`) : !a.includes(author)) return false;
+    }
+    if (word && !m.text.toLowerCase().includes(word)) return false;
+    if (filter.regex && !filter.regex.test(m.text)) return false;
+    return true;
+  });
+  if (filter.last !== undefined) picked = picked.slice(-filter.last);
+  return picked;
 }
 
 // ── Media index ──────────────────────────────────────────────────────

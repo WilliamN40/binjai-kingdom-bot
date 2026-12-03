@@ -44,3 +44,34 @@ test('a deleted message leaves the record: its lines and edits become a marker, 
   assert.equal(t.forgetMessages(chatId, [10], 'again'), 0, 'idempotent');
   assert.equal(t.forgetMessages(chatId, [], 'none'), 0);
 });
+
+test('/forget filters pick the right messages, and a forgotten message loses its quotes in replies', () => {
+  const chatId = -100778;
+  const dir = path.join(t.groupDir(chatId), 'transcript');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, '2026-12-03.txt'),
+    [
+      '[2026-12-03 10:00] [#Parvez] Ann (@ann) [msg 1]: Secret code 1234',
+      '[2026-12-03 10:01] [#Parvez] Bob (@bob) [msg 2]: hello',
+      '[2026-12-03 10:02] Ann (@ann) [msg 3]: in general',
+      '[2026-12-03 10:03] [#Parvez] Cat (@cat) [msg 4, reply to msg 1 by Ann]: (quoting "Secret code") lol',
+      '[2026-12-03 10:04] [#Parvez] Ann (@ann) [msg 1, EDITED]: secret code 9999',
+      '[2026-12-03 10:05] * msg 9 was deleted',
+      '',
+    ].join('\n'),
+  );
+  const ids = (f: Parameters<typeof t.pickMessages>[1]) => t.pickMessages(chatId, f).map((m) => m.id);
+  assert.deepEqual(ids({ word: 'SECRET' }), [1, 4], 'the latest edit counts, and quotes are text too');
+  assert.deepEqual(ids({ author: '@ann' }), [1, 3]);
+  assert.deepEqual(ids({ author: '@an' }), [], 'a username matches whole');
+  assert.deepEqual(ids({ last: 2, topic: 'Parvez' }), [2, 4]);
+  assert.deepEqual(ids({ last: 10, topic: '' }), [3], 'General has no topic tag');
+  assert.deepEqual(ids({ regex: /\d{4}/i, except: [4] }), [1]);
+  assert.equal(t.recordedMessages(chatId).find((m) => m.id === 1)?.text, 'secret code 9999');
+
+  t.forgetMessages(chatId, [1], 'test');
+  const text = fs.readFileSync(path.join(dir, '2026-12-03.txt'), 'utf8');
+  assert.ok(!/secret/i.test(text));
+  assert.ok(text.includes('[msg 4, reply to msg 1 by Ann]: (quote removed) lol'));
+});

@@ -105,6 +105,8 @@ import {
   appendNote,
   appendTranscript,
   forgetMessages,
+  pickMessages,
+  type ForgetFilter,
   deleteGroupData,
   findMedia,
   findMember,
@@ -210,6 +212,7 @@ export const GROUP_COMMANDS = [
   { command: 'callok', description: 'Owner: who may OK phone_talk call cards (/callok managers|members)' },
   { command: 'version', description: 'Which version of the bot is running' },
   { command: 'machine', description: "Status of this group's own machine; /machine reset rebuilds it" },
+  { command: 'forget', description: 'Erase messages from my record: reply /forget, or /forget last N | @name | word | regex (preview, then confirm)' },
   { command: 'qwen', description: 'Owner/managers: local Qwen model, not Claude; can change files, memory, rules (/qwen [think] <task>, /qwen undo)' },
   { command: 'secret', description: 'List secrets, or add a key: /secret NAME value (owner/managers; best in DM)' },
   { command: 'status', description: 'Show what the secretary is recording' },
@@ -1194,6 +1197,8 @@ function noteAnswerOutcome(api: Api, ok: boolean, reason = ''): void {
 
 /** Answers and scheduled tasks currently running; shutdown waits for this to reach zero. */
 let inFlight = 0;
+/** The last /forget preview in each group: its command and the bot's preview, removed on confirm. */
+const forgetPreviews = new Map<number, { ids: number[]; at: number }>();
 /** Groups with a /qwen run going (one at a time per group), and that run's id (for /qwen stop). */
 const qwenBusy = new Map<number, string>();
 /** What the last /qwen run in each group changed, for /qwen undo (kept until the bot restarts). */
@@ -2704,28 +2709,133 @@ async function handleGroupCommand(
       await say('📕 Secretary mode is off. I have stopped recording and reminders are paused; the existing record is kept. /enable turns me back on, /forget erases the record.');
       return;
 
-    case 'forget':
-      if (!isOwner(msg.from?.id)) {
-        await say("Only the bot's owner can erase the record.");
+    case 'forget': {
+      // One message (a reply), many (owner/managers: last n, a person, a word, a pattern; preview
+      // first, then "confirm"), or everything (owner: "/forget everything confirm"). Owner, Parvez, 3 Dec.
+      const words = args.split(/\s+/).filter(Boolean);
+      const confirmed = words[words.length - 1]?.toLowerCase() === 'confirm';
+      if (confirmed) words.pop();
+      const head = (words[0] ?? '').toLowerCase();
+      const forgotten = msg.reply_to_message && !msg.reply_to_message.forum_topic_created ? msg.reply_to_message : undefined;
+      const by = `/forget by ${senderLabel(senderOf(msg))}`;
+
+      if (head === 'everything') {
+        if (!isOwner(msg.from?.id)) {
+          await say("Only the bot's owner can erase the whole record.");
+          return;
+        }
+        if (!confirmed) {
+          await say('This permanently deletes everything I have for this group: the record, notes, reminders and workspace files. Send "/forget everything confirm" to go ahead.');
+          return;
+        }
+        if (sandboxEnabled() && group.sandboxUid !== undefined) {
+          await clearSandbox(chatId, group.sandboxUid).catch((error) => {
+            console.error(`[Secretary] Could not clear the workspace of ${chatId}:`, (error as Error).message);
+          });
+        }
+        deleteGroupData(chatId);
+        forgetSchedules(chatId);
+        forgetHooks(chatId);
+        forgetSecrets(chatId);
+        forgetMcpServers(chatId);
+        removeGroup(chatId);
+        await say('🗑 Everything I had for this group has been erased and recording is off.');
         return;
       }
-      if (args.toLowerCase() !== 'confirm') {
-        await say('This permanently deletes everything I have for this group: the record, notes, reminders and workspace files. Send "/forget confirm" to go ahead.');
+
+      if (forgotten && !head) {
+        const writer = forgotten.from?.id;
+        if (!canManage(group, msg.from?.id) && (writer === undefined || writer !== msg.from?.id)) {
+          await say('Only the person who wrote that message, the owner or a manager can make me forget it.');
+          return;
+        }
+        const erased = forgetMessages(chatId, [forgotten.message_id], by);
+        await say(
+          erased
+            ? `🧽 Forgot msg ${forgotten.message_id}: its words, media and any quotes of it are gone from my record (search drops it at the next hourly catch-up). The message itself stays in Telegram.`
+            : `Msg ${forgotten.message_id} is not in my record (already forgotten, or never recorded).`,
+        );
         return;
       }
-      if (sandboxEnabled() && group.sandboxUid !== undefined) {
-        await clearSandbox(chatId, group.sandboxUid).catch((error) => {
-          console.error(`[Secretary] Could not clear the workspace of ${chatId}:`, (error as Error).message);
-        });
+
+      const usage =
+        'What should I forget? (it leaves my record and search; Telegram keeps the messages)\n' +
+        '• reply /forget to a message: that message (its writer, the owner or a manager)\n' +
+        '• /forget last 20: the last 20 messages in this topic\n' +
+        '• /forget last 20 @name: that person\'s last 20, in any topic\n' +
+        '• /forget @name: everything that person wrote\n' +
+        '• /forget word <text>: every message containing the text\n' +
+        '• /forget regex <pattern>: every message matching the pattern\n' +
+        'Each shows how many first; add "confirm" at the end to do it (owner or managers). ' +
+        '/forget everything confirm erases the whole record (owner).';
+      if (!head) {
+        await say(usage);
+        return;
       }
-      deleteGroupData(chatId);
-      forgetSchedules(chatId);
-      forgetHooks(chatId);
-      forgetSecrets(chatId);
-      forgetMcpServers(chatId);
-      removeGroup(chatId);
-      await say('🗑 Everything I had for this group has been erased and recording is off.');
+      if (head === 'confirm' || (confirmed && !words.length)) {
+        await say('"/forget confirm" no longer erases everything. Say what to forget and add confirm, e.g. /forget last 20 confirm; the whole record is /forget everything confirm.');
+        return;
+      }
+      if (!canManage(group, msg.from?.id)) {
+        await say('Only the owner or a manager can forget several messages at once. To forget one of your own, reply /forget to it.');
+        return;
+      }
+      const filter: ForgetFilter = { except: [msg.message_id] };
+      try {
+        if (head === 'last') {
+          const n = Number(words[1]);
+          if (!Number.isInteger(n) || n < 1 || n > 2000) throw new Error('Use /forget last <1-2000> [@name].');
+          filter.last = n;
+          if (words[2]) filter.author = words[2];
+          else filter.topic = recorded.topic ?? '';
+        } else if (head.startsWith('@')) {
+          filter.author = head;
+          if (words[1]) {
+            const n = Number(words[1]);
+            if (!Number.isInteger(n) || n < 1 || n > 2000) throw new Error('Use /forget @name [<how many, newest first>].');
+            filter.last = n;
+          }
+        } else if (head === 'word') {
+          const text = args.trim().replace(/^word\s+/i, '').replace(/\s+confirm$/i, '').trim();
+          if (text.length < 2) throw new Error('Use /forget word <text> (at least 2 characters).');
+          filter.word = text;
+        } else if (head === 'regex') {
+          const pattern = args.trim().replace(/^regex\s+/i, '').replace(/\s+confirm$/i, '').trim();
+          if (!pattern || pattern.length > 200) throw new Error('Use /forget regex <pattern> (at most 200 characters).');
+          filter.regex = new RegExp(pattern, 'i');
+        } else {
+          throw new Error(usage);
+        }
+      } catch (error) {
+        await say((error as Error).message.startsWith('Invalid regular expression') ? `That pattern does not work: ${(error as Error).message}` : (error as Error).message);
+        return;
+      }
+      const picked = pickMessages(chatId, filter);
+      if (!picked.length) {
+        await say('Nothing in my record matches that.');
+        return;
+      }
+      if (!confirmed) {
+        const sample = picked
+          .slice(-5)
+          .map((m) => `• msg ${m.id} ${m.author.replace(/\s*\(@[^)]*\)/, '')}: ${m.text.slice(0, 80)}`)
+          .join('\n');
+        const text = `That is ${picked.length} message(s), e.g.:\n${sample}\n\nSend the same command with "confirm" at the end to forget them. This preview and the commands are removed then too.`;
+        const sent = await sendPlain(api, target, text.slice(0, 4000));
+        recordBotMessage(ctx.me, sent, text, `reply to /${command} by ${senderOf(msg).name}`, recorded.topic);
+        // The preview quotes what is to be forgotten, and the command may name it (a word, a pattern):
+        // both go with the confirmation.
+        forgetPreviews.set(chatId, { ids: [msg.message_id, sent.message_id], at: Date.now() });
+        return;
+      }
+      const preview = forgetPreviews.get(chatId);
+      forgetPreviews.delete(chatId);
+      const trail = [msg.message_id, ...(preview && Date.now() - preview.at < 3600_000 ? preview.ids : [])];
+      const erased = forgetMessages(chatId, [...picked.map((m) => m.id), ...trail], by);
+      for (const id of trail) await api.deleteMessage(chatId, id).catch(() => undefined);
+      await say(`🧽 Forgot ${picked.length} message(s) (${erased} record line(s)), and removed this /forget's commands and preview. Search drops them at the next hourly catch-up; Telegram keeps the forgotten messages themselves.`);
       return;
+    }
 
     case 'welcome': {
       if (!(await isAdminOrOwner(ctx, msg))) {
