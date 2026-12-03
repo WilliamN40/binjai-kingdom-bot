@@ -447,6 +447,12 @@ function writeNotes(chatId: number, notes: Note[]): void {
   atomicWriteFileSync(notesPath(chatId), notes.map((n) => n.line).join('\n') + (notes.length ? '\n' : ''));
 }
 
+/** Put back an earlier copy of the notes (full lines, as listNotes gives them), e.g. to undo a change. */
+export function restoreNoteLines(chatId: number, lines: string[]): void {
+  ensureGroupDir(chatId);
+  atomicWriteFileSync(notesPath(chatId), lines.join('\n') + (lines.length ? '\n' : ''));
+}
+
 /** Remove notes by number. Returns the ones removed. */
 export function removeNotes(chatId: number, numbers: number[]): Note[] {
   const notes = listNotes(chatId);

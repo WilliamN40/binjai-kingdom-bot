@@ -68,7 +68,7 @@ import { jobGate, serverLoad, SoftSemaphore, type JobLimits } from './capacity.j
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { busyPrivateChats } from '../claude/request-queue.js';
 import { clearSandbox, readSandboxFile, runInSandbox, sandboxEnabled, sandboxMachineAction, uploadToSandbox } from './sandbox.js';
-import { askQwen, parseQwen } from './qwen.js';
+import { applyQwenActions, askQwen, parseQwen, undoQwen, type QwenUndo } from './qwen.js';
 import { formatUsage, logUsage, usageOfFailure, usageOfRun, type UsageBase } from './usage.js';
 import { RunTrace } from './run-trace.js';
 import { forgetSecrets, listSecrets, migrateSecrets, removeSecret, setSecret } from './secrets.js';
@@ -208,7 +208,7 @@ export const GROUP_COMMANDS = [
   { command: 'callok', description: 'Owner: who may OK phone_talk call cards (/callok managers|members)' },
   { command: 'version', description: 'Which version of the bot is running' },
   { command: 'machine', description: "Status of this group's own machine; /machine reset rebuilds it" },
-  { command: 'qwen', description: 'Owner/managers: ask the local Qwen model directly, not Claude (/qwen [think] <question>)' },
+  { command: 'qwen', description: 'Owner/managers: local Qwen model, not Claude; can change files, memory, rules (/qwen [think] <task>, /qwen undo)' },
   { command: 'secret', description: 'List secrets, or add a key: /secret NAME value (owner/managers; best in DM)' },
   { command: 'status', description: 'Show what the secretary is recording' },
   { command: 'help', description: 'How to use the secretary' },
@@ -1175,6 +1175,8 @@ function noteAnswerOutcome(api: Api, ok: boolean, reason = ''): void {
 let inFlight = 0;
 /** Groups with a /qwen run going (one at a time per group). */
 const qwenBusy = new Set<number>();
+/** What the last /qwen run in each group changed, for /qwen undo (kept until the bot restarts). */
+const qwenUndo = new Map<number, QwenUndo>();
 
 export function answersInFlight(): number {
   return inFlight;
@@ -2927,13 +2929,26 @@ async function handleGroupCommand(
         await say("Only the bot's owner or a manager can use /qwen.");
         return;
       }
+      if (args.trim().toLowerCase() === 'undo') {
+        const undo = qwenUndo.get(chatId);
+        if (!undo) {
+          await say('There is no /qwen change to undo (only the last run can be undone, until the bot restarts).');
+          return;
+        }
+        qwenUndo.delete(chatId);
+        const done = undoQwen(chatId, undo);
+        await say(done.length ? `↩️ Put back what the last /qwen changed: ${done.join(', ')}. (Files it changed in the workspace are not put back.)` : 'The last /qwen run changed nothing that can be put back.');
+        return;
+      }
       const replied = msg.reply_to_message && !msg.reply_to_message.forum_topic_created ? msg.reply_to_message : undefined;
       const request = parseQwen(args, replied ? (replied.text ?? replied.caption ?? '') : undefined);
       if (!request) {
         await say(
-          '/qwen <question> asks the local Qwen model (Qwen3.5-9B on this server) directly, not Claude. ' +
-            'Reply to a message with /qwen <instruction> to include that message. /qwen think <question> lets it reason first (much slower). ' +
-            'It runs on the server CPU, so an answer takes 1–4 minutes.',
+          '/qwen <task> gives a task to the local Qwen model (Qwen3.5-9B on this server) instead of Claude. ' +
+            "It has a shell in the group's workspace (files, skills, hook scripts, the chat record to read) and can change Claude's memory notes, house rules, effort, model, silent hours, quiet reactions and hook switches. " +
+            'Every change is listed with its answer, and /qwen undo puts the last run\'s changes back. ' +
+            'Reply to a message with /qwen <instruction> to include that message; /qwen think <task> lets it reason first. ' +
+            'It runs on the server CPU: a plain answer takes 1–4 minutes, a task with several steps up to 25.',
         );
         return;
       }
@@ -2952,11 +2967,14 @@ async function handleGroupCommand(
       const asker = senderOf(msg);
       void (async () => {
         try {
-          await say(`🧠 Local Qwen is on it (runs on the server CPU: about 1–4 minutes${request.think ? ', longer while it thinks' : ''}).`);
-          const answer = await askQwen(chatId, sandboxUidFor(chatId), request, asker.username ?? asker.name);
-          await say(`🧠 Qwen (local model, not Claude):
-
-${answer}`);
+          await say(`🧠 Local Qwen is on it (runs on the server CPU: 1–4 minutes for an answer, longer for a task with steps${request.think ? ' or while it thinks' : ''}).`);
+          const result = await askQwen(chatId, sandboxUidFor(chatId), request, asker.username ?? asker.name);
+          const applied = result.actions.length ? applyQwenActions(chatId, result.actions, `${senderLabel(asker)} via /qwen`) : undefined;
+          if (applied && Object.keys(applied.undo).length) qwenUndo.set(chatId, applied.undo);
+          const changes = applied?.lines.length
+            ? `\n\nChanges to the Claude assistant:\n${applied.lines.join('\n')}${Object.keys(applied.undo).length ? '\n(/qwen undo puts these back.)' : ''}`
+            : '';
+          await say(`🧠 Qwen (local model, not Claude):\n\n${result.answer}${changes}`);
         } catch (error) {
           await say(`Local Qwen could not run: ${(error as Error).message}`).catch(() => undefined);
         } finally {
