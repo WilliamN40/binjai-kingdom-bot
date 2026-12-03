@@ -118,6 +118,7 @@ import {
   transcriptStats,
 } from './transcript.js';
 import { detectTrigger } from './trigger.js';
+import { deletedByCall, unsendCommandOf, recordedAuthor, redactMessages } from './redact.js';
 import { passOnText, RunInbox, SteerRegistry, steerText, type SteerTarget } from './steering.js';
 import {
   MEMBER_MIN_DAYS,
@@ -210,6 +211,7 @@ export const GROUP_COMMANDS = [
   { command: 'version', description: 'Which version of the bot is running' },
   { command: 'machine', description: "Status of this group's own machine; /machine reset rebuilds it" },
   { command: 'qwen', description: 'Owner/managers: local Qwen model, not Claude; can change files, memory, rules (/qwen [think] <task>, /qwen undo)' },
+  { command: 'unsend', description: 'Reply to a message: delete it and remove it from the record (yours; managers: any). /forget as a reply works too' },
   { command: 'secret', description: 'List secrets, or add a key: /secret NAME value (owner/managers; best in DM)' },
   { command: 'status', description: 'Show what the secretary is recording' },
   { command: 'help', description: 'How to use the secretary' },
@@ -1016,6 +1018,24 @@ export function takeChosenReaction(chatId: number, messageId: number): boolean {
   return chosenReactions.delete(`${chatId}:${messageId}`);
 }
 
+/** Blank deleted messages in the record; a failure there must never break the delete itself. */
+function redactQuietly(chatId: number, ids: number[], by: string): number {
+  try {
+    return redactMessages(chatId, ids, by).lines;
+  } catch (error) {
+    console.error(`[Secretary] Could not redact msg ${ids.join(', ')} in ${chatId}:`, (error as Error).message);
+    return 0;
+  }
+}
+
+/** A message deleted through the telegram tool: an event line without its text, and the text redacted. */
+function forgetDeleted(chatId: number, ids: number[], label: string, topic: string | undefined): void {
+  if (!isGroupEnabled(chatId)) return;
+  // Messages that never reached the record (a forward made only to look at a sticker) leave no trace.
+  if (!redactQuietly(chatId, ids, label)) return;
+  appendTranscript(chatId, new Date(), `* msg ${ids.join(', msg ')} ${ids.length > 1 ? 'were' : 'was'} removed by ${label}`, topic);
+}
+
 function telegramCaller(
   api: Api,
   me: BotFullInfo,
@@ -1034,6 +1054,9 @@ function telegramCaller(
     if (movedFrom !== null) console.log(`[Telegram] ${chatId} ${label}: ${method} aimed at bot-free topic ${movedFrom}, posted in ${payload.message_thread_id ?? 'General'} instead`);
     const result = await callTelegram(api, method, payload);
     if (method === 'setMessageReaction') noteChosenReaction(chatId, payload.message_id, payload.reaction);
+    // A message the bot deleted leaves the record too (its text, not its header).
+    const removed = deletedByCall(method, payload, chatId);
+    if (removed.length) forgetDeleted(chatId, removed, label, topic);
     for (const sent of sentMessages(result)) {
       const poll = (sent as { poll?: { id: string; question: string; options: Array<{ text: string }>; is_anonymous: boolean } }).poll;
       if (poll) {
@@ -2279,8 +2302,13 @@ async function applyHookActions(
             await api.deleteMessage(chatId, id);
             const who = id === msg.message_id ? ` from ${senderOf(msg).name}` : '';
             appendTranscript(chatId, new Date(), `* msg ${id}${who} was removed by the hook "${hook.name}"`, topic);
+            redactQuietly(chatId, [id], `hook ${hook.name}`);
             break;
           }
+          case 'forget':
+            if (!hookMayModerate(group, hook)) break;
+            forgetDeleted(chatId, action.message_ids, `the hook "${hook.name}" (already deleted in Telegram)`, topic);
+            break;
           case 'pin':
             if (!hookMayModerate(group, hook)) break;
             await api.pinChatMessage(chatId, action.message_id ?? msg.message_id, { disable_notification: true });
@@ -2367,6 +2395,11 @@ async function applyEventActions(
           if (action.message_id === undefined || !mayModerate()) break;
           await api.deleteMessage(chatId, action.message_id);
           appendTranscript(chatId, new Date(), `* msg ${action.message_id} was removed by ${label}`, schedule.topic);
+          redactQuietly(chatId, [action.message_id], label);
+          break;
+        case 'forget':
+          if (!mayModerate()) break;
+          forgetDeleted(chatId, action.message_ids, `${label} (already deleted in Telegram)`, schedule.topic);
           break;
         case 'pin':
           if (action.message_id !== undefined && mayModerate()) {
@@ -2579,6 +2612,7 @@ function helpText(me: BotFullInfo): string {
     '• /hooks — scripts that react to messages; /hooks off <name> switches one off',
     '• /usage [days] — Claude plan limits (5-hour and weekly) and who used how much (a hook may draw it as a picture; /usage text always gives the text)',
     '• /wallet — call payment limits and payers. /wallet series lists approvals and /wallet revoke-series <id> stops one. Owner: /wallet allow @name [condition], /wallet revoke @name',
+    '• /unsend (or /forget as a reply) — reply to a message to delete it and remove its text from my record (your own; owner/managers: anyone\'s). Messages you delete yourself in Telegram stay in my record, because Telegram does not tell bots',
     '• /stop — stop the answer I am working on',
     '• /queue — background jobs in line; owner/managers move one with /queue top <id> or /queue <id> <place>',
     '• /status — what I am recording',
@@ -3490,6 +3524,62 @@ async function reportAccountCheck(api: Api, where: Target, check: NonNullable<Se
   await sendPlain(api, where, text).catch(() => {});
 }
 
+/**
+ * /unsend, as a reply to a message (or "/unsend 123 456"): the bot deletes that message in
+ * Telegram and blanks its text in the record, then deletes the /unsend itself and posts
+ * nothing. A member may forget their own messages; the owner and managers anyone's,
+ * including the bot's. Telegram does not tell bots when a member deletes a message, so this
+ * is how a member's deletion reaches the record.
+ */
+async function handleUnsend(api: Api, me: BotFullInfo, group: GroupState, msg: Message, given: number[]): Promise<void> {
+  const chatId = msg.chat.id;
+  const who = senderOf(msg);
+  const manager = canManage(group, msg.from?.id);
+  const replied = msg.reply_to_message && !msg.reply_to_message.forum_topic_created ? msg.reply_to_message : undefined;
+  const ids = given.length ? given : replied ? [replied.message_id] : [];
+  const { target, moved } = answerTargetOf(group, msg);
+  const say = async (text: string): Promise<void> => {
+    const body = moved ? `${who.username ? `@${who.username} ` : ''}${text}` : text;
+    const sent = await sendPlain(api, target, body).catch(() => undefined);
+    if (sent) recordBotMessage(me, sent, body, `reply to /unsend by ${who.name}`, topicOf(sent) ?? topicOf(msg));
+  };
+  if (!ids.length) {
+    await say('Reply /unsend to the message you want gone (or send /unsend <msg number>): I delete it and remove its text from my record.');
+    return;
+  }
+  if (!manager) {
+    const mine = (id: number): boolean => {
+      if (replied && replied.message_id === id) return !msg.sender_chat && replied.from?.id === msg.from?.id && !replied.from?.is_bot;
+      const author = recordedAuthor(chatId, id);
+      return !!author && !msg.sender_chat && author === senderLabel(who);
+    };
+    const notMine = ids.filter((id) => !mine(id));
+    if (notMine.length) {
+      await say(`You can only /unsend your own messages (msg ${notMine.join(', ')} ${notMine.length > 1 ? "aren't" : "isn't"}); the owner or a manager can remove anyone's.`);
+      return;
+    }
+  }
+  const failed: number[] = [];
+  for (const id of ids) {
+    try {
+      await api.deleteMessage(chatId, id);
+    } catch (error) {
+      // Already gone (deleted by its author) is fine; anything else is reported.
+      const description = error instanceof GrammyError ? error.description : (error as Error).message;
+      if (!/not found/i.test(description)) failed.push(id);
+    }
+  }
+  const lines = redactQuietly(chatId, ids, `/unsend by ${who.name}`);
+  appendTranscript(chatId, new Date(), `* ${who.name} used /unsend on msg ${ids.join(', msg ')}`, topicOf(msg));
+  await api.deleteMessage(chatId, msg.message_id).catch(() => {});
+  if (failed.length) {
+    await say(
+      `Removed from my record${lines ? '' : ' (it was not in it)'}, but Telegram would not let me delete msg ${failed.join(', ')} ` +
+        '(bots can only delete messages less than 48 hours old). Please delete it yourself.',
+    );
+  }
+}
+
 /** /secret sent in the group: remove the message, keep it out of the record, then act on it. */
 async function handleSecretInGroup(ctx: Context, group: GroupState | undefined, msg: Message, args: string): Promise<void> {
   const deleted = await ctx.api.deleteMessage(msg.chat.id, msg.message_id).then(
@@ -3821,6 +3911,19 @@ export async function secretaryMiddleware(ctx: Context, next: NextFunction): Pro
   if (secret) {
     await handleSecretInGroup(ctx, isGroupEnabled(chat.id) ? getGroup(chat.id) : undefined, msg, secret.args);
     return;
+  }
+
+  // /unsend (as a reply, or with msg numbers): delete a message and blank it in the record.
+  const unsendParsed = !edited && isGroupEnabled(chat.id) ? unsendCommandOf(msg.text, ctx.me.username) : undefined;
+  const isReply = !!msg.reply_to_message && !msg.reply_to_message.forum_topic_created;
+  // "/forget" counts only as a reply or with msg numbers; alone it is still the owner's erase-everything command.
+  const unsend = unsendParsed && (!unsendParsed.alias || unsendParsed.ids.length || isReply) ? unsendParsed : undefined;
+  if (unsend) {
+    const unsendGroup = getGroup(chat.id);
+    if (unsendGroup) {
+      await handleUnsend(ctx.api, ctx.me, unsendGroup, msg, unsend.ids);
+      return;
+    }
   }
 
   let recorded: Recorded = {};

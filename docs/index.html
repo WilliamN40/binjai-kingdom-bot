@@ -1786,6 +1786,11 @@
             <p>Add MCP servers by asking, and hand over API keys with /secret (deleted from the chat at once, never recorded). New tools without touching code; ones that spend money can be limited to the owner and managers.</p>
           </div>
           <div class="feature-card" data-category="core">
+            <div class="feature-icon">🧹</div>
+            <h3>Deleted Means Gone</h3>
+            <p>A message the bot deletes (a hook, a script, its own tools) loses its text in the record: the header stays so threads still read, the text becomes [deleted], and copies in the workspace drop it too. Members reply /unsend (or /forget) to remove their own messages; owner and managers can remove any. Messages deleted straight in Telegram can be caught up by a scheduled script that prints a forget action.</p>
+          </div>
+          <div class="feature-card" data-category="core">
             <div class="feature-icon">🧠</div>
             <h3>Skills It Writes Itself</h3>
             <p>The secretary keeps reusable know-how for each group as skills in its workspace and loads them on every question. Only the skill text is loaded, so nothing in the workspace can change the bot's settings.</p>
@@ -2064,6 +2069,10 @@
             <div class="command-row">
               <code class="command-code">/catchup</code>
               <span class="command-desc">What happened since you last wrote</span>
+            </div>
+            <div class="command-row">
+              <code class="command-code">/unsend [msg number]</code> <code class="command-code">/forget (as a reply)</code>
+              <span class="command-desc">Reply to a message: the bot deletes it and removes its text from the record (your own; owner/managers: anyone's)</span>
             </div>
             <div class="command-row">
               <code class="command-code">/reminders</code>

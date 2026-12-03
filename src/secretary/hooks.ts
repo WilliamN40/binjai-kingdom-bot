@@ -118,6 +118,11 @@ export type HookAction =
   /** Without message_id: the message the hook is running on. With it: an earlier message in the group. */
   | { do: 'delete'; message_id?: number }
   | { do: 'pin'; message_id?: number }
+  /**
+   * Blank messages in the record without touching Telegram (owner/managers' hooks and scripts only):
+   * for messages members already deleted themselves, which Telegram does not report to bots.
+   */
+  | { do: 'forget'; message_ids: number[] }
   | { do: 'note'; text: string }
   | { do: 'ask'; prompt: string }
   /** Any Telegram Bot API method that anyone may use (see telegram-api.ts), pointed at this group. */
@@ -473,6 +478,12 @@ export function parseActions(stdout: string): HookAction[] {
       case 'pin': {
         const id = action.message_id;
         actions.push(typeof id === 'number' && Number.isInteger(id) && id > 0 ? { do: action.do, message_id: id } : { do: action.do });
+        break;
+      }
+      case 'forget': {
+        const raw = Array.isArray(action.message_ids) ? action.message_ids : [action.message_id];
+        const ids = raw.filter((id): id is number => typeof id === 'number' && Number.isInteger(id) && id > 0).slice(0, 50);
+        if (ids.length) actions.push({ do: 'forget', message_ids: ids });
         break;
       }
       case 'ask':
