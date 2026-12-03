@@ -13,7 +13,7 @@ import { config } from '../config.js';
 import { processMessageForTelegram, splitMessage } from '../telegram/markdown.js';
 import type { ImageAttachment } from '../providers/types.js';
 import { askSecretary, describeSettings, messageLinkBase, type StartedJob } from './agent.js';
-import { describePending, type PendingChange } from './aircon.js';
+import { describePending, mentionsAircon, taskAirconUser, type PendingChange } from './aircon.js';
 import { AIRCON_LOGIN_IN_GROUP, airconCardButtons, airconReply, carriesAirconLogin, handleAirconCallback, handleAirconPrivate } from './aircon-chat.js';
 import { defaultModel, describeModelSetting, fastModel, routerEnabled, type RouteInput } from './model-router.js';
 import { lastRunModel, modelOfBotMessage, noteRunModel } from './run-models.js';
@@ -217,7 +217,7 @@ export const GROUP_COMMANDS = [
   { command: 'forget', description: 'Erase messages from my record: reply /forget, or /forget last N | @name | word | regex (preview, then confirm)' },
   { command: 'qwen', description: 'Owner/managers: local Qwen model, not Claude; can change files, memory, rules (/qwen [think] <task>, /qwen undo)' },
   { command: 'secret', description: 'List secrets, or add a key: /secret NAME value (owner/managers; best in DM)' },
-  ...(config.SECRETARY_AIRCON ? [{ command: 'aircon', description: 'Your own hall aircon: /aircon on|off|24|fan high|off in 2h (link it in DM first)' }] : []),
+  ...(config.SECRETARY_AIRCON ? [{ command: 'aircon', description: 'Your own hall aircon: /aircon on|off|24|fan high|off in 2h|off at 6am daily (link it in DM first)' }] : []),
   { command: 'status', description: 'Show what the secretary is recording' },
   { command: 'help', description: 'How to use the secretary' },
 ];
@@ -1394,6 +1394,8 @@ async function answer(
           // hook's hand-over, and not a run resumed after a restart (its saved question may hold
           // what others added while it worked).
           ownWords: ask.viaHook || attempt > 1 ? undefined : ask.question,
+          // "ok turn it on again", written as a reply to the bot's own message about the aircon.
+          followsAircon: replied?.from?.id === me.id && mentionsAircon(replied.text ?? replied.caption),
           showAirconCard: ask.viaHook ? undefined : airconCardShower(api, me, group, target, answerTopic),
           viewImage: imageViewer(api, chatId),
           fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
@@ -2563,6 +2565,8 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
           topic: schedule.topic,
           threadId: schedule.threadId,
           scheduled: true,
+          // Its creator's aircon, if they gave it to exactly this task; otherwise none.
+          airconFor: config.SECRETARY_AIRCON ? taskAirconUser(chatId, schedule) : undefined,
           paymentSchedule: schedule,
           scheduledRunId: randomUUID(),
           showPayment: approvedSeries ? paymentShower(api, me, target, schedule.topic) : undefined,
@@ -2631,7 +2635,7 @@ function helpText(me: BotFullInfo): string {
     lines.splice(
       lines.indexOf(''),
       0,
-      '• /aircon — your own NTU hall aircon: /aircon on, off, 24, fan high, off in 2h (link it once in a private chat with me: /aircon login <NTU email>)',
+      '• /aircon — your own NTU hall aircon: /aircon on, off, 24, fan high, off in 2h, off at 6am daily (link it once in a private chat with me: /aircon login <NTU email>)',
     );
   }
   if (sandboxEnabled()) {

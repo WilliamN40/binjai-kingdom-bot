@@ -8,11 +8,14 @@
  * Whose aircon it is comes from one place only: the Telegram user id of the person acting. Their
  * session token is a personal account (personal.ts), so it never reaches a group's machine, a
  * prompt or the record. This file knows nothing about Telegram; aircon-chat.ts is the glue.
+ *
+ * The rule for everything here: the owner of an aircon may do anything with it, and set up anything
+ * to act on it for them (timers, repeating timers, a scheduled task they allowed). Nobody else can.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { personalAccount, removePersonalAccount, setPersonalAccount } from './personal.js';
@@ -415,11 +418,21 @@ export async function unlink(userId: number, endSession: boolean): Promise<strin
   }
   removePersonalAccount(userId, SERVICE);
   cancelTimers(userId, 'all');
+  revokeTasks(userId, 'all');
   console.log(`[Aircon] user ${userId} unlinked their aircon`);
-  return `Your aircon is unlinked here${note}. Your timers are cancelled.`;
+  return `Your aircon is unlinked here${note}. Your timers and task permissions are cancelled.`;
 }
 
-// ── A change waiting for its owner's tap ─────────────────────────────
+// ── Something waiting for its owner's tap ────────────────────────────
+
+/** When a timer acts: once after some minutes, or again and again on set weekdays at a local time. */
+export interface Repeat {
+  /** 0 = Sunday … 6 = Saturday. */
+  days: number[];
+  hour: number;
+  minute: number;
+}
+export type TimerWhen = { afterMinutes: number } | { repeat: Repeat };
 
 export interface PendingChange {
   id: string;
@@ -428,8 +441,10 @@ export interface PendingChange {
   chatId: number;
   threadId?: number;
   changes: AirconChanges;
-  /** Carry it out this many minutes after the tap instead of at once. */
-  afterMinutes?: number;
+  /** Carry it out later (a timer) instead of at once. */
+  when?: TimerWhen;
+  /** Instead of a change: let this scheduled task of theirs use their aircon by itself. */
+  task?: { id: string; text: string };
   createdAt: number;
 }
 
@@ -446,9 +461,18 @@ export function requestConfirmation(input: Omit<PendingChange, 'id' | 'createdAt
   return pending;
 }
 
+export function describeWhen(when: TimerWhen): string {
+  return 'repeat' in when ? describeRepeat(when.repeat) : `in ${formatMinutes(when.afterMinutes)}`;
+}
+
+/** What a card asks, without the question mark (the card keeps this line once it is answered). */
+export function pendingSubject(p: PendingChange): string {
+  if (p.task) return `❄️ Let scheduled task [${p.task.id}] control ${p.who}'s aircon by itself each time it runs\n"${p.task.text.replace(/\s+/g, ' ').slice(0, 400)}"`;
+  return `❄️ ${p.who}'s aircon: ${describeChanges(p.changes)}${p.when ? ` ${describeWhen(p.when)}` : ''}`;
+}
+
 export function describePending(p: PendingChange): string {
-  const when = p.afterMinutes ? ` in ${formatMinutes(p.afterMinutes)}` : '';
-  return `❄️ ${p.who}'s aircon: ${describeChanges(p.changes)}${when}?\nOnly ${p.who} can confirm this (within 10 minutes).`;
+  return `${pendingSubject(p)}?\nOnly ${p.who} can confirm this (within 10 minutes).`;
 }
 
 /** Takes the card when its owner answers it. Whose aircon it is was fixed when the card was made; only that person's tap counts. */
@@ -463,7 +487,60 @@ export function answerConfirmation(id: string, fromUserId: number, now = Date.no
   return { kind: 'ok', pending };
 }
 
-// ── Timers: one change at a set time, carried out without Claude ─────
+// ── Local time ───────────────────────────────────────────────────────
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/** The weekday (0 = Sunday) and minutes since midnight in the bot's timezone. */
+function localClock(ms: number, timeZone: string): { weekday: number; minutes: number } {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-GB', { timeZone, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms)).map((p) => [p.type, p.value]),
+  );
+  return { weekday: WEEKDAYS.indexOf(parts.weekday), minutes: Number(parts.hour) * 60 + Number(parts.minute) };
+}
+
+/**
+ * Minutes from now until the clock next shows hour:minute in the bot's timezone: the next time at
+ * all, or on a given weekday (0 = Sunday), or tomorrow.
+ */
+export function minutesUntil(at: { hour: number; minute: number }, now = new Date(), timeZone = config.SECRETARY_TIMEZONE, day?: number | 'tomorrow'): number {
+  const current = localClock(now.getTime(), timeZone);
+  const sameDay = at.hour * 60 + at.minute - current.minutes;
+  if (day === 'tomorrow') return sameDay + 1440;
+  if (day !== undefined) {
+    const diff = ((day - current.weekday + 7) % 7) * 1440 + sameDay;
+    return diff <= 0 ? diff + 7 * 1440 : diff;
+  }
+  return sameDay <= 0 ? sameDay + 1440 : sameDay;
+}
+
+/** The next moment (ms) a repeating timer acts, strictly after `now`. */
+export function nextOccurrence(repeat: Repeat, now = Date.now(), timeZone = config.SECRETARY_TIMEZONE): number {
+  let minutes = minutesUntil(repeat, new Date(now), timeZone);
+  for (let i = 0; i < 8; i++) {
+    const when = Math.floor((now + minutes * 60_000) / 60_000) * 60_000;
+    if (repeat.days.includes(localClock(when, timeZone).weekday)) return when;
+    minutes += 1440;
+  }
+  throw new Error('A repeating timer needs at least one day of the week.');
+}
+
+const pad = (n: number) => String(n).padStart(2, '0');
+
+export function describeRepeat(repeat: Repeat): string {
+  const days = [...new Set(repeat.days)].sort((a, b) => a - b);
+  const set = days.join(',');
+  const which = days.length === 7 ? 'every day' : set === '1,2,3,4,5' ? 'on weekdays' : set === '0,6' ? 'at weekends' : `every ${days.map((d) => WEEKDAYS[d]).join(', ')}`;
+  return `${which} at ${pad(repeat.hour)}:${pad(repeat.minute)}`;
+}
+
+export function repeatProblem(repeat: Repeat): string | undefined {
+  if (!Array.isArray(repeat.days) || !repeat.days.length || repeat.days.some((d) => !Number.isInteger(d) || d < 0 || d > 6)) return 'A repeating timer needs its days of the week.';
+  if (!Number.isInteger(repeat.hour) || repeat.hour < 0 || repeat.hour > 23 || !Number.isInteger(repeat.minute) || repeat.minute < 0 || repeat.minute > 59) return 'That is not a time of day.';
+  return undefined;
+}
+
+// ── Timers: a change at a set time, once or repeating, carried out without Claude ──
 
 export interface AirconTimer {
   id: string;
@@ -473,11 +550,14 @@ export interface AirconTimer {
   chatId: number;
   threadId?: number;
   changes: AirconChanges;
+  /** When it acts next (ms). */
   at: number;
+  /** Set for a repeating timer; a one-off has none and is removed once it has acted. */
+  repeat?: Repeat;
 }
 
-const MAX_TIMERS = 5;
-export const MAX_TIMER_MINUTES = 24 * 60;
+const MAX_TIMERS = 30;
+export const MAX_TIMER_MINUTES = 366 * 24 * 60;
 /** A timer that came due while the bot was down still runs if it is no later than this. */
 const TIMER_GRACE_MS = 15 * 60_000;
 
@@ -504,22 +584,28 @@ function saveTimers(): void {
 }
 
 export function formatMinutes(minutes: number): string {
-  const h = Math.floor(minutes / 60);
+  const d = Math.floor(minutes / 1440);
+  const h = Math.floor((minutes % 1440) / 60);
   const m = minutes % 60;
-  return h ? (m ? `${h} h ${m} min` : `${h} h`) : `${m} min`;
+  return [d ? `${d} d` : '', h ? `${h} h` : '', m || (!d && !h) ? `${m} min` : ''].filter(Boolean).join(' ');
 }
 
-export function addTimer(input: Omit<AirconTimer, 'id' | 'at'>, afterMinutes: number, now = Date.now()): AirconTimer {
-  const problem = changesProblem(input.changes);
+export function addTimer(input: Omit<AirconTimer, 'id' | 'at' | 'repeat'>, when: TimerWhen, now = Date.now()): AirconTimer {
+  const problem = changesProblem(input.changes) ?? ('repeat' in when ? repeatProblem(when.repeat) : undefined);
   if (problem) throw new Error(problem);
-  if (!Number.isInteger(afterMinutes) || afterMinutes < 1 || afterMinutes > MAX_TIMER_MINUTES) throw new Error('A timer is set 1 minute to 24 hours ahead.');
+  if (!('repeat' in when) && (!Number.isInteger(when.afterMinutes) || when.afterMinutes < 1 || when.afterMinutes > MAX_TIMER_MINUTES)) {
+    throw new Error('A timer is set at least 1 minute and at most a year ahead.');
+  }
   if (!hasAircon(input.userId)) throw new NotLinked();
   const all = loadTimers();
   if (all.filter((t) => t.userId === input.userId).length >= MAX_TIMERS) throw new Error(`You already have ${MAX_TIMERS} aircon timers. Cancel one first: /aircon timers`);
-  const timer: AirconTimer = { ...input, id: randomBytes(2).toString('hex'), at: now + afterMinutes * 60_000 };
+  const timer: AirconTimer =
+    'repeat' in when
+      ? { ...input, id: randomBytes(2).toString('hex'), at: nextOccurrence(when.repeat, now), repeat: { ...when.repeat, days: [...new Set(when.repeat.days)].sort((a, b) => a - b) } }
+      : { ...input, id: randomBytes(2).toString('hex'), at: now + when.afterMinutes * 60_000 };
   all.push(timer);
   saveTimers();
-  console.log(`[Aircon] user ${input.userId} set timer ${timer.id}: ${describeChanges(input.changes)} in ${afterMinutes} min`);
+  console.log(`[Aircon] user ${input.userId} set timer ${timer.id}: ${describeChanges(input.changes)} ${describeWhen(when)}`);
   return timer;
 }
 
@@ -538,14 +624,116 @@ export function cancelTimers(userId: number, which: string): number {
   return removed;
 }
 
-/** Timers whose time has come, removed from the list. `late` ones are too old to act on. */
+/**
+ * Timers whose time has come. A one-off is removed; a repeating one moves on to its next time.
+ * `late` ones came due too long ago (the bot was down) and are not acted on.
+ */
 export function takeDueTimers(now = Date.now()): Array<{ timer: AirconTimer; late: boolean }> {
   const all = loadTimers();
   const due = all.filter((t) => t.at <= now);
   if (!due.length) return [];
-  timers = all.filter((t) => t.at > now);
+  const taken = due.map((timer) => ({ timer: { ...timer }, late: now - timer.at > TIMER_GRACE_MS }));
+  timers = all.filter((t) => t.at > now || t.repeat);
+  for (const t of timers) if (t.at <= now && t.repeat) t.at = nextOccurrence(t.repeat, now);
   saveTimers();
-  return due.map((timer) => ({ timer, late: now - timer.at > TIMER_GRACE_MS }));
+  return taken;
+}
+
+// ── Scheduled tasks their owner let use the aircon ───────────────────
+
+/**
+ * A scheduled task (schedule.ts) runs the assistant with nobody asking, so by default it has no
+ * aircon. The person who created a task can let that one task control their own unit. The
+ * permission is tied to the task exactly as it was allowed (id, creation time, creator, text):
+ * anything else, including a task remade with other words, has none.
+ */
+export interface TaskRef {
+  id: string;
+  kind: string;
+  text: string;
+  createdAt: string;
+  createdById?: number;
+}
+
+interface TaskPermission {
+  userId: number;
+  who: string;
+  chatId: number;
+  taskId: string;
+  fingerprint: string;
+  text: string;
+  allowedAt: string;
+}
+
+let permissions: TaskPermission[] | null = null;
+
+function permissionsPath(): string {
+  return path.join(config.DATA_DIR, 'aircon-tasks.json');
+}
+
+function loadPermissions(): TaskPermission[] {
+  if (permissions) return permissions;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(permissionsPath(), 'utf8'));
+    permissions = Array.isArray(parsed) ? (parsed as TaskPermission[]) : [];
+  } catch {
+    permissions = [];
+  }
+  return permissions;
+}
+
+function savePermissions(): void {
+  fs.mkdirSync(config.DATA_DIR, { recursive: true });
+  atomicWriteFileSync(permissionsPath(), JSON.stringify(loadPermissions(), null, 2), { mode: 0o600 });
+}
+
+const fingerprintOf = (task: TaskRef): string => createHash('sha256').update([task.id, task.createdAt, String(task.createdById), task.text].join('\n')).digest('hex');
+
+/** Why this person cannot let this task use their aircon, or undefined. */
+export function taskProblem(userId: number, task: TaskRef | undefined): string | undefined {
+  if (!task) return 'There is no scheduled task with that id in this group.';
+  if (task.kind !== 'task') return 'Only a scheduled task (the assistant running an instruction) can be given the aircon; for a plain "do this at that time" use an aircon timer.';
+  if (task.createdById !== userId) return 'Only the person who set up a scheduled task can let it use their own aircon.';
+  if (!hasAircon(userId)) return HOW_TO_LINK;
+  return undefined;
+}
+
+export function allowTask(userId: number, who: string, chatId: number, task: TaskRef): void {
+  const problem = taskProblem(userId, task);
+  if (problem) throw new Error(problem);
+  permissions = loadPermissions().filter((p) => !(p.chatId === chatId && p.taskId === task.id));
+  permissions.push({ userId, who, chatId, taskId: task.id, fingerprint: fingerprintOf(task), text: task.text.slice(0, 300), allowedAt: new Date().toISOString() });
+  savePermissions();
+  console.log(`[Aircon] user ${userId} let scheduled task ${task.id} in ${chatId} use their aircon`);
+}
+
+/** Whose aircon this task may control when it runs: its creator's, if they allowed exactly this task. */
+export function taskAirconUser(chatId: number, task: TaskRef): number | undefined {
+  const p = loadPermissions().find((x) => x.chatId === chatId && x.taskId === task.id);
+  if (!p || task.kind !== 'task' || task.createdById !== p.userId || p.fingerprint !== fingerprintOf(task)) return undefined;
+  return hasAircon(p.userId) ? p.userId : undefined;
+}
+
+export function revokeTasks(userId: number, which: string): number {
+  const all = loadPermissions();
+  const keep = all.filter((p) => p.userId !== userId || (which !== 'all' && p.taskId !== which.toLowerCase()));
+  const removed = all.length - keep.length;
+  if (removed) {
+    permissions = keep;
+    savePermissions();
+  }
+  return removed;
+}
+
+/** The tasks a person has allowed. `exists` says whether a task is still there; those that are gone are dropped. */
+export function listAllowedTasks(userId: number, exists: (chatId: number, taskId: string) => boolean): Array<{ chatId: number; taskId: string; text: string }> {
+  const all = loadPermissions();
+  const keep = all.filter((p) => exists(p.chatId, p.taskId));
+  if (keep.length !== all.length) {
+    permissions = keep;
+    savePermissions();
+  }
+  return keep.filter((p) => p.userId === userId).map((p) => ({ chatId: p.chatId, taskId: p.taskId, text: p.text }));
 }
 
 // ── The /aircon command, parsed ──────────────────────────────────────
@@ -555,12 +743,25 @@ export type AirconCommand =
   | { kind: 'usage'; limit: number }
   | { kind: 'login'; email: string }
   | { kind: 'token'; token: string }
-  | { kind: 'cancel'; which: string }
-  | { kind: 'set'; changes: AirconChanges; afterMinutes?: number; at?: { hour: number; minute: number } }
+  | { kind: 'cancel' | 'revoke'; which: string }
+  | {
+      kind: 'set';
+      changes: AirconChanges;
+      /** "in 2h" */
+      afterMinutes?: number;
+      /** "at 18:30", optionally with `day` (one-off) or `repeat` (those weekdays, every week). */
+      at?: { hour: number; minute: number };
+      day?: number | 'tomorrow';
+      repeat?: number[];
+    }
   | { kind: 'error'; text: string };
 
 const FAN_WORDS: Record<string, FanLevel> = {
   a: 'A', auto: 'A', l: 'L', low: 'L', lm: 'LM', m: 'M', med: 'M', medium: 'M', mid: 'M', mh: 'MH', h: 'H', high: 'H', max: 'H',
+};
+
+const DAY_WORDS: Record<string, number> = {
+  sun: 0, sunday: 0, mon: 1, monday: 1, tue: 2, tues: 2, tuesday: 2, wed: 3, wednesday: 3, thu: 4, thur: 4, thurs: 4, thursday: 4, fri: 5, friday: 5, sat: 6, saturday: 6,
 };
 
 export const AIRCON_USAGE =
@@ -570,23 +771,24 @@ export const AIRCON_USAGE =
   '/aircon fan auto|low|lm|medium|mh|high\n' +
   '/aircon swing on|off\n' +
   'Several at once: /aircon on 24 fan high\n' +
-  'Later: /aircon off in 2h, /aircon on 24 at 18:30 (once, up to 24 hours ahead)\n' +
-  '/aircon timers, /aircon cancel <id>|all\n' +
+  'Later, once: /aircon off in 2h, /aircon on 24 at 18:30, /aircon off at 6am tomorrow, /aircon on at 7pm sat, /aircon off in 3d\n' +
+  'Repeating: /aircon off at 6am daily, /aircon on 24 at 18:00 weekdays, /aircon off at 9am every mon,wed,fri\n' +
+  '/aircon timers, /aircon cancel <id>|all, /aircon revoke <task id>|all\n' +
   '/aircon usage [n], /aircon topups, /aircon inbox\n' +
   'In a private chat with me: /aircon login <NTU email>, /aircon unlink, /aircon logout';
 
-const TIME_UNIT = /^(h|hours?|hrs?|m|min|mins|minutes)$/;
-const COMPACT_DURATION = /^(\d+(h|hours?|hrs?|m|min|mins|minutes))+$/;
+const TIME_UNIT = /^(d|days?|h|hours?|hrs?|m|min|mins|minutes)$/;
+const COMPACT_DURATION = /^(\d+(d|days?|h|hours?|hrs?|m|min|mins|minutes))+$/;
 
-/** "2h", "90m", "1h30m" as minutes; undefined if it is not a length of time. */
+/** "2h", "90m", "1h30m", "3d" as minutes; undefined if it is not a length of time. */
 function parseDuration(word: string): number | undefined {
-  const m = word.replace(/hours?|hrs?/g, 'h').replace(/minutes|mins|min/g, 'm').match(/^(?:(\d{1,2})h)?(?:(\d{1,4})m)?$/);
-  if (!m || (m[1] === undefined && m[2] === undefined)) return undefined;
-  return Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0);
+  const m = word.replace(/days?/g, 'd').replace(/hours?|hrs?/g, 'h').replace(/minutes|mins|min/g, 'm').match(/^(?:(\d{1,3})d)?(?:(\d{1,2})h)?(?:(\d{1,4})m)?$/);
+  if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined)) return undefined;
+  return Number(m[1] ?? 0) * 1440 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
 }
 
 /** "18:30", "18.30", "6pm", "6:30pm" as a time of day. */
-function parseClock(word: string): { hour: number; minute: number } | undefined {
+export function parseClock(word: string): { hour: number; minute: number } | undefined {
   const m = word.match(/^(\d{1,2})(?:[:.](\d{2}))?(am|pm)?$/);
   if (!m) return undefined;
   let hour = Number(m[1]);
@@ -623,6 +825,8 @@ export function parseAirconCommand(args: string): AirconCommand {
       return { kind: 'timers' };
     case 'cancel':
       return words[1] ? { kind: 'cancel', which: words[1] } : bad('Which timer? /aircon cancel <id> or /aircon cancel all');
+    case 'revoke':
+      return words[1] ? { kind: 'revoke', which: words[1] } : bad('Which scheduled task? /aircon revoke <task id> or /aircon revoke all');
     case 'unlink':
       return { kind: 'unlink' };
     case 'logout':
@@ -637,9 +841,13 @@ export function parseAirconCommand(args: string): AirconCommand {
   const changes: AirconChanges = {};
   let afterMinutes: number | undefined;
   let at: { hour: number; minute: number } | undefined;
+  const days: number[] = [];
+  let every = false;
+  let tomorrow = false;
   for (let i = 0; i < words.length; i++) {
     const word = words[i];
     const next = words[i + 1];
+    const dayList = word.split(',').filter(Boolean);
     if (word === 'on' || word === 'off') {
       if (changes.power) return bad('Say on or off once.');
       changes.power = word;
@@ -653,7 +861,7 @@ export function parseAirconCommand(args: string): AirconCommand {
       changes.swing = next;
       i++;
     } else if (word === 'in') {
-      // "in 2h", "in 1h30m", "in 90 min", "in 1 h 30 min", "in 45" (minutes). A bare number after a
+      // "in 2h", "in 1h30m", "in 90 min", "in 3 days", "in 45" (minutes). A bare number after a
       // length of time is left alone: in "off in 2h 24" the 24 is not minutes.
       const parts: string[] = [];
       for (;;) {
@@ -673,33 +881,58 @@ export function parseAirconCommand(args: string): AirconCommand {
         } else break;
       }
       afterMinutes = parseDuration(parts.join(''));
-      if (afterMinutes === undefined || afterMinutes < 1 || afterMinutes > MAX_TIMER_MINUTES) return bad('How long from now? E.g. "in 45m" or "in 2h" (up to 24 hours).');
+      if (afterMinutes === undefined || afterMinutes < 1 || afterMinutes > MAX_TIMER_MINUTES) return bad('How long from now? E.g. "in 45m", "in 2h" or "in 3d".');
     } else if (word === 'at') {
       at = parseClock(next ?? '');
-      if (!at) return bad('At what time? E.g. "at 18:30" or "at 6pm".');
+      if (!at) return bad('At what time? E.g. "at 18:30" or "at 6am".');
       i++;
-    } else if (word === 'temp' || word === 'temperature' || word === 'set' || word === 'to') {
-      // filler before a number
+    } else if (word === 'daily' || word === 'everyday' || (word === 'every' && next === 'day')) {
+      every = true;
+      days.push(0, 1, 2, 3, 4, 5, 6);
+      if (word === 'every') i++;
+    } else if (word === 'weekdays' || word === 'weekday') {
+      every = true;
+      days.push(1, 2, 3, 4, 5);
+    } else if (word === 'weekends' || word === 'weekend') {
+      every = true;
+      days.push(0, 6);
+    } else if (word === 'every' || word === 'each') {
+      every = true;
+    } else if (word === 'tomorrow' || word === 'tmr' || word === 'tmrw') {
+      tomorrow = true;
+    } else if (dayList.length && dayList.every((d) => d in DAY_WORDS)) {
+      days.push(...dayList.map((d) => DAY_WORDS[d]));
+    } else if (['temp', 'temperature', 'set', 'to', 'today', 'tonight', 'and', 'morning', 'night', 'evening'].includes(word)) {
+      // filler
     } else if (/^\d{1,2}(°?c|°)?$/.test(word)) {
       changes.temperature = Number.parseInt(word, 10);
     } else {
       return bad(`I do not know "${raw[i]}".`);
     }
   }
+  const unique = [...new Set(days)].sort((a, b) => a - b);
+  const repeating = unique.length > 0 && (every || unique.length > 1);
+  if (every && !unique.length) return bad('Every which day? E.g. "daily", "weekdays" or "every mon,wed".');
+  if ((unique.length || tomorrow) && !at) return bad('At what time? E.g. "at 6am daily" or "at 18:30 tomorrow".');
   if (at && afterMinutes !== undefined) return bad('Give either "in …" or "at …", not both.');
+  if (tomorrow && unique.length) return bad('Give either a day of the week or "tomorrow", not both.');
   const problem = changesProblem(changes);
   if (problem) return bad(problem);
-  return { kind: 'set', changes, ...(afterMinutes !== undefined ? { afterMinutes } : {}), ...(at ? { at } : {}) };
+  return {
+    kind: 'set',
+    changes,
+    ...(afterMinutes !== undefined ? { afterMinutes } : {}),
+    ...(at ? { at } : {}),
+    ...(repeating ? { repeat: unique } : unique.length ? { day: unique[0] } : tomorrow ? { day: 'tomorrow' as const } : {}),
+  };
 }
 
-/** Minutes from now until the next time the clock shows hour:minute in the bot's timezone. */
-export function minutesUntil(at: { hour: number; minute: number }, now = new Date(), timeZone = config.SECRETARY_TIMEZONE): number {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now).map((p) => [p.type, p.value]),
-  );
-  const current = Number(parts.hour) * 60 + Number(parts.minute);
-  const diff = (at.hour * 60 + at.minute - current + 1440) % 1440;
-  return diff === 0 ? 1440 : diff;
+/** When a parsed "set" command should act: undefined for now, otherwise the timer it asks for. */
+export function whenOf(command: Extract<AirconCommand, { kind: 'set' }>, now = new Date()): TimerWhen | undefined {
+  if (command.afterMinutes !== undefined) return { afterMinutes: command.afterMinutes };
+  if (!command.at) return undefined;
+  if (command.repeat) return { repeat: { days: command.repeat, ...command.at } };
+  return { afterMinutes: minutesUntil(command.at, now, config.SECRETARY_TIMEZONE, command.day) };
 }
 
 /**
@@ -716,4 +949,5 @@ export function resetAirconState(): void {
   commandTimes.clear();
   pendingChanges.clear();
   timers = null;
+  permissions = null;
 }

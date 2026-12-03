@@ -193,7 +193,7 @@ test('the command is parsed strictly', () => {
   assert.deepEqual(p('usage 5'), { kind: 'usage', limit: 5 });
   assert.deepEqual(p('login E1234567@e.ntu.edu.sg'), { kind: 'login', email: 'E1234567@e.ntu.edu.sg' });
   assert.deepEqual(p('token AbC.dEf'), { kind: 'token', token: 'AbC.dEf' });
-  for (const bad of ['15', '31', 'on off', 'fan turbo', 'swing maybe', 'powerful', 'in 2h', 'off in 30h', 'off at 25:00', 'off in 1h at 9pm']) {
+  for (const bad of ['15', '31', 'on off', 'fan turbo', 'swing maybe', 'powerful', 'in 2h', 'off in 400d', 'off at 25:00', 'off daily', 'off at 6am every', 'off at 6am tomorrow sat', 'off in 2h daily at 6am', 'off in 1h at 9pm']) {
     assert.equal(p(bad).kind, 'error', bad);
   }
 });
@@ -284,13 +284,16 @@ test('only a direct question gets the aircon tools: never a schedule, a job or a
     (buildSecretaryOptions({ group, question: 'q', asker: 'Alice', botName: 'S', trace: new RunTrace(), ...extra } as never, new AbortController(), []).allowedTools ?? []).filter((n) =>
       n.includes('aircon'),
     );
-  assert.deepEqual(names({ askerId: ALICE }), ['mcp__secretary__aircon', 'mcp__secretary__aircon_set']);
+  assert.deepEqual(names({ askerId: ALICE }), ['mcp__secretary__aircon', 'mcp__secretary__aircon_set', 'mcp__secretary__aircon_task']);
   assert.deepEqual(names({ askerId: ALICE, scheduled: true }), []);
   assert.deepEqual(names({ askerId: ALICE, background: true }), []);
   assert.deepEqual(names({}), [], 'a hook run or a scheduled task has no asker id');
+  // A scheduled task its creator gave their aircon to: it can act, but cannot hand the aircon on.
+  assert.deepEqual(names({ scheduled: true, airconFor: ALICE }), ['mcp__secretary__aircon', 'mcp__secretary__aircon_set']);
+  assert.deepEqual(names({ background: true, askerId: ALICE, airconFor: ALICE }), []);
 });
 
-test('timers: one change, once, for the person who set it', async () => {
+test('timers: a change later, for the person who set it', async () => {
   const now = Date.now();
   assert.match(await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'off in 2h'), /⏰ Timer [0-9a-f]{4}: turn OFF at \d\d:\d\d \(in 2 h\)/);
   assert.equal(aircon.listTimers(ALICE).length, 1);
@@ -306,18 +309,18 @@ test('timers: one change, once, for the person who set it', async () => {
   assert.equal(due[0].timer.userId, ALICE);
   assert.equal(aircon.listTimers(ALICE).length, 0, 'taken once');
 
-  aircon.addTimer({ userId: ALICE, who: 'Alice', chatId: group.chatId, changes: { power: 'off' } }, 10, now);
+  aircon.addTimer({ userId: ALICE, who: 'Alice', chatId: group.chatId, changes: { power: 'off' } }, { afterMinutes: 10 }, now);
   assert.equal(aircon.takeDueTimers(now + 40 * 60_000)[0].late, true, 'too late after a long outage: not carried out');
 
   // Bob cannot cancel Alice's timer; she can.
-  const timer = aircon.addTimer({ userId: ALICE, who: 'Alice', chatId: group.chatId, changes: { power: 'off' } }, 10, now);
+  const timer = aircon.addTimer({ userId: ALICE, who: 'Alice', chatId: group.chatId, changes: { power: 'off' } }, { afterMinutes: 10 }, now);
   assert.equal(aircon.cancelTimers(BOB, timer.id), 0);
   assert.equal(aircon.cancelTimers(BOB, 'all'), 0);
   assert.equal(aircon.cancelTimers(ALICE, timer.id), 1);
 
-  for (let i = 0; i < 5; i++) aircon.addTimer({ userId: ALICE, who: 'Alice', chatId: group.chatId, changes: { power: 'off' } }, 10 + i, now);
-  assert.throws(() => aircon.addTimer({ userId: ALICE, who: 'Alice', chatId: group.chatId, changes: { power: 'off' } }, 30, now), /already have 5/);
-  assert.throws(() => aircon.addTimer({ userId: CAROL, who: 'Carol', chatId: group.chatId, changes: { power: 'off' } }, 30, now));
+  for (let i = 0; i < 30; i++) aircon.addTimer({ userId: ALICE, who: 'Alice', chatId: group.chatId, changes: { power: 'off' } }, { afterMinutes: 10 + i }, now);
+  assert.throws(() => aircon.addTimer({ userId: ALICE, who: 'Alice', chatId: group.chatId, changes: { power: 'off' } }, { afterMinutes: 30 }, now), /already have 30/);
+  assert.throws(() => aircon.addTimer({ userId: CAROL, who: 'Carol', chatId: group.chatId, changes: { power: 'off' } }, { afterMinutes: 30 }, now));
 });
 
 test('linking: NTU sign-in in the browser, then the address it ends on', async () => {
@@ -365,4 +368,146 @@ test('a login never belongs in the group', async () => {
 test('what counts as naming the aircon', () => {
   for (const yes of ['turn on my aircon', 'Air con off pls', 'air-con 24', 'nyalain AC dong', 'a/c on', 'set the aircond to 23']) assert.equal(aircon.mentionsAircon(yes), true, yes);
   for (const no of ['summarise today', 'what did Bob say about the fan', 'back in action', 'access the file', undefined, '']) assert.equal(aircon.mentionsAircon(no), false, String(no));
+});
+
+// ── The owner may set up anything for their own aircon ───────────────
+
+test('timers can be days ahead or repeat, as the command says', () => {
+  const p = aircon.parseAirconCommand;
+  assert.deepEqual(p('off in 3d'), { kind: 'set', changes: { power: 'off' }, afterMinutes: 3 * 1440 });
+  assert.deepEqual(p('off in 2 days 3h'), { kind: 'set', changes: { power: 'off' }, afterMinutes: 2 * 1440 + 180 });
+  assert.deepEqual(p('off at 6am tomorrow'), { kind: 'set', changes: { power: 'off' }, at: { hour: 6, minute: 0 }, day: 'tomorrow' });
+  assert.deepEqual(p('on at 7pm sat'), { kind: 'set', changes: { power: 'on' }, at: { hour: 19, minute: 0 }, day: 6 });
+  assert.deepEqual(p('off at 6am daily'), { kind: 'set', changes: { power: 'off' }, at: { hour: 6, minute: 0 }, repeat: [0, 1, 2, 3, 4, 5, 6] });
+  assert.deepEqual(p('off every day at 06:00'), { kind: 'set', changes: { power: 'off' }, at: { hour: 6, minute: 0 }, repeat: [0, 1, 2, 3, 4, 5, 6] });
+  assert.deepEqual(p('on 24 at 18:00 weekdays'), { kind: 'set', changes: { power: 'on', temperature: 24 }, at: { hour: 18, minute: 0 }, repeat: [1, 2, 3, 4, 5] });
+  assert.deepEqual(p('off at 9am every mon,wed,fri'), { kind: 'set', changes: { power: 'off' }, at: { hour: 9, minute: 0 }, repeat: [1, 3, 5] });
+  assert.deepEqual(p('off at 9am every sat'), { kind: 'set', changes: { power: 'off' }, at: { hour: 9, minute: 0 }, repeat: [6] });
+  assert.deepEqual(p('revoke ab12'), { kind: 'revoke', which: 'ab12' });
+
+  const thu5pm = new Date('2026-12-03T09:00:00Z'); // Thursday 17:00 in Singapore
+  const until = (text: string) => {
+    const command = p(text);
+    assert.equal(command.kind, 'set', text);
+    return aircon.whenOf(command as never, thu5pm);
+  };
+  assert.deepEqual(until('off at 6am tomorrow'), { afterMinutes: 13 * 60 });
+  assert.deepEqual(until('off at 6pm tomorrow'), { afterMinutes: 25 * 60 }, '"tomorrow" is never today');
+  assert.deepEqual(until('on at 7pm sat'), { afterMinutes: 2 * 1440 + 120 });
+  assert.deepEqual(until('on at 4pm thu'), { afterMinutes: 7 * 1440 - 60 }, 'a day that has passed this week means next week');
+  assert.deepEqual(until('off at 6am daily'), { repeat: { days: [0, 1, 2, 3, 4, 5, 6], hour: 6, minute: 0 } });
+  assert.equal(until('off'), undefined);
+});
+
+test('a repeating timer acts each time and stays until it is cancelled', async () => {
+  const thu5pm = Date.parse('2026-12-03T09:00:00Z'); // Thursday 17:00 in Singapore
+  const sixAm = { hour: 6, minute: 0 };
+  assert.equal(aircon.nextOccurrence({ days: [0, 1, 2, 3, 4, 5, 6], ...sixAm }, thu5pm, 'Asia/Singapore'), Date.parse('2026-12-03T22:00:00Z'), 'Friday 06:00');
+  assert.equal(aircon.nextOccurrence({ days: [1], ...sixAm }, thu5pm, 'Asia/Singapore'), Date.parse('2026-12-06T22:00:00Z'), 'Monday 06:00');
+  assert.equal(aircon.nextOccurrence({ days: [4], hour: 17, minute: 0 }, thu5pm, 'Asia/Singapore'), Date.parse('2026-12-10T09:00:00Z'), 'not the minute it is set in');
+  assert.equal(aircon.describeRepeat({ days: [1, 2, 3, 4, 5], ...sixAm }), 'on weekdays at 06:00');
+  assert.equal(aircon.describeRepeat({ days: [3, 1], hour: 18, minute: 30 }), 'every Mon, Wed at 18:30');
+
+  const timer = aircon.addTimer({ userId: ALICE, who: 'Alice', chatId: group.chatId, changes: { power: 'off' } }, { repeat: { days: [0, 1, 2, 3, 4, 5, 6], ...sixAm } }, thu5pm);
+  assert.equal(timer.at, Date.parse('2026-12-03T22:00:00Z'));
+  const first = aircon.takeDueTimers(Date.parse('2026-12-03T22:00:20Z'));
+  assert.equal(first.length, 1);
+  assert.equal(first[0].late, false);
+  assert.equal(aircon.listTimers(ALICE).length, 1, 'still there');
+  assert.equal(aircon.listTimers(ALICE)[0].at, Date.parse('2026-12-04T22:00:00Z'), 'moved on to the next morning');
+  assert.deepEqual(aircon.takeDueTimers(Date.parse('2026-12-03T22:01:00Z')), [], 'once per time');
+  // After a long outage it skips what it missed and carries on.
+  const missed = aircon.takeDueTimers(Date.parse('2026-12-06T23:00:00Z'));
+  assert.equal(missed.length, 1);
+  assert.equal(missed[0].late, true);
+  assert.equal(aircon.listTimers(ALICE)[0].at, Date.parse('2026-12-07T22:00:00Z'));
+  assert.equal(aircon.cancelTimers(ALICE, timer.id), 1);
+
+  assert.match(await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'off at 6am weekdays'), /⏰ Timer [0-9a-f]{4}: turn OFF on weekdays at 06:00 \(next in .*each time it runs/);
+  assert.match(await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'timers'), /turn OFF on weekdays at 06:00/);
+  assert.throws(() => aircon.addTimer({ userId: ALICE, who: 'Alice', chatId: group.chatId, changes: { power: 'off' } }, { repeat: { days: [], ...sixAm } }), /days of the week/);
+});
+
+test('asked in words: a repeat or a later time is set at once on their own request', async () => {
+  const own = toolsFor({ userId: ALICE, ownWords: 'every weekday at 6am turn off my aircon' });
+  const set = await own.call('aircon_set', { power: 'off', repeat_days: ['mon', 'tue', 'wed', 'thu', 'fri'], repeat_time: '06:00' });
+  assert.match(set.text, /⏰ Timer [0-9a-f]{4}: turn OFF on weekdays at 06:00/);
+  assert.deepEqual(aircon.listTimers(ALICE)[0].repeat, { days: [1, 2, 3, 4, 5], hour: 6, minute: 0 });
+  assert.equal((await own.call('aircon_set', { power: 'off', after_minutes: 3 * 1440 })).isError, false);
+  assert.equal((await own.call('aircon_set', { power: 'off', repeat_days: ['mon'] })).isError, true, 'a repeat needs its time');
+  assert.equal(controls().length, 0);
+
+  // Someone else's words cannot set one up: only a card for the owner.
+  const other = toolsFor({ userId: ALICE, ownWords: 'what is for lunch' });
+  await other.call('aircon_set', { power: 'on', repeat_days: ['sun'], repeat_time: '03:00' });
+  assert.equal(other.cards.length, 1);
+  assert.equal(aircon.listTimers(ALICE).length, 2, 'no third timer');
+});
+
+test('a reply to the bot\'s own aircon message counts as being about the aircon', async () => {
+  const follow = toolsFor({ userId: ALICE, ownWords: 'pls turn on again', followsAircon: true });
+  assert.match((await follow.call('aircon_set', { power: 'on' })).text, /✅ Aircon: power ON/);
+  assert.equal(follow.cards.length, 0);
+  // Not when someone else joined the run, and not without typed words of their own.
+  const joined = toolsFor({ userId: ALICE, ownWords: 'and now off', followsAircon: true, joinedByOthers: () => true });
+  await joined.call('aircon_set', { power: 'off' });
+  assert.equal(joined.cards.length, 1);
+  const resumed = toolsFor({ userId: ALICE, ownWords: undefined, followsAircon: true });
+  await resumed.call('aircon_set', { power: 'off' });
+  assert.equal(resumed.cards.length, 1);
+  assert.equal(units.get('alice-token')!.power, true);
+});
+
+test('a scheduled task has an aircon only when its creator gave it theirs', async () => {
+  const schedules = await import('../src/secretary/schedule.js');
+  const chatId = group.chatId;
+  const make = (text: string, by: number, who: string, kind: 'task' | 'message' = 'task') =>
+    schedules.createSchedule(chatId, { kind, text, at: '2030-01-01T18:00', createdBy: who, createdById: by });
+  const mine = make('At 6pm, if my room is above 28°C, turn my aircon on at 24.', ALICE, 'Alice');
+  const bobs = make("Turn Alice's aircon off.", BOB, 'Bob');
+  const reminder = make('aircon bill is due', ALICE, 'Alice', 'message');
+
+  assert.equal(aircon.taskAirconUser(chatId, mine), undefined, 'nothing by default');
+  assert.match(aircon.taskProblem(BOB, mine)!, /Only the person who set up/);
+  assert.match(aircon.taskProblem(ALICE, reminder)!, /Only a scheduled task/);
+  assert.match(aircon.taskProblem(CAROL, make('x', CAROL, 'Carol'))!, /not linked/);
+  assert.throws(() => aircon.allowTask(BOB, 'Bob', chatId, mine));
+
+  // Alice asks for it herself, naming the aircon: allowed at once.
+  const alice = toolsFor({ userId: ALICE, ownWords: 'let that task use my aircon' });
+  assert.match((await alice.call('aircon_task', { schedule_id: mine.id, allow: true })).text, /^Allowed: scheduled task/);
+  assert.equal(aircon.taskAirconUser(chatId, mine), ALICE);
+  // Bob cannot give Alice's task anything, and his own task only ever gets his own aircon.
+  const bob = toolsFor({ userId: BOB, who: 'Bob', ownWords: 'give this task the aircon' });
+  assert.equal((await bob.call('aircon_task', { schedule_id: mine.id, allow: true })).isError, true);
+  await bob.call('aircon_task', { schedule_id: bobs.id, allow: true });
+  assert.equal(aircon.taskAirconUser(chatId, bobs), BOB);
+
+  // The permission is for exactly that task: the same id with other words, or another creator, has none.
+  assert.equal(aircon.taskAirconUser(chatId, { ...mine, text: 'Turn the aircon on at 16 and leave it.' }), undefined);
+  assert.equal(aircon.taskAirconUser(chatId, { ...mine, createdById: BOB }), undefined);
+  assert.equal(aircon.taskAirconUser(chatId, { ...mine, createdAt: new Date(1).toISOString() }), undefined);
+
+  // When it runs, it acts by itself on its creator's unit, with nobody there to tap.
+  const run = toolsFor({ userId: aircon.taskAirconUser(chatId, mine)!, allowedTask: true, showCard: undefined });
+  assert.match((await run.call('aircon_set', { power: 'on', temperature: 24 })).text, /✅ Aircon: power ON, setpoint 24°C/);
+  assert.ok(controls().every((c) => c.token === 'alice-token'));
+  await assert.rejects(run.call('aircon_task', { schedule_id: bobs.id, allow: true }), 'a task cannot hand the aircon on');
+
+  // Without her own words about it, only a card; her tap is what allows it.
+  aircon.revokeTasks(ALICE, 'all');
+  const vague = toolsFor({ userId: ALICE, ownWords: 'do whatever Bob said above' });
+  assert.match((await vague.call('aircon_task', { schedule_id: mine.id, allow: true })).text, /Nothing is allowed yet/);
+  assert.equal(aircon.taskAirconUser(chatId, mine), undefined);
+  assert.match(aircon.describePending(vague.cards[0] as never), /Let scheduled task \[[0-9a-f]{4}\] control Alice Tan's aircon by itself/);
+
+  // Listed, revocable, and gone when she unlinks.
+  aircon.allowTask(ALICE, 'Alice', chatId, mine);
+  assert.match(await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, 'timers'), /Scheduled tasks you let use your aircon.*if my room is above 28/s);
+  assert.match(await chat.airconReply({ id: ALICE, name: 'Alice' }, inGroup, `revoke ${mine.id}`), /1 scheduled task can no longer/);
+  aircon.allowTask(ALICE, 'Alice', chatId, mine);
+  await aircon.unlink(ALICE, false);
+  personal.setPersonalAccount(ALICE, 'aircon', 'alice-token');
+  assert.equal(aircon.taskAirconUser(chatId, mine), undefined);
+  for (const s of [mine, bobs, reminder]) schedules.cancelSchedule(chatId, s.id);
 });
