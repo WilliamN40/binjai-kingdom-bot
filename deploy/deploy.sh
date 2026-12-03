@@ -38,7 +38,7 @@ SYSTEMD_DIR=${DEPLOY_SYSTEMD_DIR:-/etc/systemd/system}
 TMP_BASE=${DEPLOY_TMP_DIR:-/var/tmp}
 AUTO_MAX_PER_DAY=${AUTO_DEPLOY_MAX_PER_DAY:-3}
 # Files whose change needs the owner to read it and /deploy by hand (same list as the bot's).
-SENSITIVE_RE='^(Dockerfile|docker-compose\.yml|package(-lock)?\.json|sandbox/|deploy/|\.env\.example|\.dockerignore|src/secretary/(payments|lnbot|sats4ai|bolt11|deploy-review|qwen|qwen-vm)\.ts)'
+SENSITIVE_RE='^(Dockerfile|docker-compose\.yml|package(-lock)?\.json|sandbox/|deploy/|\.env\.example|\.dockerignore|src/secretary/(payments|lnbot|sats4ai|bolt11|deploy-review|qwen|qwen-vm|personal|aircon|aircon-chat)\.ts)'
 
 [ -f "$REQUEST" ] || exit 0
 mv -f "$REQUEST" "$WORK"

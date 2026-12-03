@@ -119,6 +119,9 @@ const envSchema = z.object({
   // MCP servers every group gets, as "name=command; other=command". The commands are tools
   // installed in the sandbox image, e.g. "ntubus=ntubus mcp" for NTU campus buses.
   SECRETARY_BUILTIN_MCP: z.string().default(''),
+  // NTU hall aircon: each person links their own account in a private chat and controls only
+  // their own unit (/aircon, or asking in words). See src/secretary/aircon.ts.
+  SECRETARY_AIRCON: z.string().default('false').transform(toBool),
   // Paying Sats4AI phone calls (see src/secretary/payments.ts). Only in the host .env: no chat
   // command or tool changes these. "off" hides the payment tools, "mock" (default) runs the whole
   // flow but pays nothing, "live" pays from the ln.bot wallet after an allowed payer taps Pay

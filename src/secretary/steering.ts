@@ -137,6 +137,11 @@ export interface SteerTarget {
   deliver(compose: (waiting: boolean) => string, images: ImageAttachment[]): boolean;
   /** Messages passed on to it, marked ✍ until it ends. */
   steered: number[];
+  /**
+   * Set once a message from someone other than the person the run works for was passed to it.
+   * What only that person may trigger by their own words (their aircon) then needs their tap.
+   */
+  joinedByOthers?: boolean;
   isOpen(): boolean;
   /** When the run stopped taking messages, or undefined while it still does. */
   closedAt(): number | undefined;

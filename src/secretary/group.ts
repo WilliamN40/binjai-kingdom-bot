@@ -13,6 +13,8 @@ import { config } from '../config.js';
 import { processMessageForTelegram, splitMessage } from '../telegram/markdown.js';
 import type { ImageAttachment } from '../providers/types.js';
 import { askSecretary, describeSettings, messageLinkBase, type StartedJob } from './agent.js';
+import { describePending, type PendingChange } from './aircon.js';
+import { AIRCON_LOGIN_IN_GROUP, airconCardButtons, airconReply, carriesAirconLogin, handleAirconCallback, handleAirconPrivate } from './aircon-chat.js';
 import { defaultModel, describeModelSetting, fastModel, routerEnabled, type RouteInput } from './model-router.js';
 import { lastRunModel, modelOfBotMessage, noteRunModel } from './run-models.js';
 import { describeContent, formatMessageBody, senderLabel, senderOf, topicNameFromReply } from './format.js';
@@ -215,6 +217,7 @@ export const GROUP_COMMANDS = [
   { command: 'forget', description: 'Erase messages from my record: reply /forget, or /forget last N | @name | word | regex (preview, then confirm)' },
   { command: 'qwen', description: 'Owner/managers: local Qwen model, not Claude; can change files, memory, rules (/qwen [think] <task>, /qwen undo)' },
   { command: 'secret', description: 'List secrets, or add a key: /secret NAME value (owner/managers; best in DM)' },
+  ...(config.SECRETARY_AIRCON ? [{ command: 'aircon', description: 'Your own hall aircon: /aircon on|off|24|fan high|off in 2h (link it in DM first)' }] : []),
   { command: 'status', description: 'Show what the secretary is recording' },
   { command: 'help', description: 'How to use the secretary' },
 ];
@@ -826,6 +829,24 @@ function callApprovalShower(api: Api, me: BotFullInfo, group: GroupState, target
 }
 
 /**
+ * Posts an aircon change as a card with Yes/No buttons (aircon-chat.ts). Whose aircon it is was
+ * fixed by the Telegram id of the person the run works for; only their tap carries it out.
+ * Never in a bot-free topic.
+ */
+function airconCardShower(api: Api, me: BotFullInfo, group: GroupState, target: Target, topic: string | undefined) {
+  return async (pending: PendingChange): Promise<void> => {
+    const text = describePending(pending);
+    const moved = quietRedirect(group, target.threadId);
+    const sent = await api.sendMessage(group.chatId, text, {
+      message_thread_id: moved ? moved.threadId : target.threadId,
+      reply_markup: airconCardButtons(pending),
+      link_preview_options: { is_disabled: true },
+    });
+    recordBotMessage(me, sent, text, `asked ${pending.who} to confirm a change to their own aircon`, topic);
+  };
+}
+
+/**
  * Applies an answer to a call card and shows it on the card. When the asking run no longer waits,
  * the bot places the approved call itself (its transcript is posted like every call's).
  */
@@ -1322,12 +1343,10 @@ async function answer(
       if (other === steerTarget) throw new Error('That is this run.');
       const who = senderLabel(senderOf(msg));
       const text = [ask.question, ...attachments.notes].join('\n');
-      const took = other.deliver(
-        (waiting) =>
-          passOnText({ who, messageId: msg.message_id, text, why, waiting, fromAsker: msg.from?.id !== undefined && other.askerId === msg.from.id }),
-        attachments.images,
-      );
+      const fromAsker = msg.from?.id !== undefined && other.askerId === msg.from.id;
+      const took = other.deliver((waiting) => passOnText({ who, messageId: msg.message_id, text, why, waiting, fromAsker }), attachments.images);
       if (!took) throw new Error('That run has just finished and takes nothing more: answer it yourself.');
+      if (!fromAsker) other.joinedByOthers = true;
       passedOn = true;
       other.steered.push(msg.message_id);
       // Later edits of the message reach that run too.
@@ -1371,6 +1390,11 @@ async function answer(
           showPayment: paymentShower(api, me, target, answerTopic),
           showPaymentSeries: seriesShower(api, me, group, target, answerTopic),
           showCallApproval: callApprovalShower(api, me, group, target, answerTopic),
+          // Only the words the person typed themselves, in the run they started with them: not a
+          // hook's hand-over, and not a run resumed after a restart (its saved question may hold
+          // what others added while it worked).
+          ownWords: ask.viaHook || attempt > 1 ? undefined : ask.question,
+          showAirconCard: ask.viaHook ? undefined : airconCardShower(api, me, group, target, answerTopic),
           viewImage: imageViewer(api, chatId),
           fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
           telegramCall: telegramCaller(api, me, chatId, target.threadId, answerTopic, `asked by ${senderOf(msg).name}`, linkToRun),
@@ -1957,6 +1981,7 @@ async function steerRun(
   const who = senderLabel(senderOf(msg));
   let delivered = 0;
   for (const target of found.targets) {
+    const fromAsker = userId !== undefined && target.askerId === userId;
     const took = target.deliver(
       (waiting) =>
         steerText({
@@ -1967,11 +1992,12 @@ async function steerRun(
           isQuestion: target.questionId === msg.message_id,
           job: target.kind === 'job',
           waiting,
-          fromAsker: userId !== undefined && target.askerId === userId,
+          fromAsker,
         }),
       attachments.images,
     );
     if (!took) continue;
+    if (!fromAsker) target.joinedByOthers = true;
     delivered++;
     target.steered.push(msg.message_id);
     // A later edit of this message reaches the same run.
@@ -2601,6 +2627,13 @@ function helpText(me: BotFullInfo): string {
     '• "Remember that the AGM moved to 20 Dec" — I keep notes',
     '• "Remind us on Friday at 6pm to bring the banner", "Post a recap every Monday at 9am"',
   ];
+  if (config.SECRETARY_AIRCON) {
+    lines.splice(
+      lines.indexOf(''),
+      0,
+      '• /aircon — your own NTU hall aircon: /aircon on, off, 24, fan high, off in 2h (link it once in a private chat with me: /aircon login <NTU email>)',
+    );
+  }
   if (sandboxEnabled()) {
     lines.push('• "Make a spreadsheet of who is coming", "Chart who talks the most" — I can run scripts and send files');
     lines.push('• Reply to a PDF, Word or Excel file and mention me to have it read');
@@ -3375,6 +3408,18 @@ async function handleGroupCommand(
       return;
     }
 
+    case 'aircon': {
+      // The sender's own hall aircon, by their Telegram id; no model involved. Anonymous admins
+      // and channels have no id of their own, so they have no aircon here.
+      if (!config.SECRETARY_AIRCON) return;
+      if (!msg.from || msg.from.is_bot || msg.sender_chat) {
+        await say('I can only tell whose aircon it is when you write as yourself, not anonymously or as a channel.');
+        return;
+      }
+      await say(await airconReply({ id: msg.from.id, name: senderOf(msg).name }, { chatId, threadId: target.threadId, private: false }, args));
+      return;
+    }
+
     case 'help':
     case 'start':
       await say(helpText(ctx.me));
@@ -3880,6 +3925,10 @@ export async function secretaryMiddleware(ctx: Context, next: NextFunction): Pro
     await handleVmCallback(ctx);
     return;
   }
+  if (ctx.callbackQuery?.data?.startsWith('aircon:')) {
+    await handleAirconCallback(ctx);
+    return;
+  }
   if (await handleGroupEvent(ctx)) return;
   if (ctx.myChatMember) {
     await handleMembershipChange(ctx);
@@ -3902,6 +3951,9 @@ export async function secretaryMiddleware(ctx: Context, next: NextFunction): Pro
       await handleSecretInPrivate(ctx, secret.args);
       return;
     }
+    // /aircon, and the sign-in address that finishes linking one: for the sender's own aircon
+    // only, and never passed on to the assistant or any record.
+    if (await handleAirconPrivate(ctx)) return;
     if (/^\/groups(?:@\w+)?\s*$/.test(text) && isOwner(ctx.from?.id)) {
       await handleGroups(ctx);
       return;
@@ -3938,6 +3990,18 @@ export async function secretaryMiddleware(ctx: Context, next: NextFunction): Pro
   const secret = secretCommandOf(msg, ctx.me.username);
   if (secret) {
     await handleSecretInGroup(ctx, isGroupEnabled(chat.id) ? getGroup(chat.id) : undefined, msg, secret.args);
+    return;
+  }
+  // An aircon login typed in the group (or the sign-in address itself) is a credential in the
+  // wrong place: removed, kept out of the record, and the person is sent to the private chat.
+  if (carriesAirconLogin(msg.text ?? msg.caption, ctx.me.username)) {
+    await ctx.api.deleteMessage(chat.id, msg.message_id).catch((error) => {
+      console.warn(`[Aircon] Could not delete a login message in ${chat.id}:`, (error as Error).message);
+    });
+    if (!edited && isGroupEnabled(chat.id)) {
+      const sent = await sendPlain(ctx.api, { chatId: chat.id, threadId: threadIdOf(msg) }, AIRCON_LOGIN_IN_GROUP).catch(() => undefined);
+      if (sent) recordBotMessage(ctx.me, sent, AIRCON_LOGIN_IN_GROUP, `reply to an aircon login sent in the group by ${senderOf(msg).name}`, topicOf(msg));
+    }
     return;
   }
 

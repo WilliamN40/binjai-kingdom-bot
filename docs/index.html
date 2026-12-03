@@ -1800,6 +1800,11 @@
             <h3>NTU Campus Buses</h3>
             <p>Built-in live data for NTU's shuttle loops: next arrivals at any stop, which bus to take between two places, where the buses are and how full, and service notices. Ask it to tell you when your bus is a few minutes away.</p>
           </div>
+          <div class="feature-card" data-category="core">
+            <div class="feature-icon">❄️</div>
+            <h3>Your Own Hall Aircon</h3>
+            <p>Each person links their NTU hall aircon once in a private chat, then switches it, sets the temperature, fan and swing, checks the balance or sets a timer ("off in 2 hours"). The login is kept per Telegram account on the bot's side and never reaches the group's machine, so nobody can control anyone else's unit. Asked in words, a change that the person's own message did not ask for waits for a button only they can tap.</p>
+          </div>
           <div class="feature-card" data-category="media">
             <div class="feature-icon">📲</div>
             <h3>Every Telegram Feature</h3>
@@ -2096,6 +2101,10 @@
             <div class="command-row">
               <code class="command-code">/secret NAME value</code>
               <span class="command-desc">Hand over an API key (best in DM); the message is deleted and never recorded</span>
+            </div>
+            <div class="command-row">
+              <code class="command-code">/aircon [on | off | &lt;16-30&gt; | fan &lt;level&gt; | swing on|off] [in 2h | at 18:30]</code>
+              <span class="command-desc">Your own NTU hall aircon (never anyone else's): no arguments shows status and balance; several changes can be combined; "in"/"at" sets a one-off timer (/aircon timers, /aircon cancel &lt;id&gt;). /aircon usage, topups, inbox show history. Link it first in a private chat: /aircon login &lt;NTU email&gt;; /aircon unlink or logout removes it</span>
             </div>
             <div class="command-row">
               <code class="command-code">/machine [reset]</code>
