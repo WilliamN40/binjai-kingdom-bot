@@ -2060,19 +2060,28 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
   report();
   setInterval(report, 10_000).unref();
 
+  // Deploy notices without a topic (a request written on the host, an old self-deploy setting) go to the
+  // group's answer topic, never #General (owner, 3 Dec).
+  const deployTopic = (chatId: number, threadId: number | null | undefined): number | undefined => {
+    if (threadId) return threadId;
+    const g = getGroup(chatId);
+    return g?.quietAnswerTopic ?? g?.answerTopic ?? undefined;
+  };
+
   // A self-deploy waits silently; if it is still waiting after 15 minutes the chat hears what it waits for
   // (a run waiting on the deploy itself would show up here instead of blocking unseen).
   let autoWait: { sha: string; since: number; waitingFor: string; chatId: number; threadId?: number; told?: boolean } | undefined;
   const check = async () => {
     const waiting = takeDeployWaiting();
     if (waiting && !announceWaiting(waiting)) {
-      autoWait = { sha: waiting.sha, since: Date.now(), waitingFor: waiting.waitingFor, chatId: waiting.chatId, threadId: waiting.threadId ?? undefined };
+      autoWait = { sha: waiting.sha, since: Date.now(), waitingFor: waiting.waitingFor, chatId: waiting.chatId, threadId: deployTopic(waiting.chatId, waiting.threadId) };
     }
     if (autoWait && !autoWait.told && deployPending() && Date.now() - autoWait.since > AUTO_WAIT_NOTICE_MS) {
       autoWait.told = true;
       const text = `⏳ Self-deploy of ${autoWait.sha.slice(0, 7)} has waited ${Math.round((Date.now() - autoWait.since) / 60_000)} minutes for ${autoWait.waitingFor} to finish. If a job is waiting for this deploy, reply to its message telling it to finish now.`;
       await sendPlain(api, { chatId: autoWait.chatId, threadId: autoWait.threadId }, text).catch(() => undefined);
     }
+    if (waiting) waiting.threadId = deployTopic(waiting.chatId, waiting.threadId);
     if (waiting && announceWaiting(waiting)) {
       const text =
         `⏳ Deploy of ${waiting.sha.slice(0, 7)} is waiting for ${waiting.waitingFor} to finish, so nothing gets cut off. ` +
@@ -2088,6 +2097,7 @@ export function startDeployWatcher(api: Api, me: BotFullInfo): void {
     const result = takeDeployResult() as AutoDeployResult | undefined;
     if (!result) return;
     if (autoWait?.sha === result.sha) autoWait = undefined;
+    result.threadId = deployTopic(result.chatId, result.threadId);
     const text = result.auto
       ? finishAutoDeploy(result)
       : result.ok
