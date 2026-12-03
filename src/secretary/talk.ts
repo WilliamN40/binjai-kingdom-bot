@@ -55,7 +55,7 @@ import { config } from '../config.js';
 import { accountEnv, pickAccount } from './accounts.js';
 import { subprocessEnv } from './agent.js';
 import { getGroup, isOwner, listGroups, sandboxUidFor, type GroupState } from './state.js';
-import { groupDir, localTime, memberHistory, memberName } from './transcript.js';
+import { findTopicId, groupDir, localTime, memberHistory, memberName } from './transcript.js';
 import { userMessage } from './steering.js';
 import { quietRedirect } from './quiet-topics.js';
 import { runInSandbox } from './sandbox.js';
@@ -586,14 +586,57 @@ function isKnownMember(chatId: number, userId: number): boolean {
   return Number.isSafeInteger(userId) && userId > 0 && memberName(chatId, userId) !== `user ${userId}`;
 }
 
-async function postInAnswerTopic(api: Api, group: GroupState, text: string, replyTo?: number): Promise<Message> {
-  const moved = quietRedirect(group, group.answerTopic ?? undefined);
-  const threadId = moved ? moved.threadId : (group.answerTopic ?? undefined);
-  return api.sendMessage(group.chatId, text, {
+/**
+ * Thread id (undefined = General) for call records: the group's call topic when set (Steven,
+ * 3 Dec: calls had buried 🤖 Sekre), else its answer topic; a bot-free topic is moved as usual.
+ */
+export function callThread(
+  group: Pick<GroupState, 'callTopic' | 'answerTopic' | 'quietTopics' | 'quietAnswerTopic'>,
+  namedCallTopic?: number,
+): number | undefined {
+  const chosen = group.callTopic ?? namedCallTopic;
+  const wanted = chosen !== undefined ? (chosen === 0 ? undefined : chosen) : (group.answerTopic ?? undefined);
+  const moved = quietRedirect(group, wanted);
+  return moved ? moved.threadId : wanted;
+}
+
+/** Without a call_topic setting, a topic named "Call" (📞 Call, Calls) takes the call records. */
+function namedCallTopic(chatId: number): number | undefined {
+  for (const name of ['📞 Call', 'Call', '📞 Calls', 'Calls']) {
+    const id = findTopicId(chatId, name);
+    if (id !== undefined && id !== 0) return id;
+  }
+  return undefined;
+}
+
+async function postInAnswerTopic(api: Api, group: GroupState, text: string, replyTo?: number, html?: string): Promise<Message> {
+  const threadId = callThread(group, namedCallTopic(group.chatId));
+  const opts = {
     ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
     ...(replyTo !== undefined ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
     link_preview_options: { is_disabled: true },
-  });
+  };
+  if (html !== undefined) {
+    try {
+      return await api.sendMessage(group.chatId, html, { ...opts, parse_mode: 'HTML' });
+    } catch (error) {
+      console.warn(`[Talk] ${group.chatId}: HTML post refused, sending plain:`, (error as Error).message);
+    }
+  }
+  return api.sendMessage(group.chatId, text, opts);
+}
+
+const escHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/**
+ * A transcript part as HTML: its first line (the call's header) stays visible and the turns sit
+ * in a collapsed quote, so each call takes about one line in the topic until someone opens it.
+ */
+export function collapsedPart(part: string): string {
+  const nl = part.indexOf('\n');
+  const head = nl < 0 ? part : part.slice(0, nl);
+  const body = nl < 0 ? '' : part.slice(nl + 1).trim();
+  return body ? `${escHtml(head)}\n<blockquote expandable>${escHtml(body)}</blockquote>` : escHtml(head);
 }
 
 /** Most messages one call's transcript may take (a 10-minute call fits in about four). */
@@ -632,9 +675,10 @@ async function postTranscript(api: Api, group: GroupState, call: Call, seconds: 
     : `Call with ${call.who}`;
   const purpose = call.outgoing ? `\nPurpose: ${call.outgoing.purpose}` : '';
   const header = `📞 ${head} (${m ? `${m}m ` : ''}${seconds % 60}s, ${reason}; their words via speech-to-text, may contain errors)${purpose}`;
-  const [first, ...rest] = transcriptParts(header, call.lines);
-  const sent = await postInAnswerTopic(api, group, first);
-  for (const part of rest) await postInAnswerTopic(api, group, part, sent.message_id);
+  // 3400 leaves room for HTML escaping under Telegram's 4096.
+  const [first, ...rest] = transcriptParts(header, call.lines, 3400);
+  const sent = await postInAnswerTopic(api, group, first, undefined, collapsedPart(first));
+  for (const part of rest) await postInAnswerTopic(api, group, part, sent.message_id, collapsedPart(part));
   // The group's history keeps the whole call under the first message.
   const text = `${header}\n\n${call.lines.join('\n') || '(nothing was said)'}`;
   onPosted?.(group, sent, text, {
@@ -736,7 +780,7 @@ function bridge(api: Api, chatId: number, onPosted?: CallRecordHandler): void {
       if (postedVoicemails.size > 1000) postedVoicemails.delete(postedVoicemails.values().next().value as string);
       const vm = renderVoicemail(chatId, msg);
       try {
-        const sent = await postInAnswerTopic(api, group, vm.text);
+        const sent = await postInAnswerTopic(api, group, vm.text, undefined, collapsedPart(vm.text));
         send({ type: 'vm_ack', id });
         console.log(`[Talk] ${chatId}: voicemail ${id} from ${vm.who} posted`);
         onPosted?.(group, sent, vm.text, {

@@ -412,3 +412,18 @@ test('a long call transcript is split at line ends into several messages, never 
   assert.equal(huge.length, 6);
   assert.match(huge[5], /more line\(s\) left out\)$/);
 });
+
+test('call records go to the call topic when set, else the answer topic, never a bot-free one', () => {
+  assert.equal(talk.callThread({ callTopic: 34696, answerTopic: undefined }), 34696);
+  assert.equal(talk.callThread({ answerTopic: 31714 }), 31714, 'no call topic: the answer topic');
+  assert.equal(talk.callThread({}), undefined, 'neither: General');
+  assert.equal(talk.callThread({ answerTopic: 31714 }, 34696), 34696, 'a topic named Call wins over the answer topic');
+  assert.equal(talk.callThread({ callTopic: 31714 }, 34696), 31714, 'the setting wins over the name');
+  assert.equal(talk.callThread({ callTopic: 0, quietTopics: [0], quietAnswerTopic: 31714 }), 31714, 'a bot-free call topic is moved');
+});
+
+test('a transcript part is posted as a visible header with the turns collapsed, escaped', () => {
+  const html = talk.collapsedPart('📞 Call with Steven <x> (1m)\n\n🗣 Steven: a & b <c>\n🤖 Sekre: ok');
+  assert.equal(html, '📞 Call with Steven &lt;x&gt; (1m)\n<blockquote expandable>🗣 Steven: a &amp; b &lt;c&gt;\n🤖 Sekre: ok</blockquote>');
+  assert.equal(talk.collapsedPart('one line'), 'one line');
+});

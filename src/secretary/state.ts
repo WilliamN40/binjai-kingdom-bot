@@ -32,6 +32,8 @@ export interface GroupState {
   quietTopics?: number[];
   /** Topic (thread id, 0 = General) that receives the answers to questions asked in a quiet topic. */
   quietAnswerTopic?: number;
+  /** Topic (thread id, 0 = General) that receives phone-call transcripts, voicemails and their follow-ups; unset = the answer topic. */
+  callTopic?: number;
   /** Rules for every answer in this group, set from the chat by the owner or a manager. */
   houseRules?: string;
   /** Telegram user ids who may change this group's settings, besides the bot's owners. */
@@ -231,6 +233,7 @@ export function enableGroup(
     answerTopic: existing?.answerTopic,
     quietTopics: existing?.quietTopics,
     quietAnswerTopic: existing?.quietAnswerTopic,
+    callTopic: existing?.callTopic,
     houseRules: existing?.houseRules,
     managers: existing?.managers,
     minRepeatSeconds: existing?.minRepeatSeconds,
@@ -304,6 +307,7 @@ export interface GroupSettingsChange {
   answerTopic?: number | null;
   quietTopics?: number[] | null;
   quietAnswerTopic?: number | null;
+  callTopic?: number | null;
   houseRules?: string | null;
   managers?: number[];
   minRepeatSeconds?: number | null;
@@ -327,6 +331,7 @@ export function updateGroupSettings(chatId: number, change: GroupSettingsChange)
   set('answerTopic');
   set('quietTopics');
   set('quietAnswerTopic');
+  set('callTopic');
   set('houseRules');
   set('minRepeatSeconds');
   set('minTaskRepeatMinutes');
