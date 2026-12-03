@@ -28,8 +28,10 @@ import { EFFORT_LEVELS, getGroup, resolveModel, setGroupEffort, setGroupModel, u
 import { appendNote, editNote, groupDir, listNotes, removeNotes, restoreNoteLines } from './transcript.js';
 
 export const QWEN_MAX_PROMPT = 6000;
-/** jobq may hold the run up to 10 minutes behind other jobs, and the run itself is capped at 25. */
-export const QWEN_TIMEOUT_SECONDS = 37 * 60;
+/** Longest a run may work (owner: long, hard tasks): 3 hours. jobq stops it then. */
+export const QWEN_RUN_SECONDS = 3 * 3600;
+/** jobq may first hold the run up to 10 minutes behind other jobs; then the run; then a margin. */
+export const QWEN_TIMEOUT_SECONDS = 600 + QWEN_RUN_SECONDS + 300;
 /** How often the bot looks at a run in progress. */
 export const QWEN_POLL_MS = 10_000;
 export const HOUSE_RULES_MAX = 3000;
@@ -75,8 +77,8 @@ export const QWEN_START =
   'printf "%s" "$QWEN_PROMPT" > "$r.prompt" && ' +
   // The whole wrapper gets its own session ($0 is the run's file prefix), so nothing that ends the
   // starting command's process group can stop the run or the .rc it writes at the end.
-  "setsid bash -c 'env -u QWEN_PROMPT jobq run --remote -u \"$QWEN_USER\" -n qwen -m 7500 --hard 9500 --max-wait 600 --timeout 1500 " +
-  "-- python3 -I /work/llm/qwen.py \"$0.prompt\" > \"$0.out\" 2> \"$0.err\" < /dev/null; echo $? > \"$0.rc.tmp\"; mv \"$0.rc.tmp\" \"$0.rc\"; rm -f \"$0.prompt\"' " +
+  `setsid bash -c 'env -u QWEN_PROMPT QWEN_DEADLINE_S=${QWEN_RUN_SECONDS - 180} jobq run --remote -u "$QWEN_USER" -n qwen -m 7500 --hard 9500 --max-wait 600 --timeout ${QWEN_RUN_SECONDS} ` +
+  `-- python3 -I /work/llm/qwen.py "$0.prompt" > "$0.out" 2> "$0.err" < /dev/null; echo $? > "$0.rc.tmp"; mv "$0.rc.tmp" "$0.rc"; rm -f "$0.prompt"' ` +
   '"$r" > /dev/null 2>&1 < /dev/null & echo started';
 
 export const QWEN_POLL =
@@ -159,7 +161,7 @@ export function describeProgress(polled: string): string {
 
 /** Why a run ended without an answer, from jobq's lines. */
 export function failureReason(rc: number | null, err: string, timedOut: boolean): string {
-  if (timedOut) return 'it ran longer than 37 minutes';
+  if (timedOut) return `it ran longer than ${Math.round(QWEN_TIMEOUT_SECONDS / 60)} minutes`;
   if (/gave up after waiting/.test(err)) return 'the jobs machine stayed busy with other jobs for 10 minutes';
   const killed = /killed: (.*)/.exec(err)?.[1];
   if (killed) return `jobq stopped it: ${killed.slice(0, 200)}`;

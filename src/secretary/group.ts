@@ -2977,7 +2977,7 @@ async function handleGroupCommand(
             "It has a shell in the group's workspace (files, skills, hook scripts, the chat record to read) and can change Claude's memory notes, house rules, effort, model, silent hours, quiet reactions and hook switches. " +
             'Every change is listed with its answer, and /qwen undo puts the last run\'s changes back. ' +
             'Reply to a message with /qwen <instruction> to include that message; /qwen think <task> lets it reason first; /qwen stop stops a run. ' +
-            'It runs on the server CPU: a plain answer takes 1–4 minutes, a task with several steps up to 25.',
+            'It runs on the server CPU: a plain answer takes 3–5 minutes, a long task with many steps may work up to 3 hours.',
         );
         return;
       }

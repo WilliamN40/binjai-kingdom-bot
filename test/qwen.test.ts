@@ -52,7 +52,7 @@ test('/qwen: started in the background (the runner ends commands after 5 min), t
   assert.deepEqual(ok, { answer: 'done', actions: [{ do: 'note_add', text: 'x' }] });
   assert.equal(calls[0].command, q.QWEN_START);
   assert.ok(!q.QWEN_START.includes(prompt));
-  assert.match(q.QWEN_START, /setsid bash -c 'env -u QWEN_PROMPT jobq run --remote .* -- python3 -I \/work\/llm\/qwen\.py "\$0\.prompt"/);
+  assert.match(q.QWEN_START, /setsid bash -c 'env -u QWEN_PROMPT QWEN_DEADLINE_S=10620 jobq run --remote .* --timeout 10800 -- python3 -I \/work\/llm\/qwen\.py "\$0\.prompt"/);
   assert.equal(calls[0].env!.QWEN_PROMPT, prompt);
   assert.equal(calls[0].env!.QWEN_RUN, 'abc123abc123');
   assert.equal(calls[0].env!.QWEN_THINK, '1');
