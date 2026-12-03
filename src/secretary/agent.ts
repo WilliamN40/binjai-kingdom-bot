@@ -1462,7 +1462,8 @@ function secretaryTools(params: AskParams) {
                   return ok(
                     `Paid. paymentId: ${req.paymentId}. Place the ${req.service} call to ${req.phone} now with this paymentId and durationMinutes ${req.minutes}` +
                       `${paymentSettings().refundAddress ? `, refundAddress "${paymentSettings().refundAddress}"` : ''}. ` +
-                      `Hang up (end it) after at most ${req.maxSeconds} seconds, sooner if the purpose is done: unused time is refunded.`,
+                      `Hang up (end it) after at most ${req.maxSeconds} seconds, sooner if the purpose is done: unused time is refunded. ` +
+                      `Count from when you open the call and never start a wait that could run past that limit: Sats4AI bills whole minutes from the answer, so a call that goes past 60 s costs a second minute.`,
                   );
                 case 'mock_paid':
                   return ok('Approved in MOCK mode: nothing was paid, so do NOT place the call. Tell the asker the flow worked and that real payments are off.');

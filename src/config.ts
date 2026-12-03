@@ -134,7 +134,7 @@ const envSchema = z.object({
   PAY_MAX_FEE_SATS: z.string().default('20').transform(toInt),
   // Longest a call may last, in seconds: the bot hangs up then. The deposit is always the
   // service's minimum (2 minutes for the voice bridge); the unused time is refunded.
-  CALL_MAX_SECONDS: z.string().default('30').transform(toInt),
+  CALL_MAX_SECONDS: z.string().default('59').transform(toInt),
   // Which Sats4AI call services may be paid for: voice_bridge (cheapest: the bot talks),
   // place_call (one-way message), ai_call (Sats4AI's agent talks)
   CALL_ALLOWED_SERVICES: z.string().default('voice_bridge'),
