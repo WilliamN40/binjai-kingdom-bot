@@ -1,0 +1,8 @@
+[Unit]
+Description=Run server commands the owner approved for /qwen (data/qwen-vm/requests)
+
+[Path]
+PathExistsGlob=__APP_DIR__/data/qwen-vm/requests/*.json
+
+[Install]
+WantedBy=multi-user.target

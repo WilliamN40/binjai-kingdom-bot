@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the server commands the owner approved for /qwen
+After=docker.service
+
+[Service]
+Type=oneshot
+Environment=APP_DIR=__APP_DIR__
+ExecStart=/usr/bin/python3 -I __APP_DIR__/deploy/qwen-vm.py
+TimeoutStartSec=20min

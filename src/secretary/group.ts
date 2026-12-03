@@ -69,6 +69,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { busyPrivateChats } from '../claude/request-queue.js';
 import { clearSandbox, readSandboxFile, runInSandbox, sandboxEnabled, sandboxMachineAction, uploadToSandbox } from './sandbox.js';
 import { applyQwenActions, askQwen, parseQwen, undoQwen, type QwenUndo } from './qwen.js';
+import { decideVm, newVmProposal, renderVmCard, renderVmResult, setVmCardMessage, takeVmResults, VM_PER_RUN } from './qwen-vm.js';
 import { formatUsage, logUsage, usageOfFailure, usageOfRun, type UsageBase } from './usage.js';
 import { RunTrace } from './run-trace.js';
 import { forgetSecrets, listSecrets, migrateSecrets, removeSecret, setSecret } from './secrets.js';
@@ -864,6 +865,20 @@ async function callCardRights(
   } catch {
     return { isApprover, hasStanding: false };
   }
+}
+
+/** A tap on a /qwen server-command card. Only the owner's own Telegram id can run it. */
+async function handleVmCallback(ctx: Context): Promise<void> {
+  const query = ctx.callbackQuery!;
+  const m = (query.data ?? '').match(/^qwenvm:([0-9a-f]{16}):(ok|no)$/);
+  const message = query.message;
+  const answer = (text: string, alert = false) => ctx.answerCallbackQuery({ text: text.slice(0, 190), show_alert: alert }).catch(() => undefined);
+  if (!m || !message) return void (await answer('Unknown server command.'));
+  const who = senderLabel({ id: query.from.id, name: [query.from.first_name, query.from.last_name].filter(Boolean).join(' '), username: query.from.username });
+  const decision = decideVm(m[1], query.from.id, who, m[2] === 'ok', Date.now(), message.message_id);
+  if (decision.kind === 'refused') return void (await answer(decision.why, true));
+  await answer(decision.kind === 'approved' ? 'Sent to the server.' : 'Not run.');
+  await ctx.api.editMessageText(message.chat.id, message.message_id, renderVmCard(decision.proposal), { reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
 }
 
 /** A tap on a call card's OK or No. Rights come from the tapping user's Telegram id only. */
@@ -2969,12 +2984,33 @@ async function handleGroupCommand(
         try {
           await say(`🧠 Local Qwen is on it (runs on the server CPU: 1–4 minutes for an answer, longer for a task with steps${request.think ? ' or while it thinks' : ''}).`);
           const result = await askQwen(chatId, sandboxUidFor(chatId), request, asker.username ?? asker.name);
-          const applied = result.actions.length ? applyQwenActions(chatId, result.actions, `${senderLabel(asker)} via /qwen`) : undefined;
+          const isVm = (a: unknown) => (a as { do?: unknown } | null)?.do === 'vm_run';
+          const vmRuns = result.actions.filter(isVm) as Array<{ command?: unknown; why?: unknown }>;
+          const others = result.actions.filter((a) => !isVm(a));
+          const applied = others.length ? applyQwenActions(chatId, others, `${senderLabel(asker)} via /qwen`) : undefined;
           if (applied && Object.keys(applied.undo).length) qwenUndo.set(chatId, applied.undo);
           const changes = applied?.lines.length
             ? `\n\nChanges to the Claude assistant:\n${applied.lines.join('\n')}${Object.keys(applied.undo).length ? '\n(/qwen undo puts these back.)' : ''}`
             : '';
           await say(`🧠 Qwen (local model, not Claude):\n\n${result.answer}${changes}`);
+          for (const [i, v] of vmRuns.entries()) {
+            if (i >= VM_PER_RUN) {
+              await say(`⛔ ${vmRuns.length - VM_PER_RUN} more server command(s) from Qwen were dropped (at most ${VM_PER_RUN} per run).`);
+              break;
+            }
+            try {
+              const proposal = newVmProposal(chatId, target.threadId, String(v.command ?? ''), String(v.why ?? ''), senderLabel(asker));
+              const card = renderVmCard(proposal);
+              const sent = await api.sendMessage(chatId, card, {
+                ...sendOptions(target, true),
+                reply_markup: { inline_keyboard: [[{ text: '✅ Run', callback_data: `qwenvm:${proposal.id}:ok` }, { text: '❌ No', callback_data: `qwenvm:${proposal.id}:no` }]] },
+              });
+              setVmCardMessage(proposal.id, sent.message_id);
+              recordBotMessage(ctx.me, sent, card, 'server command proposed by /qwen', recorded.topic);
+            } catch (error) {
+              await say(`⛔ Server command from Qwen not offered: ${(error as Error).message}`);
+            }
+          }
         } catch (error) {
           await say(`Local Qwen could not run: ${(error as Error).message}`).catch(() => undefined);
         } finally {
@@ -3649,6 +3685,16 @@ export async function syncGroupMenu(api: Api, chatId: number): Promise<void> {
 function startGroupMenus(api: Api): void {
   if (menuApi) return;
   menuApi = api;
+  // Output of server commands the owner approved for /qwen, as the host writes it.
+  setInterval(() => {
+    for (const r of takeVmResults()) {
+      const p = r.proposal;
+      if (p.messageId) void api.editMessageText(p.chatId, p.messageId, renderVmCard(p), { reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
+      void api
+        .sendMessage(p.chatId, renderVmResult(r), sendOptions({ chatId: p.chatId, threadId: p.threadId, replyTo: p.messageId }, true))
+        .catch((error) => console.error('[Secretary] Could not post a server command result:', (error as Error).message));
+    }
+  }, 5000).unref();
   onHooksChanged((chatId) => {
     if (menuApi) void syncGroupMenu(menuApi, chatId);
   });
@@ -3673,6 +3719,10 @@ export async function secretaryMiddleware(ctx: Context, next: NextFunction): Pro
   }
   if (ctx.callbackQuery?.data?.startsWith('payseries:')) {
     await handleSeriesCallback(ctx);
+    return;
+  }
+  if (ctx.callbackQuery?.data?.startsWith('qwenvm:')) {
+    await handleVmCallback(ctx);
     return;
   }
   if (await handleGroupEvent(ctx)) return;
