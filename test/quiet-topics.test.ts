@@ -65,3 +65,20 @@ test("redirects a quiet non-General topic given as a string id", () => {
   );
   assert.equal(payload.message_thread_id, undefined);
 });
+
+test('quiet-topic questions get reaction marks unless turned off', async () => {
+  const { quietMarks } = await import('../src/secretary/quiet-topics.js');
+  const g = { quietTopics: [0], quietAnswerTopic: 31714 };
+  assert.equal(quietMarks(g, undefined), true, 'General question, answered in Sekre: marked');
+  assert.equal(quietMarks(g, 31714), false, 'not a quiet topic: the normal 👀 applies instead');
+  assert.equal(quietMarks({ ...g, quietReactions: false }, undefined), false, 'turned off');
+  assert.equal(quietMarks({ quietTopics: [0] }, undefined), false, 'no answer topic: nothing is moved');
+});
+
+test('a quiet-topic question keeps 👌 only when the run posted its answer', async () => {
+  const { quietDoneReaction } = await import('../src/secretary/quiet-topics.js');
+  assert.equal(quietDoneReaction(1, false, false), '👌');
+  assert.equal(quietDoneReaction(0, false, false), null, 'empty final answer, nothing posted');
+  assert.equal(quietDoneReaction(2, true, false), null, 'passed on: the other run owns the ✍');
+  assert.equal(quietDoneReaction(1, false, true), null, 'failed or stopped');
+});
