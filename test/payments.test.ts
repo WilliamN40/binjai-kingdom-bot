@@ -383,7 +383,7 @@ test('the card shows the real cost (one billed minute + fees) in sats and Singap
   assert.deepEqual(pay.expectedCost(r), { sats: 66, refundSats: 62 });
   assert.equal(r.sgdPerBtc, 115_000);
   const shown = pay.renderPayment(r, d);
-  assert.match(shown.text, /Real cost: about 66 sats ≈ S\$0\.076, even if nobody answers; the other 62 sats come back/);
+  assert.match(shown.text, /Real cost: about 66 sats ≈ S\$0\.076 if answered \(voicemail counts\), and the other 62 sats come back; if nobody answers, only about 4 sats of fees/);
   assert.match(shown.text, /Deposit: 124 sats ≈ S\$0\.14\n/);
   assert.equal(shown.buttons?.[0][0].text, '✅ Pay (costs ~66 sats ≈ S$0.076)');
   assert.equal(pay.sgdText(66, undefined), '');

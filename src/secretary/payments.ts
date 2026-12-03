@@ -244,8 +244,10 @@ async function fetchBtcSgd(): Promise<number | undefined> {
 const TYPICAL_FEE_SATS = 4;
 
 /**
- * What a call really costs: the minutes billed for a call of at most maxSeconds (Sats4AI bills
- * every started minute, also when nobody answers) plus typical fees. The rest of the deposit is refunded.
+ * What an answered call really costs: the minutes billed for a call of at most maxSeconds (Sats4AI
+ * bills every started minute from the answer) plus typical fees. The rest of the deposit is refunded.
+ * Since 2 Dec 2026 (Sats4AI's fix, confirmed by them on 3 Dec) a call nobody answers bills nothing and
+ * the whole deposit comes back, so it costs only the wallet fees; voicemail picking up counts as an answer.
  */
 export function expectedCost(r: Pick<PayRequest, 'amountSats' | 'minutes' | 'maxSeconds'>): { sats: number; refundSats: number } {
   const perMinute = r.amountSats / Math.max(1, r.minutes);
@@ -931,7 +933,7 @@ export function renderPayment(r: PayRequest, deps: PaymentDeps = paymentDeps()):
     `${icon} Call payment #${r.id}: ${describeStatus(r.status)}`,
     `${PAY_SERVICES[r.service].label} to ${r.phone}, at most ${r.maxSeconds} s (Sats4AI deposit ${r.minutes} min; unused time is refunded)`,
     `Deposit: ${r.amountSats} sats${sgdText(r.amountSats, r.sgdPerBtc)}${r.feeSats ? ` + ${r.feeSats} fee` : ''}`,
-    `Real cost: about ${expectedCost(r).sats} sats${sgdText(expectedCost(r).sats, r.sgdPerBtc)}, even if nobody answers; the other ${expectedCost(r).refundSats} sats come back after the call`,
+    `Real cost: about ${expectedCost(r).sats} sats${sgdText(expectedCost(r).sats, r.sgdPerBtc)} if answered (voicemail counts), and the other ${expectedCost(r).refundSats} sats come back; if nobody answers, only about ${TYPICAL_FEE_SATS} sats of fees (the whole deposit comes back)`,
     `Asked by ${r.asker}`,
     `Purpose (written by the bot, check it): ${r.purpose}`,
   ];

@@ -1404,7 +1404,7 @@ function secretaryTools(params: AskParams) {
               if (decision) await showPayment(req).catch(() => undefined);
               if (req.seriesId && req.status === 'awaiting') return failed(`Series payment stopped: ${decision?.toast ?? 'No payment sent.'} Do not place the call.`);
               return ok(
-                `Payment request #${req.id} posted: deposit ${req.amountSats} sats for ${req.minutes} min; the real cost is about ${expectedCost(req).sats} sats${sgdText(expectedCost(req).sats, req.sgdPerBtc)} even if nobody answers (tell the asker that); the call may last at most ${req.maxSeconds} s; to ${req.phone} (${req.mode === 'live' ? 'live' : 'MOCK mode: approving it pays nothing, so no real call can follow unless someone pays the invoice from their own wallet'}). ` +
+                `Payment request #${req.id} posted: deposit ${req.amountSats} sats for ${req.minutes} min; the real cost is about ${expectedCost(req).sats} sats${sgdText(expectedCost(req).sats, req.sgdPerBtc)} if answered (a voicemail picking up counts as answered), and only about 4 sats of wallet fees if nobody answers, since the whole deposit then comes back (tell the asker that); the call may last at most ${req.maxSeconds} s; to ${req.phone} (${req.mode === 'live' ? 'live' : 'MOCK mode: approving it pays nothing, so no real call can follow unless someone pays the invoice from their own wallet'}). ` +
                   `Status: ${describeStatus(req.status)}. ${req.note ?? ''} Call call_payment_status with request_id "${req.id}" for the result and call instructions.`,
               );
             } catch (error) {
