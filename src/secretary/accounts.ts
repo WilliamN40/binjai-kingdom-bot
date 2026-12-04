@@ -18,7 +18,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { accountLoad, forgetAccountReadings, limitedUntil, localWhen, openWindow, recordLimitReached, weekHistory } from './plan-limits.js';
+import { MODEL_WEEK_SHARE_ESTIMATE, accountLoad, forgetAccountReadings, limitedUntil, localWhen, modelWeekView, openWindow, recordLimitReached, weekHistory, type ModelWeekView } from './plan-limits.js';
 
 /** How full an account may get before runs move on to the next one. */
 export const FILL_UP_TO = 0.9;
@@ -419,6 +419,42 @@ export function projectedLeftover(
   return { share, units, rate: source, resetsAt: week.resetsAt, perHour: units / Math.max(1, hours) };
 }
 
+/** What a run on a model with a week of its own (Fable...) has left of that week on an account. */
+export interface ModelRoom extends ModelWeekView {
+  /** Room left in that week, in Pro accounts' worth of WEEKLY allowance (the model week's size is an estimate: see MODEL_WEEK_SHARE_ESTIMATE). */
+  units: number;
+  /** Full for this model: a real reading at FILL_UP_TO or at its limit; an estimate (an upper bound) only at 100%. */
+  full: boolean;
+}
+
+/**
+ * `account`'s room in `model`'s own week, or undefined for a model without one (see
+ * plan-limits.ts "Per-model weekly limits"). A real reading is used when there is one; with none,
+ * the owner's rule of thumb (Fable week = ½ of the weekly allowance) gives an ESTIMATE, marked
+ * `estimated` and shown as "est." in /usage. The model week's size relative to the whole week is
+ * also only known from that rule (1 for a model without one).
+ */
+export function modelRoom(account: number, model: string | undefined, now = Date.now(), plans: Record<number, string> = accountPlans()): ModelRoom | undefined {
+  const view = modelWeekView(account, model, now);
+  if (!view) return undefined;
+  const size = MODEL_WEEK_SHARE_ESTIMATE[view.family] ?? 1;
+  const full = view.rejected || (view.estimated ? view.used >= 1 : view.used >= FILL_UP_TO);
+  return { ...view, full, units: Math.max(0, 1 - view.used) * size * planWeight(account, plans) };
+}
+
+/**
+ * What is ranked for a run on a model with a week of its own: the smaller of the account's
+ * projected weekly leftover and the room left in that model's week, against the reset of the one
+ * that binds, so the allowance that expires soonest is still used first (owner's rule, 4 Dec).
+ * Other runs keep the weekly leftover as it is.
+ */
+export function rankLeftover(left: Leftover, room: ModelRoom | undefined, now = Date.now()): Leftover & { byModel?: boolean } {
+  if (!room || room.units >= left.units) return left;
+  const resetsAt = room.resetsAt ?? left.resetsAt;
+  const hours = Math.max(1, (resetsAt - now) / HOUR_MS);
+  return { ...left, units: room.units, resetsAt, perHour: room.units / hours, byModel: true };
+}
+
 export interface AccountPick {
   account: ClaudeAccount;
   /** Why this one, for logs and /usage. */
@@ -460,22 +496,30 @@ export function explainPick(
   const band = Number.isFinite(config.SECRETARY_ACCOUNT_WEEKLY_BAND) && config.SECRETARY_ACCOUNT_WEEKLY_BAND > 0 ? config.SECRETARY_ACCOUNT_WEEKLY_BAND : 0;
   const big = isBigRun(need);
   const all = claudeAccounts(env).filter((account) => !skip.has(account.index));
-  // At a limit, or parked for this run's model (a model limit the readings do not show).
-  const usable = all.filter((account) => limitedUntil(account.index, now) === undefined && modelParkedUntil(account.index, need.model, now) === undefined);
+  // This run's model's own week (Fable...) per account, when the model has one.
+  const rooms = new Map(all.map((a) => [a.index, modelRoom(a.index, need.model, now, plans)]));
+  // At a limit, at the limit of this run's model's own week, or parked for this run's model (a
+  // model limit no reading showed: PR #46's backstop).
+  const usable = all.filter(
+    (account) => limitedUntil(account.index, now) === undefined && !rooms.get(account.index)?.rejected && modelParkedUntil(account.index, need.model, now) === undefined,
+  );
   const fiveUsed = (a: ClaudeAccount) => openWindow(a.index, 'five_hour', now).used + heldShare(a.index);
   const weekFull = (a: ClaudeAccount) => openWindow(a.index, 'seven_day', now).used >= FILL_UP_TO;
-  const roomyFor = (a: ClaudeAccount) => fiveUsed(a) + runShare(a.index, need, plans) <= FILL_UP_TO && !weekFull(a);
+  const modelFull = (a: ClaudeAccount) => !!rooms.get(a.index)?.full;
+  const roomyFor = (a: ClaudeAccount) => fiveUsed(a) + runShare(a.index, need, plans) <= FILL_UP_TO && !weekFull(a) && !modelFull(a);
   const awakeAll = all.filter((a) => isAwake(a.index, now));
   const awakeIds = awakeAll.map((a) => a.index);
   const roomy = usable.filter((a) => isAwake(a.index, now) && roomyFor(a));
 
   if (roomy.length) {
-    const left = new Map(roomy.map((a) => [a.index, projectedLeftover(a.index, now, awakeIds, plans, env)!]));
+    const left = new Map(roomy.map((a) => [a.index, rankLeftover(projectedLeftover(a.index, now, awakeIds, plans, env)!, rooms.get(a.index), now)]));
     const units = (a: ClaudeAccount) => left.get(a.index)!.perHour;
     const resets = (a: ClaudeAccount) => left.get(a.index)!.resetsAt;
     const describe = (a: ClaudeAccount) => {
       const l = left.get(a.index)!;
-      return `awake, leftover ~${pct(l.share)} at reset (${localWhen(l.resetsAt)}; rate: ${l.rate}; ${(l.perHour * 100).toFixed(2)} pp/h to use it), week ${pct(openWindow(a.index, 'seven_day', now).used)}, 5h ${pct(fiveUsed(a))}${plans[a.index] ? `, ${plans[a.index]}` : ''}`;
+      const room = rooms.get(a.index);
+      const modelWeek = room ? `, ${room.name} week ${room.estimated ? '~' : ''}${pct(room.used)}${room.estimated ? ' est.' : ''}${l.byModel ? ' (binding)' : ''}` : '';
+      return `awake, leftover ~${pct(l.share)} at reset (${localWhen(l.resetsAt)}; rate: ${l.rate}; ${(l.perHour * 100).toFixed(2)} pp/h to use it), week ${pct(openWindow(a.index, 'seven_day', now).used)}${modelWeek}, 5h ${pct(fiveUsed(a))}${plans[a.index] ? `, ${plans[a.index]}` : ''}`;
     };
     let pool = roomy;
     let note = '';

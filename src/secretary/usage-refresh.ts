@@ -26,7 +26,7 @@
 import { claudeAccounts, type ClaudeAccount } from './accounts.js';
 import { checkAccount } from './account-check.js';
 import { config } from '../config.js';
-import { lastReadingAt, limitedUntil, openWindow, recordRateLimit } from './plan-limits.js';
+import { familyOf, lastReadingAt, limitedUntil, openWindow, recordRateLimit, type ModelWeekInfo } from './plan-limits.js';
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 /** A fallback probe spends a little usage, so it runs far less often than the free read. */
@@ -52,7 +52,46 @@ export function usageBodyToInfo(body: unknown): Record<string, unknown> | undefi
       status: utilization !== undefined && utilization >= 1 ? 'rejected' : 'allowed',
     };
   }
-  return Object.keys(windows).length ? { unifiedWindows: windows } : undefined;
+  const modelWeeks = usageBodyModelWeeks(body as Record<string, unknown>);
+  if (!Object.keys(windows).length && !modelWeeks.length) return undefined;
+  return { ...(Object.keys(windows).length ? { unifiedWindows: windows } : {}), ...(modelWeeks.length ? { modelWeeks } : {}) };
+}
+
+/**
+ * The per-model weeks in the usage endpoint's body (see plan-limits.ts "Per-model weekly limits"):
+ * `limits[]` rows of kind 'weekly_scoped' with scope.model.display_name, percent 0..100 and
+ * resets_at; and the older top-level seven_day_opus / seven_day_sonnet ({utilization 0..100,
+ * resets_at}) when no row names that model. Shares come back as 0..1, resets as Unix seconds.
+ */
+export function usageBodyModelWeeks(body: Record<string, unknown>): ModelWeekInfo[] {
+  const out = new Map<string, ModelWeekInfo>();
+  const add = (name: string, percent: unknown, resetsAt: unknown) => {
+    const family = familyOf(name);
+    if (!family || out.has(family)) return;
+    const p = typeof percent === 'number' && Number.isFinite(percent) ? Math.max(0, percent) / 100 : undefined;
+    const reset = typeof resetsAt === 'string' ? Date.parse(resetsAt) : NaN;
+    if (p === undefined && Number.isNaN(reset)) return;
+    out.set(family, {
+      name,
+      utilization: p,
+      resetsAt: Number.isNaN(reset) ? undefined : Math.floor(reset / 1000),
+      status: p !== undefined && p >= 1 ? 'rejected' : 'allowed',
+    });
+  };
+  const rows = Array.isArray(body.limits) ? body.limits : [];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const r = row as Record<string, unknown>;
+    const scope = r.scope as { model?: { display_name?: unknown } | null } | null | undefined;
+    const name = scope?.model?.display_name;
+    if (r.kind !== 'weekly_scoped' || typeof name !== 'string' || !name.trim()) continue;
+    add(name.trim(), r.percent, r.resets_at);
+  }
+  for (const [key, name] of [['seven_day_opus', 'Opus'], ['seven_day_sonnet', 'Sonnet']] as const) {
+    const w = body[key] as Record<string, unknown> | null | undefined;
+    if (w && typeof w === 'object') add(name, w.utilization, w.resets_at);
+  }
+  return [...out.values()];
 }
 
 export type EndpointResult = { ok: true } | { ok: false; refused: boolean; why: string };
