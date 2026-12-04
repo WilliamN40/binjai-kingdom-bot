@@ -145,6 +145,9 @@ function idleWindows(index: number, now: number): string[] {
  */
 export async function warmUpAccounts(deps: Omit<RefreshDeps, 'fetchImpl'> = {}): Promise<Record<number, string>> {
   const now = deps.now ?? Date.now();
+  // Real time that passed during the probes is added to `now` (not the wall clock itself), so a
+  // caller that passes its own `now` (tests) gets the same answer at any time of day.
+  const startedAt = Date.now();
   const done: Record<number, string> = {};
   for (const account of deps.accounts ?? claudeAccounts()) {
     const idle = idleWindows(account.index, now);
@@ -155,7 +158,7 @@ export async function warmUpAccounts(deps: Omit<RefreshDeps, 'fetchImpl'> = {}):
     lastWarm.set(account.index, now);
     try {
       await (deps.probe ?? ((index: number) => checkAccount(index)))(account.index);
-      const still = idleWindows(account.index, Math.max(now, Date.now()));
+      const still = idleWindows(account.index, now + Math.max(0, Date.now() - startedAt));
       // Both windows running again: the next reset may be warmed up as soon as it comes.
       if (!still.length) lastWarm.delete(account.index);
       done[account.index] = `warmed (${idle.join(' + ')})${still.length ? `; still no reading for ${still.join(' + ')}` : ''}`;
