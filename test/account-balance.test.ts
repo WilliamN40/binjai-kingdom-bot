@@ -87,33 +87,53 @@ test('awake accounts first, the one projected to leave the most unused at its re
   assert.equal(pick(ENV3), 1);
 });
 
-test('the bot-wide rate is used when an account has no history of its own', () => {
+test('own rates need 6 h of readings; else the week average; the bot-wide rate only for fresh weeks', () => {
   // Account 1 rose 0.3 of a week in the last 30 h; account 2 has only one reading.
   limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization: 0.1, resetsAt: Math.floor(NOW / 1000) + 3 * DAY } } }, new Date(NOW - 30 * 3600_000), 1);
   reading(1, { used: 0.4, day: 4 });
   reading(2, { used: 0.5, day: 5 }, 0.1, false);
   assert.ok(Math.abs(accounts.groupWeeklyRate(NOW) - 0.01) < 1e-9, '0.3 in 30 h = 1% of a Pro week per hour');
   const left = accounts.projectedLeftover(2, NOW, [1, 2])!;
-  assert.equal(left.rate, 'bot 7 d');
-  assert.ok(Math.abs(left.share - (0.5 - 0.005 * 48)) < 1e-9, 'the bot rate split over the two awake accounts, for the 48 h left');
-  // A week that began within the last 24 h began at 0%: that is its own rate.
+  assert.equal(left.rate, 'own week', 'one reading: its own average over the 120 h its week has run');
+  assert.ok(Math.abs(left.share - (0.5 - (0.5 / 120) * 48)) < 1e-9, `${left.share}`);
+  assert.ok(Math.abs(left.perHour - left.share / 48) < 1e-9, 'leftover per hour to the reset');
+  // A week that began 12 h ago began at 0%: that is its own rate.
   reading(3, { used: 0.12, day: 0.5 });
   const fresh = accounts.projectedLeftover(3, NOW, [1, 2, 3])!;
   assert.equal(fresh.rate, 'own 24 h');
   assert.ok(Math.abs(fresh.share - Math.max(0, 0.88 - 0.01 * 156)) < 1e-9);
+  // A week that began 1 h ago at 2% is not "on pace to use it all": the bot rate stands in.
+  limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization: 0.02, resetsAt: Math.floor(NOW / 1000) + 7 * DAY - 3600 } } }, new Date(NOW), 4);
+  assert.equal(accounts.ownWeeklyRate(4, NOW), undefined);
+  assert.equal(accounts.weekAverageRate(4, NOW), undefined);
+  const young = accounts.projectedLeftover(4, NOW, [1, 2, 3, 4])!;
+  assert.equal(young.rate, 'bot 7 d');
+  assert.ok(Math.abs(young.share - (0.98 - (0.01 / 4) * 167)) < 1e-9, `${young.share}`);
+  assert.ok(young.share > 0.5, 'was projected at 0% before the fix');
+});
+
+test('the allowance that expires soonest is used first: leftover per hour to the reset', () => {
+  // Pro A: 85% left, resets in 21 h. Pro B: 100% left, resets in 5 days. Both idle (steady readings).
+  reading(1, { used: 0.15, day: 7 - 21 / 24 });
+  reading(2, { used: 0, day: 2 });
+  assert.equal(pick(ENV3), 1, 'B has more left, but A loses its 85% tomorrow');
+  assert.match(accounts.explainPick(new Set(), NOW, ENV3)!.why, /pp\/h to use it/);
 });
 
 test('just after a deploy (under 6 h of readings kept) the bot rate comes from the readings now', () => {
-  const env = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b' };
-  plans({ 1: 'Max' });
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b', CLAUDE_CODE_OAUTH_TOKEN_3: 'c' };
+  plans({ 1: 'Max', 3: 'Max' });
   reading(1, { used: 0.5, day: 5 }, 0.1, false); // a Max week half used in 120 h
   reading(2, { used: 0.12, day: 2 }, 0.1, false); // a Pro week 12% used in 48 h
+  reading(3, { used: 0.02, day: 1 / 24 }, 0.1, false); // a Max week begun 1 h ago: left out
   const rate = accounts.groupWeeklyRate(NOW, undefined, env);
   assert.ok(Math.abs(rate - (2.5 / 120 + 0.12 / 48)) < 1e-9, `${rate}`);
-  // Account 1 (resets in 2 days) is projected to use more of its rest than account 2 (5 days) can.
-  const one = accounts.projectedLeftover(1, NOW, [1, 2], undefined, env)!;
-  assert.equal(one.rate, 'bot 7 d');
-  assert.ok(Math.abs(one.share - (0.5 - (rate / 6) * 48)) < 1e-9);
+  const one = accounts.projectedLeftover(1, NOW, [1, 2, 3], undefined, env)!;
+  assert.equal(one.rate, 'own week');
+  assert.ok(Math.abs(one.share - (0.5 - (0.5 / 120) * 48)) < 1e-9);
+  const three = accounts.projectedLeftover(3, NOW, [1, 2, 3], undefined, env)!;
+  assert.equal(three.rate, 'bot 7 d');
+  assert.ok(Math.abs(three.share - Math.max(0, 0.98 - (rate / 11) * 167)) < 1e-9);
 });
 
 test('an asleep account is only woken when no awake account has room', () => {

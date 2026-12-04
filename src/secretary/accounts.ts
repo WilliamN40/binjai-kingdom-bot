@@ -299,10 +299,13 @@ export function isAwake(account: number, now = Date.now()): boolean {
   return openWindow(account, 'seven_day', now).resetsAt !== undefined;
 }
 
+/** Readings must span at least this long before a rate is trusted (one busy hour is not a pace). */
+export const MIN_RATE_HOURS = 6;
+
 /**
  * `account`'s own rate of weekly use (share per hour) over the last 24 hours of its current week,
- * from the weekly readings kept in plan-limits.ts; undefined without enough of them (two readings
- * an hour apart, or one reading of a week that began within the 24 hours: it began at 0%).
+ * from the weekly readings kept in plan-limits.ts; undefined unless those readings span at least
+ * MIN_RATE_HOURS (a week that began within the 24 hours began at 0%, which counts as a reading).
  */
 export function ownWeeklyRate(account: number, now = Date.now()): number | undefined {
   const week = openWindow(account, 'seven_day', now);
@@ -315,15 +318,29 @@ export function ownWeeklyRate(account: number, now = Date.now()): number | undef
   const first = samples[0];
   const last = samples[samples.length - 1];
   const hours = (now - first.t) / HOUR_MS;
-  if (hours < 1) return undefined;
+  if (hours < MIN_RATE_HOURS) return undefined;
   return Math.max(0, last.u - first.u) / hours;
+}
+
+/**
+ * `account`'s average rate over its whole current week: use so far ÷ hours since the week began
+ * (a week begins at 0%). Undefined for a week younger than MIN_RATE_HOURS, whose first burst
+ * would make it look like it uses everything (a new week at 2% after one hour ≈ "full by reset").
+ */
+export function weekAverageRate(account: number, now = Date.now()): number | undefined {
+  const week = openWindow(account, 'seven_day', now);
+  if (week.resetsAt === undefined) return undefined;
+  const ran = (now - (week.resetsAt - WEEK_MS)) / HOUR_MS;
+  if (ran < MIN_RATE_HOURS) return undefined;
+  return week.used / ran;
 }
 
 /**
  * The whole bot's rate of weekly use over the last 7 days, in Pro accounts' worth of weekly
  * allowance per hour (a Max account's share counts 5 times), from every account's readings kept
  * since. While those cover less than 6 hours (just after a deploy), from the readings now: each
- * awake account's use so far divided by the hours its week has run.
+ * awake account's use so far divided by the hours its week has run (weeks under MIN_RATE_HOURS
+ * old left out).
  */
 export function groupWeeklyRate(now = Date.now(), plans: Record<number, string> = accountPlans(), env: NodeJS.ProcessEnv = process.env): number {
   const since = now - WEEK_MS;
@@ -345,7 +362,8 @@ export function groupWeeklyRate(now = Date.now(), plans: Record<number, string> 
   for (const account of claudeAccounts(env)) {
     const week = openWindow(account.index, 'seven_day', now);
     if (week.resetsAt === undefined) continue;
-    const ran = Math.max(1, (now - (week.resetsAt - WEEK_MS)) / HOUR_MS);
+    const ran = (now - (week.resetsAt - WEEK_MS)) / HOUR_MS;
+    if (ran < MIN_RATE_HOURS) continue; // a fresh week's first burst is not a pace
     rate += (week.used * planWeight(account.index, plans)) / ran;
   }
   return rate;
@@ -357,15 +375,22 @@ export interface Leftover {
   /** The same in Pro accounts' worth (a Max account counts 5 times): what is ranked. */
   units: number;
   /** Where the rate came from. */
-  rate: 'own 24 h' | 'bot 7 d' | 'none';
+  rate: 'own 24 h' | 'own week' | 'bot 7 d' | 'none';
   resetsAt: number;
+  /**
+   * `units` ÷ hours to the reset (at least 1): how fast that leftover must be used before it
+   * expires. What is ranked: the allowance that runs out soonest is used first, so the most of
+   * every account's week turns into work (earliest deadline first).
+   */
+  perHour: number;
 }
 
 /**
  * What an awake account is projected to have left of its week at the reset, at the rate it is
  * being used: (1 − used) − rate × hours to the reset, floored at 0. The rate is the account's own
- * over the last 24 h, else the bot's overall rate of the last 7 days split over the awake accounts
- * (by plan size). Undefined for an account that is not awake.
+ * over the last 24 h (readings spanning ≥ MIN_RATE_HOURS), else its average over its whole week
+ * (week ≥ MIN_RATE_HOURS old), else the bot's overall rate of the last 7 days split over the awake
+ * accounts (by plan size). Undefined for an account that is not awake.
  */
 export function projectedLeftover(
   account: number,
@@ -380,13 +405,18 @@ export function projectedLeftover(
   let rate = ownWeeklyRate(account, now);
   let source: Leftover['rate'] = 'own 24 h';
   if (rate === undefined) {
+    rate = weekAverageRate(account, now);
+    source = 'own week';
+  }
+  if (rate === undefined) {
     const weights = (awake.length ? awake : [account]).reduce((sum, a) => sum + planWeight(a, plans), 0);
     const bot = groupWeeklyRate(now, plans, env);
     rate = bot > 0 && weights > 0 ? bot / weights : 0;
     source = bot > 0 ? 'bot 7 d' : 'none';
   }
   const share = Math.max(0, 1 - week.used - rate * hours);
-  return { share, units: share * planWeight(account, plans), rate: source, resetsAt: week.resetsAt };
+  const units = share * planWeight(account, plans);
+  return { share, units, rate: source, resetsAt: week.resetsAt, perHour: units / Math.max(1, hours) };
 }
 
 export interface AccountPick {
@@ -404,9 +434,10 @@ const pp = (v: number) => `${v >= 0 ? '+' : ''}${Math.round(v)} pp`;
  * Owner's rule (William, 4 Dec 2026, msgs 36520/36522): a Claude week only starts on an account's
  * first request, so allowance is only lost when a STARTED week reaches its reset with usage left.
  * The picker keeps the sum of that loss as small as it can:
- * 1. Awake accounts (week running) first, and of those the one projected to leave the most unused
- *    at its reset (projectedLeftover, counted in Pro accounts' worth so a Max weighs 5×); a tie
- *    goes to the week that resets sooner, then the lower number.
+ * 1. Awake accounts (week running) first, and of those the one whose projected leftover must be
+ *    used fastest before it expires: leftover (projectedLeftover, in Pro accounts' worth so a Max
+ *    weighs 5×) ÷ hours to its reset (William, 4 Dec 2026, msgs 36800/36802: get the most work out
+ *    of the allowance). A tie goes to the week that resets sooner, then the lower number.
  * 2. Room: an account is roomy while its 5-hour use, plus what running runs hold of it, plus this
  *    run's own share, and its weekly use are under FILL_UP_TO.
  * 3. Big runs (jobs, scheduled tasks, Opus/Fable): of the roomy awake accounts, the one with the
@@ -439,11 +470,11 @@ export function explainPick(
 
   if (roomy.length) {
     const left = new Map(roomy.map((a) => [a.index, projectedLeftover(a.index, now, awakeIds, plans, env)!]));
-    const units = (a: ClaudeAccount) => left.get(a.index)!.units;
+    const units = (a: ClaudeAccount) => left.get(a.index)!.perHour;
     const resets = (a: ClaudeAccount) => left.get(a.index)!.resetsAt;
     const describe = (a: ClaudeAccount) => {
       const l = left.get(a.index)!;
-      return `awake, leftover ~${pct(l.share)} at reset (${localWhen(l.resetsAt)}; rate: ${l.rate}), week ${pct(openWindow(a.index, 'seven_day', now).used)}, 5h ${pct(fiveUsed(a))}${plans[a.index] ? `, ${plans[a.index]}` : ''}`;
+      return `awake, leftover ~${pct(l.share)} at reset (${localWhen(l.resetsAt)}; rate: ${l.rate}; ${(l.perHour * 100).toFixed(2)} pp/h to use it), week ${pct(openWindow(a.index, 'seven_day', now).used)}, 5h ${pct(fiveUsed(a))}${plans[a.index] ? `, ${plans[a.index]}` : ''}`;
     };
     let pool = roomy;
     let note = '';
