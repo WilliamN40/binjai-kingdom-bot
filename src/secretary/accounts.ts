@@ -4,12 +4,14 @@
  * "/secret CLAUDE_TOKEN_<n> <token>" (kept in DATA_DIR/claude-accounts.json, apart from the
  * group's own secrets, so it never reaches the workspace).
  *
- * Which one a run starts on, to get the most hours out of them all (see pickAccount): weekly
- * allowance left over at an account's weekly reset is lost, so the account whose week resets
- * soonest is used first, like food that expires first; each is used until it is 90% full in its
- * 5-hour or weekly window, so one drains while the others stay fresh (and its token can be
- * swapped in time). One at a limit is skipped until it resets. Readings come from the runs
- * themselves (plan-limits.ts), so nothing is fetched.
+ * Which one a run starts on, to get the most hours out of them all (see explainPick): weekly
+ * allowance left over at an account's weekly reset is lost, so each account's weekly use is kept
+ * near its projection (the share of its week that has passed), the one furthest behind first;
+ * within that band short answers drain the account whose week resets soonest and big runs spread
+ * over the accounts with the most 5-hour room. Running runs hold an estimated share of their
+ * account so runs starting together do not pile onto one. One at a limit is skipped until it
+ * resets. Readings come from the runs themselves and from Claude's usage endpoint (plan-limits.ts,
+ * usage-refresh.ts).
  */
 
 import * as fs from 'fs';
@@ -200,25 +202,236 @@ export function claudeAccounts(env: NodeJS.ProcessEnv = process.env): ClaudeAcco
   return [...tokens].map(([index, token]) => ({ index, token })).sort((a, b) => a.index - b.index);
 }
 
+// ── Picking the account a run starts on ─────────────────────────────
+
+/** What kind of run asks for an account: the kind and model decide how much room it needs. */
+export interface RunNeed {
+  kind?: 'answer' | 'task' | 'job';
+  /** The model id the run uses (haiku, opus, fable...). */
+  model?: string;
+}
+
+/** Background jobs, scheduled tasks and every run on a large model (Opus, Fable): long, heavy runs. */
+export function isBigRun(need: RunNeed = {}): boolean {
+  if (need.kind === 'job' || need.kind === 'task') return true;
+  return !!need.model && !/haiku/i.test(need.model);
+}
+
 /**
- * The account to start a run on (not at a limit, not in `skip`):
- * 1. of those under FILL_UP_TO in both their 5-hour and weekly windows, the one whose week resets
- *    soonest: what is left of its week is lost at that reset, while the others keep theirs. An
- *    account with no weekly reading yet comes after those with one, and the lower number wins a
- *    tie, so a fresh token waits as the reserve;
- * 2. when every account is fuller than that, the emptiest.
- * Undefined when every account is at a limit.
+ * How many Pro accounts' worth of usage an account's plan holds: Max 20x = 20, Max (5x or not
+ * stated) = 5, anything else (Pro, Team, no label) = 1.
  */
-export function pickAccount(skip: ReadonlySet<number> = new Set(), now = Date.now(), env: NodeJS.ProcessEnv = process.env): ClaudeAccount | undefined {
+export function planWeight(index: number, plans: Record<number, string> = accountPlans()): number {
+  const plan = plans[index] ?? '';
+  if (/max/i.test(plan)) return /20\s*x/i.test(plan) ? 20 : 5;
+  return 1;
+}
+
+/**
+ * The estimated share of an account's 5-hour window a run will use, held for it while it runs so
+ * runs starting at the same moment spread over the accounts instead of piling onto one (the
+ * readings only catch up once each run has reported). On a Pro account: 15% for a job, task or
+ * Opus/Fable run, 2% for a short small-model answer; a Max account holds the same amount of usage
+ * as a smaller share of its larger window.
+ */
+export function runShare(index: number, need: RunNeed = {}, plans?: Record<number, string>): number {
+  return (isBigRun(need) ? 0.15 : 0.02) / planWeight(index, plans);
+}
+
+interface Hold {
+  account: number;
+  share: number;
+  big: boolean;
+}
+
+const holds = new Map<number, Hold>();
+let nextHold = 1;
+
+/** Holds `need`'s estimated share of `account` while a run uses it; call the returned function when it ends. */
+export function holdAccount(account: number, need: RunNeed = {}): () => void {
+  const id = nextHold++;
+  holds.set(id, { account, share: runShare(account, need), big: isBigRun(need) });
+  return () => {
+    holds.delete(id);
+  };
+}
+
+/** The 5-hour share held by runs now running on `account`. */
+export function heldShare(account: number): number {
+  let total = 0;
+  for (const h of holds.values()) if (h.account === account) total += h.share;
+  return total;
+}
+
+/** How many runs (all, or only big ones) are running on `account` now. */
+export function runsOn(account: number, bigOnly = false): number {
+  let n = 0;
+  for (const h of holds.values()) if (h.account === account && (!bigOnly || h.big)) n++;
+  return n;
+}
+
+/** For tests: drop every hold. */
+export function clearHolds(): void {
+  holds.clear();
+}
+
+const WEEK_MS = 7 * 86_400_000;
+
+/**
+ * How far `account`'s weekly use is from its projected use, in percentage points: projected =
+ * the share of its week that has passed (day 3 of 7 = 43%). Negative = behind (allowance that
+ * may be lost at the reset), positive = ahead. Undefined without a weekly reading.
+ */
+export function weeklyPace(account: number, now = Date.now()): number | undefined {
+  const week = openWindow(account, 'seven_day', now);
+  if (week.resetsAt === undefined) return undefined;
+  const elapsed = Math.min(1, Math.max(0, 1 - (week.resetsAt - now) / WEEK_MS));
+  return (week.used - elapsed) * 100;
+}
+
+export interface AccountPick {
+  account: ClaudeAccount;
+  /** Why this one, for logs and /usage. */
+  why: string;
+}
+
+const pct = (v: number) => `${Math.round(v * 100)}%`;
+const pp = (v: number) => `${v >= 0 ? '+' : ''}${Math.round(v)} pp`;
+
+/**
+ * The account to start a run on (not at a limit, not in `skip`), and why.
+ *
+ * Room: an account is roomy while its 5-hour use, plus what running runs hold of it, plus this
+ * run's own share, and its weekly use are under FILL_UP_TO.
+ *
+ * Weekly balance (owner/manager rule, 4 Dec 2026): each account's weekly use should stay within
+ * SECRETARY_ACCOUNT_WEEKLY_BAND (default 20) percentage points of its projected use, the share of
+ * its week that has passed. So an account that just reset is expected near 0%, and one about to
+ * reset is expected near 100%: what is left there is lost at the reset, so it is used first.
+ * - Any roomy account more than the band BEHIND its projection: the one furthest behind (for a
+ *   big run, the one with the fewest big runs on it first, so parallel agents still spread).
+ * - Otherwise accounts more than the band AHEAD are avoided, and of the rest:
+ *   - a short answer (small model) takes the one whose week resets soonest (an unknown week goes
+ *     last, the lower number wins a tie, so a fresh token waits as the reserve);
+ *   - a big run (job, scheduled task, Opus/Fable) takes the account with the fewest big runs on it
+ *     now (parallel agents spread over the accounts), then a Max plan, then the most 5-hour room.
+ * When no account is roomy: the emptiest. Undefined when every account is at a limit.
+ */
+export function explainPick(
+  skip: ReadonlySet<number> = new Set(),
+  now = Date.now(),
+  env: NodeJS.ProcessEnv = process.env,
+  need: RunNeed = {},
+): AccountPick | undefined {
+  const plans = accountPlans();
+  const band = Number.isFinite(config.SECRETARY_ACCOUNT_WEEKLY_BAND) ? config.SECRETARY_ACCOUNT_WEEKLY_BAND : 20;
+  const big = isBigRun(need);
   const usable = claudeAccounts(env).filter((account) => !skip.has(account.index) && limitedUntil(account.index, now) === undefined);
+  const fiveUsed = (a: ClaudeAccount) => openWindow(a.index, 'five_hour', now).used + heldShare(a.index);
   const roomy = usable.filter(
-    (account) => openWindow(account.index, 'five_hour', now).used < FILL_UP_TO && openWindow(account.index, 'seven_day', now).used < FILL_UP_TO,
+    (a) => fiveUsed(a) + runShare(a.index, need, plans) <= FILL_UP_TO && openWindow(a.index, 'seven_day', now).used < FILL_UP_TO,
   );
-  if (roomy.length) {
-    const weekEnds = (account: ClaudeAccount) => openWindow(account.index, 'seven_day', now).resetsAt ?? Number.POSITIVE_INFINITY;
-    return roomy.sort((a, b) => weekEnds(a) - weekEnds(b) || a.index - b.index)[0];
+  if (!roomy.length) {
+    const load = (a: ClaudeAccount) => Math.max(accountLoad(a.index, now), fiveUsed(a));
+    const account = usable.sort((a, b) => load(a) - load(b) || a.index - b.index)[0];
+    return account && { account, why: `every account is past ${pct(FILL_UP_TO)}: the emptiest (${pct(load(account))})` };
   }
-  return usable.sort((a, b) => accountLoad(a.index, now) - accountLoad(b.index, now) || a.index - b.index)[0];
+  const pace = new Map(roomy.map((a) => [a.index, weeklyPace(a.index, now)]));
+  const paceOf = (a: ClaudeAccount) => pace.get(a.index);
+  const describe = (a: ClaudeAccount) => {
+    const p = paceOf(a);
+    return `week ${pct(openWindow(a.index, 'seven_day', now).used)}${p === undefined ? ', no weekly reading' : ` (${pp(p)} vs projected)`}, 5h ${pct(fiveUsed(a))}`;
+  };
+
+  const behind = roomy.filter((a) => (paceOf(a) ?? 0) < -band);
+  if (behind.length) {
+    // Big runs still spread: of the accounts behind, the one with the fewest big runs on it now.
+    const account = behind.sort((a, b) => (big ? runsOn(a.index, true) - runsOn(b.index, true) : 0) || paceOf(a)! - paceOf(b)! || a.index - b.index)[0];
+    const others = big ? runsOn(account.index, true) : 0;
+    return {
+      account,
+      why: `${big && others ? `${others} big run(s) here already, fewest of the accounts behind; ` : ''}furthest behind its projected weekly use, by more than ${band} pp: ${describe(account)}`,
+    };
+  }
+  const inBand = roomy.filter((a) => (paceOf(a) ?? 0) <= band);
+  const pool = inBand.length ? inBand : roomy;
+  const note = inBand.length < roomy.length ? `; skipped ${roomy.length - inBand.length} account(s) more than ${band} pp ahead` : '';
+
+  if (big) {
+    const room = (a: ClaudeAccount) => (1 - fiveUsed(a)) * planWeight(a.index, plans);
+    const account = pool.sort(
+      (a, b) =>
+        runsOn(a.index, true) - runsOn(b.index, true) ||
+        planWeight(b.index, plans) - planWeight(a.index, plans) ||
+        room(b) - room(a) ||
+        a.index - b.index,
+    )[0];
+    const others = runsOn(account.index, true);
+    return {
+      account,
+      why: `big run: ${others ? `${others} other big run(s) here, fewest of all` : 'no other big run here'}, ${plans[account.index] ?? 'plan not set'}, most 5-hour room (${describe(account)})${note}`,
+    };
+  }
+  const weekEnds = (a: ClaudeAccount) => openWindow(a.index, 'seven_day', now).resetsAt ?? Number.POSITIVE_INFINITY;
+  const account = pool.sort((a, b) => weekEnds(a) - weekEnds(b) || a.index - b.index)[0];
+  const ends = weekEnds(account);
+  return {
+    account,
+    why: `${Number.isFinite(ends) ? `week resets soonest (${localWhen(ends)})` : 'no weekly reading yet, lowest number'}, within ${band} pp of projected: ${describe(account)}${note}`,
+  };
+}
+
+/** The account to start a run on; see explainPick. */
+export function pickAccount(
+  skip: ReadonlySet<number> = new Set(),
+  now = Date.now(),
+  env: NodeJS.ProcessEnv = process.env,
+  need: RunNeed = {},
+): ClaudeAccount | undefined {
+  return explainPick(skip, now, env, need)?.account;
+}
+
+/** The last picks made for runs, newest last, for /usage. */
+const recentPicks: Array<{ at: number; account: number; kind: string; why: string }> = [];
+
+/**
+ * Picks the account for a run, holds its share until the returned release is called, and logs
+ * why. Undefined when every account is at a limit.
+ */
+export function startOnAccount(
+  skip: ReadonlySet<number>,
+  need: RunNeed,
+  label = '',
+  now = Date.now(),
+  env: NodeJS.ProcessEnv = process.env,
+): { account: ClaudeAccount; why: string; release: () => void } | undefined {
+  const pick = explainPick(skip, now, env, need);
+  if (!pick) return undefined;
+  const release = holdAccount(pick.account.index, need);
+  const kind = `${need.kind ?? 'answer'}${need.model ? ` ${need.model.replace(/^claude-/, '')}` : ''}`;
+  console.log(`[Accounts] ${label ? `${label}: ` : ''}${kind} → account ${pick.account.index}: ${pick.why}`);
+  recentPicks.push({ at: now, account: pick.account.index, kind, why: pick.why });
+  while (recentPicks.length > 5) recentPicks.shift();
+  return { ...pick, release };
+}
+
+/** Lines for /usage text: the last few picks and why. */
+export function describeRecentPicks(now = new Date()): string {
+  if (!recentPicks.length) return '';
+  return [
+    'Last account picks (newest last):',
+    ...recentPicks.map((p) => `• ${localWhen(p.at, now)} ${p.kind} → account ${p.account}: ${p.why}`),
+  ].join('\n');
+}
+
+/**
+ * The 5-hour use (0..1, with what running runs hold) of the account a new background job would
+ * start on now, which is the account with the most room for one across all accounts; undefined
+ * when none has room. For the job gate (capacity.ts).
+ */
+export function jobAccountUse(now = Date.now(), env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const account = pickAccount(new Set(), now, env, { kind: 'job' });
+  return account ? openWindow(account.index, 'five_hour', now).used + heldShare(account.index) : undefined;
 }
 
 export function anyAccountAvailable(now = Date.now()): boolean {
@@ -277,4 +490,27 @@ export function noteLimitHit(account: number, now = Date.now()): void {
 export function allLimitedMessage(now = Date.now()): string {
   const back = firstAccountBack(now);
   return `All of the bot's Claude usage is used up for now${back ? `; it is back ${localWhen(back)}` : ''}. Ask again then${back ? '' : ' in a while'}.`;
+}
+
+// ── Carrying a run over to another account ──────────────────────────
+
+/** A run moves to another account at most this often after its account ran out partway. */
+export const MAX_ACCOUNT_SWITCHES = 2;
+
+/** One step a run took: a tool call (name and a short copy of its input) or something it said. */
+export type RunStep = { tool: string; input: string } | { said: string };
+
+/**
+ * What a run that moves to another account is told: the run cannot be resumed there (sessions are
+ * not kept), so it starts again with this record of what the first account's run already did.
+ */
+export function accountHandoverNote(from: number, steps: readonly RunStep[]): string {
+  const lines = steps.map((s) => ('tool' in s ? `- called ${s.tool} ${s.input}` : `- said: ${s.said.replace(/\s+/g, ' ')}`));
+  return (
+    `You are continuing a run that was cut off because Claude account ${from} ran out of usage partway; you are on another account now. ` +
+    'Nothing from that run was posted as its final answer, but its tool calls DID happen: messages it sent, files it wrote and anything it changed are real. ' +
+    'Here is what it did, oldest first (inputs shortened):\n' +
+    (lines.length ? lines.join('\n') : '- (no record of its steps)') +
+    '\nDo not repeat anything that sends, posts or changes something unless you checked it did not happen (group_activity, the recent messages, the workspace). Carry on from where it stopped and finish the task.'
+  );
 }

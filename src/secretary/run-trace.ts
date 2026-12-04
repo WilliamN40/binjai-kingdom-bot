@@ -33,6 +33,8 @@ export interface RunTraceFields {
   routeReason?: string;
   /** The small model the run started on before it handed the question to `model`. */
   escalatedFrom?: string;
+  /** Times the run moved to another Claude account after its account ran out partway. */
+  accountSwitches?: number;
   /** Self-check verdicts of its answers (pass, fixed, flagged, error, timeout), one per answer. */
   selfCheck?: string[];
   /** Issue codes the self-check found (language, format, note_number, markdown, outside_contact, other). */
@@ -67,6 +69,7 @@ export class RunTrace {
   route?: string;
   routeReason?: string;
   escalatedFrom?: string;
+  accountSwitches?: number;
   readonly selfChecks: string[] = [];
   readonly selfCheckIssues = new Set<string>();
   selfCheckMs?: number;
@@ -151,6 +154,7 @@ export class RunTrace {
     if (this.route) out.route = this.route;
     if (this.routeReason) out.routeReason = this.routeReason;
     if (this.escalatedFrom) out.escalatedFrom = this.escalatedFrom;
+    if (this.accountSwitches) out.accountSwitches = this.accountSwitches;
     if (this.selfChecks.length) out.selfCheck = [...this.selfChecks];
     if (this.selfCheckIssues.size) out.selfCheckIssues = [...this.selfCheckIssues].sort();
     if (this.selfCheckMs !== undefined) out.selfCheckMs = this.selfCheckMs;

@@ -82,7 +82,7 @@ import {
   type PaymentSeries,
 } from './payments.js';
 import { appendSelfCheckCase, selfCheck, selfCheckCase, type CheckModel, type SelfCheckContext } from './self-check.js';
-import { accountEnv, allLimitedMessage, isLimitText, noteLimitHit, pickAccount, PlanLimitError } from './accounts.js';
+import { accountEnv, accountHandoverNote, allLimitedMessage, isLimitText, MAX_ACCOUNT_SWITCHES, noteLimitHit, pickAccount, PlanLimitError, startOnAccount, type RunStep } from './accounts.js';
 import {
   changingTools,
   defaultModel,
@@ -1782,6 +1782,28 @@ export function workspaceImage(data: Buffer, file: string): ImageAttachment {
   return { data: data.toString('base64'), mediaType: type.mimeType };
 }
 
+/** The kind of run, for picking its Claude account (accounts.ts). */
+export function runKind(params: Pick<AskParams, 'background' | 'scheduled'>): 'answer' | 'task' | 'job' {
+  return params.background ? 'job' : params.scheduled ? 'task' : 'answer';
+}
+
+/** Keeps a short record of an assistant message's tool calls and words (at most 60 steps). */
+export function noteSteps(steps: RunStep[], content: ReadonlyArray<{ type: string }>, text: string): void {
+  for (const block of content) {
+    if (block.type !== 'tool_use') continue;
+    const call = block as unknown as { name?: string; input?: unknown };
+    let input = '';
+    try {
+      input = JSON.stringify(call.input ?? {});
+    } catch {
+      input = '';
+    }
+    steps.push({ tool: String(call.name ?? '?').replace(/^mcp__secretary__/, ''), input: input.length > 240 ? `${input.slice(0, 240)}…` : input });
+  }
+  if (text.trim()) steps.push({ said: text.trim().slice(0, 400) });
+  while (steps.length > 60) steps.shift();
+}
+
 /** Why a run's controller was aborted when it reached its time limit (anything else is a /stop). */
 export const TIME_LIMIT = 'time limit';
 
@@ -1850,6 +1872,9 @@ async function runSecretary(
   };
   let outcome: CollectedRun = { answers: 0, turns: 0 };
   let inboxStarted = false;
+  // Accounts this run has started on, and the steps it took (for a hand-over to another account).
+  const steps: RunStep[] = [];
+  let accountSwitches = 0;
   try {
     // One pass per model: the small model first when the router chose it, then the larger one
     // if it handed the question over (or failed before doing anything).
@@ -1884,12 +1909,15 @@ async function runSecretary(
       const question = () => userMessage(buildPrompt(attemptParams), params.images ?? []);
       const usedBefore = toolsUsed.length;
       try {
-        // Accounts tried for this model: one that hits its plan limit before the run has done
-        // anything is swapped for another with room, and the run starts over there.
+        // Accounts tried: one that hits its plan limit before the run has done anything is swapped
+        // for another with room, and the run starts over there. One that hits it after the run
+        // has done things hands the run to another account with a note of what was done (below).
+        const need = { kind: runKind(params), model: route.model } as const;
         const tried = new Set<number>();
         for (;;) {
-          const account = pickAccount(tried);
-          if (!account) throw new PlanLimitError(allLimitedMessage(), 0, toolsUsed.length > 0);
+          const start = startOnAccount(tried, need, `group ${params.group.chatId}`);
+          if (!start) throw new PlanLimitError(allLimitedMessage(), 0, toolsUsed.length > 0);
+          const { account } = start;
           if (!inboxStarted) inbox.start(question());
           else inbox.reopen(question());
           inboxStarted = true;
@@ -1897,24 +1925,37 @@ async function runSecretary(
           trace.account = account.index;
           try {
             const response = sdkRuntime.query({ prompt: inbox, options: { ...options, env: accountEnv(options.env ?? subprocessEnv(), account) } });
-            outcome = await collectAnswers(response, inbox, onAnswer, account.index, trace);
+            outcome = await collectAnswers(response, inbox, onAnswer, account.index, trace, steps);
             break;
           } catch (error) {
             if (abortController.signal.aborted || handingOver || !(error instanceof PlanLimitError)) throw error;
             console.warn(`[Secretary] Claude account ${account.index} is at its limit: ${error.message}`);
             if (toolsUsed.length === usedBefore) continue;
-            // Starting over could do things twice: stop here, saying how to carry on.
-            throw new PlanLimitError(
-              `The bot's Claude usage ran out partway through this (account ${account.index}). ` +
-                (pickAccount() ? 'Another account has room: reply "continue" to pick up from there.' : allLimitedMessage()),
-              account.index,
-              true,
-            );
+            throw new PlanLimitError(error.message, account.index, true);
+          } finally {
+            start.release();
           }
         }
         break;
       } catch (error) {
         if (abortController.signal.aborted) throw error;
+        // Out of usage partway: carry on on another account with room, told what was done so far.
+        if (error instanceof PlanLimitError && error.didWork && !handingOver) {
+          const next = accountSwitches < MAX_ACCOUNT_SWITCHES ? pickAccount(new Set([error.account]), Date.now(), process.env, { kind: runKind(params), model: route.model }) : undefined;
+          if (next) {
+            accountSwitches++;
+            console.log(`[Secretary] Run in group ${params.group.chatId} moves from account ${error.account} to account ${next.index} after doing work`);
+            trace.accountSwitches = accountSwitches;
+            handover = accountHandoverNote(error.account, steps);
+            continue;
+          }
+          throw new PlanLimitError(
+            `The bot's Claude usage ran out partway through this (account ${error.account}). ` +
+              (pickAccount() ? 'Another account has room: reply "continue" to pick up from there.' : allLimitedMessage()),
+            error.account,
+            true,
+          );
+        }
         const handed = handingOver as { reason: string; model: string } | undefined;
         if (handed) {
           console.log(`[Secretary] ${route.model} handed a question in group ${params.group.chatId} to ${handed.model}: ${handed.reason}`);
@@ -2043,6 +2084,8 @@ export async function collectAnswers(
   account = 1,
   /** Gets the turns and cost as they come, so a run that fails later still has them. */
   trace?: RunTrace,
+  /** Gets each tool call (name and a short input) and the last words, for a hand-over to another account. */
+  steps?: RunStep[],
 ): Promise<CollectedRun> {
   let lastAssistantText = '';
   let answers = 0;
@@ -2068,6 +2111,7 @@ export async function collectAnswers(
           .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
           .map((block) => block.text);
         if (parts.length) lastAssistantText = parts.join('');
+        if (steps) noteSteps(steps, message.message.content, parts.join(''));
       } else if (message.type === 'result') {
         // Before anything is awaited, so nothing can slip in between.
         inbox.close();

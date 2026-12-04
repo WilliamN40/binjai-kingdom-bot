@@ -11,8 +11,8 @@
  *   tasks never take these slots, so a question is never stuck behind them.
  * - Scheduled tasks: a small pool of their own (SECRETARY_MAX_TASKS).
  * - Background jobs (see job-queue.ts): at least SECRETARY_JOBS_MIN at once; more, up to
- *   SECRETARY_JOBS_MAX, only while the server has memory and CPU to spare and the Claude account
- *   in use is not filling up (jobGate).
+ *   SECRETARY_JOBS_MAX, only while the server has memory and CPU to spare and some Claude account
+ *   still has room for another (jobGate).
  *
  * Hooks and scheduled scripts use no Claude and no slot. Readings come from the container's
  * cgroup (v2, else v1), falling back to the whole machine (/proc/meminfo, load average).
@@ -168,8 +168,9 @@ export interface GateResult {
 
 /**
  * May one more background job start, with `running` jobs already running (in all groups)?
- * `claudeUsed` is the 5-hour use (0..1) of the account a run would start on now, undefined
- * when no account has room.
+ * `claudeUsed` is the 5-hour use (0..1), with what running runs hold, of the account a new job
+ * would start on now: the one with the most room across ALL accounts (accounts.ts jobAccountUse).
+ * Undefined when no account has room.
  */
 export function jobGate(running: number, limits: JobLimits, load: ServerLoad, claudeUsed: number | undefined): GateResult {
   if (running < limits.min) return { ok: true };
@@ -182,7 +183,7 @@ export function jobGate(running: number, limits: JobLimits, load: ServerLoad, cl
   if (running >= limits.claudeGateFrom) {
     if (claudeUsed === undefined) return { ok: false, why: 'no Claude account has room' };
     if (claudeUsed >= limits.claudeMaxUsed) {
-      return { ok: false, why: `the Claude account in use is ${Math.round(claudeUsed * 100)}% into its 5-hour limit (more jobs only under ${Math.round(limits.claudeMaxUsed * 100)}%)` };
+      return { ok: false, why: `even the Claude account with the most room is ${Math.round(claudeUsed * 100)}% into its 5-hour limit, counting running runs (more jobs only under ${Math.round(limits.claudeMaxUsed * 100)}%)` };
     }
   }
   return { ok: true };

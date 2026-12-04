@@ -1818,7 +1818,7 @@
           <div class="feature-card" data-category="core">
             <div class="feature-icon">🧰</div>
             <h3>Background Jobs</h3>
-            <p>Long work like a booking flow, a big scrape or research across many sites runs in the background for up to two hours and replies when done. A job (or a scheduled task) can run on its own model and effort, separate from the group's setting. Two jobs always run at once, and up to six while the server has memory and CPU to spare and the Claude account isn't filling up; the rest wait in line and start by themselves.</p>
+            <p>Long work like a booking flow, a big scrape or research across many sites runs in the background for up to two hours and replies when done. A job (or a scheduled task) can run on its own model and effort, separate from the group's setting. Two jobs always run at once, and up to six while the server has memory and CPU to spare and some Claude account still has room for another (counting what running runs hold); the rest wait in line and start by themselves.</p>
           </div>
           <div class="feature-card" data-category="core">
             <div class="feature-icon">⚡</div>
@@ -1848,7 +1848,7 @@
           <div class="feature-card" data-category="session">
             <div class="feature-icon">🔀</div>
             <h3>Several Claude Accounts</h3>
-            <p>Add more Claude tokens and each run starts on the account with the most room. One that hits its 5-hour or weekly limit is skipped until it resets, and background jobs wait or continue instead of failing. /usage shows every account.</p>
+            <p>Add more Claude tokens and the bot balances them. Each account's weekly use is kept within 20 percentage points of its projected use, the share of its week gone by (day 3 of 7 = 43%), so allowance left at a weekly reset is not wasted: an account falling further behind than that is used first, and one more than 20 points ahead waits. Within that band short answers drain the account whose week resets soonest, while background jobs, scheduled tasks and Opus/Fable runs go to the account with the fewest big runs on it, then a Max plan, then the most 5-hour room. Every running run holds an estimated share of its account (15% of a Pro 5-hour window for a big run), so agents started together land on different accounts. One that hits its 5-hour or weekly limit is skipped until it resets; a run that runs out partway carries on on another account with a note of what it already did. Idle accounts' readings are refreshed every 30 minutes. /usage shows every account, and <code>/usage text</code> the last picks and why.</p>
           </div>
           <div class="feature-card" data-category="session">
             <div class="feature-icon">🧾</div>
