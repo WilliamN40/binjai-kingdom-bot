@@ -309,3 +309,31 @@ test('a run told about a passed-on message hears who asked, why it came, and how
   const added = steerText({ who: 'W', messageId: 7, text: 'what is 17*3', edited: false, isQuestion: false, job: false, fromAsker: true });
   assert.match(added, /If msg 7 is not about your task at all, hand it back with answer_separately/);
 });
+
+test('cost adds up across attempts: a run that ran out on one account keeps what it spent there', async () => {
+  const { RunTrace } = await import('../src/secretary/run-trace.js');
+  const trace = new RunTrace();
+  const fresh = () => {
+    const inbox = new RunInbox();
+    inbox.start(userMessage('q'));
+    return inbox;
+  };
+  // First account: an hour of work, then the plan limit.
+  await assert.rejects(
+    collectAnswers(
+      stream([
+        { type: 'rate_limit_event', rate_limit_info: { status: 'rejected' } },
+        { type: 'result', subtype: 'success', is_error: true, result: 'limit reached', num_turns: 40, total_cost_usd: 12.5 },
+      ]),
+      fresh(),
+      async () => {},
+      2,
+      trace,
+    ),
+    { name: 'PlanLimitError' },
+  );
+  assert.equal(trace.costUsd, 12.5);
+  // Second account: a tiny attempt must add to it, not replace it.
+  await collectAnswers(stream([result('done', { total_cost_usd: 0.005 })]), fresh(), async () => {}, 7, trace);
+  assert.equal(Math.round((trace.costUsd ?? 0) * 1000) / 1000, 12.505);
+});
