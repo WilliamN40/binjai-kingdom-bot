@@ -1993,7 +1993,8 @@ async function runSecretary(
     text: answers.join('\n\n'),
     toolsUsed,
     trace,
-    costUsd: outcome.costUsd,
+    // The whole run, every account and model it went through, not only the last attempt.
+    costUsd: trace.costUsd ?? outcome.costUsd,
     turns: outcome.turns,
     durationMs: Date.now() - started,
   };
@@ -2091,6 +2092,9 @@ export async function collectAnswers(
   let answers = 0;
   let turns = 0;
   let costUsd: number | undefined;
+  // What earlier attempts of this run cost (another account before a switch, the small model
+  // before a hand-over): each attempt is its own session, so its cost adds to theirs.
+  const earlierCostUsd = trace?.costUsd ?? 0;
   // The account said it is at a limit: an error from here on is that, whatever its wording.
   let limitSeen = false;
   const failure = (text: string): Error => {
@@ -2122,7 +2126,7 @@ export async function collectAnswers(
         }
         if (trace) {
           trace.turns = turns;
-          trace.costUsd = costUsd;
+          trace.costUsd = earlierCostUsd + (costUsd ?? 0);
         }
         // A "success" can carry an error (a reached plan limit arrives that way): never post it as an answer.
         const errorText =
