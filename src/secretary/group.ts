@@ -173,6 +173,7 @@ import {
   claudeTokenSlot,
   firstAccountBack,
   normalizePlan,
+  jobAccountUse,
   pickAccount,
   restoreAccountToken,
   setAccountPlan,
@@ -1637,8 +1638,8 @@ let lastJobGateWhy: string | undefined;
  * (from a few jobs on) how full the Claude account a run would start on is. See capacity.ts.
  */
 function jobRoom(total: number): boolean {
-  const account = pickAccount();
-  const claudeUsed = account ? openWindow(account.index, 'five_hour').used : undefined;
+  // The account a new job would start on: the one with the most room across all accounts.
+  const claudeUsed = jobAccountUse();
   const gate = jobGate(total, JOB_LIMITS, serverLoad(), claudeUsed);
   if (!gate.ok && gate.why !== lastJobGateWhy) console.log(`[Jobs] Holding further jobs: ${gate.why}`);
   lastJobGateWhy = gate.ok ? undefined : gate.why;

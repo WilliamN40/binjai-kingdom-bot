@@ -218,12 +218,20 @@ export function describePlanLimits(now = new Date(), accounts = 1, plans: Record
   const asOf = seenTimes.length ? ` as of ${when(Math.floor(Math.max(...seenTimes) / 1000), now)}` : '';
   const unlabeled = Array.from({ length: accounts }, (_, i) => i + 1).filter((account) => !plans[account]);
   const hint = unlabeled.length ? [`(Plan not set for account ${unlabeled.join(', ')}: /secret CLAUDE_PLAN_<n> Pro or Max)`] : [];
-  return [`Claude plan limits (${accounts} accounts; the bot uses the account whose week resets soonest, while it is under 90%${asOf}):`, ...parts, ...hint].join('\n');
+  return [`Claude plan limits (${accounts} accounts; each account's weekly use is kept near its projection, the share of its week gone by${asOf}):`, ...parts, ...hint].join('\n');
 }
 
 /** "Account 3" or, with a plan label, "Account 3 (Pro)". */
 export function accountHeading(account: number, plans: Record<number, string> = {}): string {
   return plans[account] ? `Account ${account} (${plans[account]})` : `Account ${account}`;
+}
+
+/** When the newest reading of `account` arrived (ms), if any. */
+export function lastReadingAt(account: number): number | undefined {
+  const times = Object.values(load()[account] ?? {})
+    .map((w) => (w ? Date.parse(w.seenAt) : NaN))
+    .filter((t) => Number.isFinite(t));
+  return times.length ? Math.max(...times) : undefined;
 }
 
 /** Drops what is known about `account` (its token was replaced: it is a different account now). */
