@@ -182,6 +182,7 @@ import {
 } from './accounts.js';
 import { checkAccount } from './account-check.js';
 import { accountHeading, describePlanLimits, localWhen, openWindow } from './plan-limits.js';
+import { failureNotice, limitGiveUpNotice, limitPauseNotice, limitRetryDelay, MAX_LIMIT_RETRIES, mentionOf } from './job-retry.js';
 import { isQuietTopic, quietDoneReaction, quietMarks, quietRedirect, QUIET_WORKING_REACTION, redirectQuietPost } from './quiet-topics.js';
 
 /** Messages older than this are still recorded (Telegram replays them after downtime) but not answered. */
@@ -1546,6 +1547,8 @@ interface JobSpec {
   steerFrom?: number[];
   /** Times it was put back in line because the bot's Claude usage ran out (see runJob). */
   limitRetries?: number;
+  /** A retry after a plan limit waits until then (ISO) before it may start (job-retry.ts). */
+  notBefore?: string;
   /** The instruction it was first given, when it now runs as a continuation. */
   originalInstruction?: string;
   /** Its place in line (lower starts first), kept on disk so a reordered line survives a restart. */
@@ -1661,8 +1664,24 @@ const jobQueue = createJobQueue<JobSpec>({
   // Also while every Claude account is at its limit: waiting jobs start once one has room again
   // (the deploy watcher pumps the line every 10 seconds).
   hold: () => deployPending() || !anyAccountAvailable(),
+  // A retry after a plan limit backs off first, without holding up the jobs behind it.
+  readyAt: (job) => (job.notBefore ? Date.parse(job.notBefore) : undefined),
   run: runJob,
 });
+
+/**
+ * A notice about a job (paused, dropped, failed), posted where the job reports and written to the
+ * record like every other bot message, so it can be found later (one sent with sendPlain was not:
+ * dev07's "did not finish" line, 4 Dec 2026).
+ */
+async function postJobNotice(api: Api, me: BotFullInfo, target: Target, text: string, context: string, topic?: string): Promise<void> {
+  try {
+    const sent = await sendFormatted(api, target, text);
+    if (sent) recordBotMessage(me, sent, text, context, topic);
+  } catch (error) {
+    console.warn(`[Jobs] ${target.chatId}: could not post a job notice:`, (error as Error).message);
+  }
+}
 
 async function runJob(job: JobSpec): Promise<void> {
   const group = getGroup(job.chatId);
@@ -1734,14 +1753,16 @@ async function runJob(job: JobSpec): Promise<void> {
     const reason = (error as Error).message;
     const timedOut = /too long/.test(reason);
     const stopped = entry.controller.signal.aborted && !timedOut;
-    if (!stopped && (error as Error)?.name === 'PlanLimitError' && (job.limitRetries ?? 0) < MAX_LIMIT_RETRIES) {
-      // Out of Claude usage: back in line, to start again (from the top if it had done nothing,
-      // else as a continuation) on an account with room, or once the usage is back.
+    const outOfUsage = !stopped && (error as Error)?.name === 'PlanLimitError';
+    if (outOfUsage && (job.limitRetries ?? 0) < MAX_LIMIT_RETRIES) {
+      // Out of Claude usage: back in line after a wait (2, 10, 30 min), to start again (from the
+      // top if it had done nothing, else as a continuation) on an account with room. Accounts that
+      // refused this model are parked for it meanwhile (accounts.ts), so it lands elsewhere.
       requeue = continueAfterLimit(job, (error as { didWork?: boolean }).didWork === true);
-      console.warn(`[Jobs] ${chatId}: ${id} ran out of Claude usage; back in line as ${requeue.id}`);
+      const delay = limitRetryDelay(requeue.limitRetries ?? 1);
+      console.warn(`[Jobs] ${chatId}: ${id} ran out of Claude usage; back in line as ${requeue.id}, not before ${requeue.notBefore}`);
       if (requeue.instruction !== job.instruction) {
-        const back = anyAccountAvailable() ? 'on another Claude account now' : `when the Claude usage is back${firstAccountBack() ? ` (${localWhen(firstAccountBack()!)})` : ''}`;
-        await sendPlain(api, replyTarget, `⏸ ${title}: the bot's Claude usage ran out partway. It carries on by itself ${back}, from where it stopped.`).catch(() => {});
+        await postJobNotice(api, me, replyTarget, limitPauseNotice(title, delay), `background job ${id} for ${job.askerName}`, topic);
       }
       return;
     }
@@ -1749,9 +1770,11 @@ async function runJob(job: JobSpec): Promise<void> {
     const text = stopped
       ? `🧰 ${title}: stopped.`
       : timedOut
-        ? `⚠️ The background job "${title}" hit its ${Math.round(JOB_TIMEOUT_MS / 60_000)}-minute limit before finishing. What it saved in the workspace is kept; ask me to continue it as a new background job.`
-        : `⚠️ The background job "${title}" did not finish: ${reason.slice(0, 300)}`;
-    await sendPlain(api, replyTarget, text).catch(() => {});
+        ? `⚠️ ${mentionOf(job.asker) ? `${mentionOf(job.asker)} ` : ''}The background job "${title}" hit its ${Math.round(JOB_TIMEOUT_MS / 60_000)}-minute limit before finishing. What it saved in the workspace is kept; ask me to continue it as a new background job.`
+        : outOfUsage
+          ? limitGiveUpNotice(job, reason)
+          : failureNotice(job, reason);
+    await postJobNotice(api, me, replyTarget, text, `background job ${id} for ${job.askerName}`, topic);
   } finally {
     inbox.close();
     jobInboxes.delete(id);
@@ -1763,31 +1786,31 @@ async function runJob(job: JobSpec): Promise<void> {
         enqueueJob(requeue);
       } catch (error) {
         console.warn(`[Jobs] ${chatId}: could not put ${id} back in line:`, (error as Error).message);
-        await sendPlain(api, replyTarget, `⚠️ The background job "${title}" ran out of Claude usage and could not be put back in line: ${(error as Error).message}`).catch(() => {});
+        await postJobNotice(api, me, replyTarget, `⚠️ ${mentionOf(job.asker) ? `${mentionOf(job.asker)} ` : ''}The background job "${title}" ran out of Claude usage and could not be put back in line: ${(error as Error).message}`, `background job ${id} for ${job.askerName}`, topic);
       }
     }
   }
 }
 
-/** How often a job is put back in line for running out of Claude usage before it gives up. */
-const MAX_LIMIT_RETRIES = 3;
-
 /**
  * The job to run instead of one that ran out of Claude usage: the same job again when it had done
- * nothing yet, else a continuation told to look at what was done and finish the rest.
+ * nothing yet, else a continuation told to look at what was done and finish the rest. It may start
+ * only after its back-off (job-retry.ts). Exported for tests.
  */
-function continueAfterLimit(job: JobSpec, didWork: boolean): JobSpec {
+export function continueAfterLimit(job: JobSpec, didWork: boolean, now = new Date()): JobSpec {
   const original = job.originalInstruction ?? job.instruction;
-  const at = localTime(new Date()).stamp;
+  const at = localTime(now).stamp;
+  const retry = (job.limitRetries ?? 0) + 1;
   return {
     ...job,
     id: Math.random().toString(16).slice(2, 6),
     state: 'queued',
-    queuedAt: new Date().toISOString(),
+    queuedAt: now.toISOString(),
     startedAt: undefined,
     // Back in line at the end, like any new job.
     rank: undefined,
-    limitRetries: (job.limitRetries ?? 0) + 1,
+    limitRetries: retry,
+    notBefore: new Date(now.getTime() + limitRetryDelay(retry)).toISOString(),
     ...(didWork
       ? {
           originalInstruction: original,
@@ -1888,7 +1911,8 @@ export function resumeJobs(api: Api, me: BotFullInfo): void {
         continue;
       }
       if (isGroupEnabled(job.chatId)) {
-        void sendPlain(api, { chatId: job.chatId, threadId: job.threadId, replyTo: job.replyTo }, `⚠️ The background job "${job.title}" was cut off by a restart of the bot. Ask again to run it.`).catch(() => {});
+        const tag = mentionOf(job.asker);
+        void postJobNotice(api, me, { chatId: job.chatId, threadId: job.threadId, replyTo: job.replyTo }, `⚠️ ${tag ? `${tag} ` : ''}The background job "${job.title}" was cut off by a restart of the bot. Ask again to run it.`, `background job ${job.id} for ${job.askerName}`, job.topic);
       }
     } catch {
       // unreadable: just drop it
@@ -1915,7 +1939,9 @@ export function describeJobQueue(chatId: number): string {
   const runningNow = jobQueue.runningJobs(chatId);
   const line = jobQueue.waiting(chatId);
   if (!runningNow.length && !line.length) return 'No background jobs are running or waiting.';
-  const label = (job: JobSpec) => `${job.id} "${job.title}" (${job.askerName})`;
+  const backingOff = (job: JobSpec) =>
+    job.notBefore && Date.parse(job.notBefore) > Date.now() ? `, retry after a usage limit, not before ${localWhen(Date.parse(job.notBefore))}` : '';
+  const label = (job: JobSpec) => `${job.id} "${job.title}" (${job.askerName}${backingOff(job)})`;
   const parts: string[] = [];
   const limit = `${JOB_LIMITS.min} always, up to ${JOB_LIMITS.max} while the server and Claude usage have room`;
   if (runningNow.length) parts.push(`Running (${runningNow.length}; ${limit}):\n${runningNow.map((job) => `• ${label(job)}`).join('\n')}`);
@@ -2235,6 +2261,16 @@ export function resumePendingAnswers(api: Api, me: BotFullInfo): number {
 const HOOK_ACTIONS_PER_MINUTE = 30;
 const hookActionTimes = new Map<number, number[]>();
 const hookAskTimes = new Map<number, number[]>();
+/** When scheduled scripts handed work to the secretary ({"do":"ask"}), per group, for the hourly limit. */
+const scheduleAskTimes = new Map<number, number[]>();
+
+/** The instruction for a run a scheduled script asked for with {"do":"ask","prompt":...}. Exported for tests. */
+export function scriptAskQuestion(file: string, schedule: Pick<Schedule, 'id' | 'createdBy'>, prompt: string): string {
+  return (
+    `The scheduled script ${file} (${schedule.id}, set by ${schedule.createdBy}) handed this to you automatically, with this instruction: ${prompt}\n` +
+    'Nobody asked in the chat just now. If there turns out to be nothing to do, give an empty final answer so nothing is posted.'
+  );
+}
 
 /** Sliding-window limiter: true if another event fits in the window, and counts it. */
 function allow(times: Map<number, number[]>, chatId: number, limit: number, windowMs: number): boolean {
@@ -2369,7 +2405,7 @@ async function photoSource(chatId: number, action: { url?: string; file?: string
 /**
  * Actions printed by a scheduled script ({"actions": [...]}, the same format as a hook's).
  * There is no incoming message here, so "reply" posts like "send", delete and pin need a
- * message_id, and react and ask are skipped.
+ * message_id, and react and ask are skipped (a scheduled script's "ask" is run by deliverSchedule).
  */
 async function applyEventActions(
   api: Api,
@@ -2493,6 +2529,70 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
       }
     };
 
+    /**
+     * One Claude run for this schedule: a task's own text, or the instruction a scheduled script
+     * handed over with {"do":"ask"}. `runTarget` is where it reports.
+     */
+    const runTask = async (question: string, label: string, runTarget: Target, ownTask = true): Promise<void> => {
+      const postTo = (text: string) => (runTarget === target ? post(text) : sendFormatted(api, runTarget, text));
+      const stopTyping = startTyping(api, runTarget);
+      inFlight++;
+      const trace = new RunTrace();
+      const runStarted = Date.now();
+      const usageBase: UsageBase = { kind: 'task', name: question.replace(/\s+/g, ' ').trim().slice(0, 200), thread: runTarget.threadId, ref: schedule.id };
+      try {
+        const approvedSeries = ownTask ? resolvePaymentSeries(chatId, undefined, schedule)?.approved : undefined;
+        const result = await taskSlots.run(() =>
+          askSecretary({
+            group,
+            botName: config.BOT_NAME,
+            asker: schedule.createdBy,
+            question,
+            topic: schedule.topic,
+            threadId: runTarget.threadId,
+            scheduled: true,
+            // Its creator's aircon, if they gave it to exactly this task; otherwise none.
+            airconFor: config.SECRETARY_AIRCON && ownTask ? taskAirconUser(chatId, schedule) : undefined,
+            paymentSchedule: ownTask ? schedule : undefined,
+            scheduledRunId: randomUUID(),
+            showPayment: approvedSeries ? paymentShower(api, me, runTarget, schedule.topic) : undefined,
+            effort: schedule.effort,
+            model: schedule.model,
+            startJob: jobStarter(api, me, group, {
+              asker: schedule.createdBy,
+              askerName: `Scheduled task ${schedule.id}`,
+              threadId: runTarget.threadId,
+              topic: schedule.topic,
+            }),
+            sendFile: fileSender(api, me, runTarget, schedule.topic),
+            viewImage: imageViewer(api, chatId),
+            fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
+            telegramCall: telegramCaller(api, me, chatId, runTarget.threadId, schedule.topic, `scheduled ${label}`),
+            trace,
+          }),
+        );
+        stopTyping();
+        const sent = result.text ? await postTo(result.text) : undefined;
+        if (sent) recordBotMessage(me, sent, result.text, `scheduled ${label} set by ${schedule.createdBy}`, schedule.topic);
+        logUsage(chatId, usageOfRun(usageBase, result));
+        console.log(`[Schedule] Ran task ${schedule.id} in ${chatId} (${(result.durationMs / 1000).toFixed(1)}s)`);
+      } catch (error) {
+        stopTyping();
+        logUsage(chatId, usageOfFailure(usageBase, trace, error, false, runStarted));
+        console.error(`[Schedule] Task ${schedule.id} in ${chatId} failed:`, (error as Error).message);
+        const repeats = Boolean(schedule.cron || schedule.everySeconds);
+        const next = repeats ? ' It runs again at its next time.' : ' It was a one-off: ask me to finish it.';
+        const why = /too long/.test((error as Error).message)
+          ? ` It hit the ${Math.round(config.SECRETARY_TIMEOUT_MS / 60_000)}-minute limit; what it saved in the workspace is kept.${next}`
+          : (error as Error)?.name === 'PlanLimitError'
+            ? ` ${(error as Error).message}${next}`
+            : next;
+        await postTo(`⚠️ The scheduled ${label} could not be completed this time.${why}`).catch(() => {});
+      } finally {
+        inFlight--;
+      }
+    };
+
     if (schedule.kind === 'message') {
       // The bot adds the alarm clock; drop one the reminder text may already start with.
       const text = `⏰ ${schedule.text.replace(/^⏰\s*/u, '')}`;
@@ -2528,9 +2628,24 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
           actions = [];
         }
       }
-      if (actions.length) {
-        await applyEventActions(api, me, chatId, target, schedule.topic, `scheduled script ${schedule.id}`, actions, () => scheduleMayModerate(group, schedule));
-      } else if (meantAsActions) {
+      // {"do":"ask"} starts one Claude run with that instruction (the rest runs without Claude).
+      const ask = actions.find((a): a is Extract<HookAction, { do: 'ask' }> => a.do === 'ask');
+      const others = actions.filter((a) => a.do !== 'ask');
+      if (others.length) {
+        await applyEventActions(api, me, chatId, target, schedule.topic, `scheduled script ${schedule.id}`, others, () => scheduleMayModerate(group, schedule));
+      }
+      if (ask) {
+        if (!allow(scheduleAskTimes, chatId, config.SECRETARY_HOOK_ASKS_PER_HOUR, 3_600_000)) {
+          console.warn(`[Schedule] ${chatId}: hourly limit for scripts handing work to the secretary reached; ${schedule.id}'s ask skipped`);
+        } else {
+          // Never in a bot-free topic (e.g. #General): the run reports in the quiet answer topic.
+          const moved = quietRedirect(group, target.threadId);
+          const runTarget: Target = moved ? { chatId, threadId: moved.threadId } : target;
+          console.log(`[Schedule] Script ${schedule.id} in ${chatId} hands work to the secretary`);
+          await runTask(scriptAskQuestion(file, schedule, ask.prompt), `script ${schedule.id} (${file})`, runTarget, false);
+        }
+      }
+      if (!actions.length && meantAsActions) {
         // Never post the script's raw JSON (seen 1 Dec: a photo from .tmp/ was refused and the JSON
         // went out as a message). Say once what was wrong; the script can then be fixed.
         console.warn(`[Schedule] Script ${schedule.id} in ${chatId} printed actions, none usable: ${output.slice(0, 300)}`);
@@ -2541,7 +2656,7 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
               'A file to post must be a path in the workspace outside folders starting with a dot (not .tmp/...), and each action needs its fields (see the hook rules).',
           ).catch(() => {});
         }
-      } else if (output) {
+      } else if (!actions.length && output) {
         const text = output.slice(0, 12_000);
         const sent = await post(text);
         if (sent) recordBotMessage(me, sent, text, `scheduled script ${schedule.id} (${file})`, schedule.topic);
@@ -2550,62 +2665,7 @@ async function deliverSchedule(api: Api, me: BotFullInfo, chatId: number, schedu
       return;
     }
 
-    const stopTyping = startTyping(api, target);
-    inFlight++;
-    const trace = new RunTrace();
-    const runStarted = Date.now();
-    const usageBase: UsageBase = { kind: 'task', name: schedule.text.replace(/\s+/g, ' ').trim().slice(0, 200), thread: schedule.threadId, ref: schedule.id };
-    try {
-      const approvedSeries = resolvePaymentSeries(chatId, undefined, schedule)?.approved;
-      const result = await taskSlots.run(() =>
-        askSecretary({
-          group,
-          botName: config.BOT_NAME,
-          asker: schedule.createdBy,
-          question: schedule.text,
-          topic: schedule.topic,
-          threadId: schedule.threadId,
-          scheduled: true,
-          // Its creator's aircon, if they gave it to exactly this task; otherwise none.
-          airconFor: config.SECRETARY_AIRCON ? taskAirconUser(chatId, schedule) : undefined,
-          paymentSchedule: schedule,
-          scheduledRunId: randomUUID(),
-          showPayment: approvedSeries ? paymentShower(api, me, target, schedule.topic) : undefined,
-          effort: schedule.effort,
-          model: schedule.model,
-          startJob: jobStarter(api, me, group, {
-            asker: schedule.createdBy,
-            askerName: `Scheduled task ${schedule.id}`,
-            threadId: target.threadId,
-            topic: schedule.topic,
-          }),
-          sendFile: fileSender(api, me, target, schedule.topic),
-          viewImage: imageViewer(api, chatId),
-          fetchFile: sandboxEnabled() ? fileFetcher(api, group) : undefined,
-          telegramCall: telegramCaller(api, me, chatId, target.threadId, schedule.topic, `scheduled task ${schedule.id}`),
-          trace,
-        }),
-      );
-      stopTyping();
-      const sent = result.text ? await post(result.text) : undefined;
-      if (sent) recordBotMessage(me, sent, result.text, `scheduled task ${schedule.id} set by ${schedule.createdBy}`, schedule.topic);
-      logUsage(chatId, usageOfRun(usageBase, result));
-      console.log(`[Schedule] Ran task ${schedule.id} in ${chatId} (${(result.durationMs / 1000).toFixed(1)}s)`);
-    } catch (error) {
-      stopTyping();
-      logUsage(chatId, usageOfFailure(usageBase, trace, error, false, runStarted));
-      console.error(`[Schedule] Task ${schedule.id} in ${chatId} failed:`, (error as Error).message);
-      const repeats = Boolean(schedule.cron || schedule.everySeconds);
-      const next = repeats ? ' It runs again at its next time.' : ' It was a one-off: ask me to finish it.';
-      const why = /too long/.test((error as Error).message)
-        ? ` It hit the ${Math.round(config.SECRETARY_TIMEOUT_MS / 60_000)}-minute limit; what it saved in the workspace is kept.${next}`
-        : (error as Error)?.name === 'PlanLimitError'
-          ? ` ${(error as Error).message}${next}`
-          : next;
-      await post(`⚠️ The scheduled task "${schedule.text.slice(0, 80)}" (${schedule.id}) could not be completed this time.${why}`).catch(() => {});
-    } finally {
-      inFlight--;
-    }
+    await runTask(schedule.text, `task ${schedule.id}`, target);
   };
 }
 

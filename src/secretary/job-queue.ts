@@ -31,6 +31,13 @@ export interface JobQueueOptions<T extends QueuedJob> {
   hold?: () => boolean;
   /** Called when a waiting job is about to start (to mark it as running on disk). */
   onStart?: (job: T) => void;
+  /**
+   * When a job may start at the earliest (ms), e.g. a retry backing off after a plan limit.
+   * Until then it waits without holding up the jobs behind it; the caller's pump starts it later.
+   */
+  readyAt?: (job: T) => number | undefined;
+  /** The clock (ms), for tests. */
+  now?: () => number;
 }
 
 export interface JobQueue<T extends QueuedJob> {
@@ -56,6 +63,11 @@ export function createJobQueue<T extends QueuedJob>(options: JobQueueOptions<T>)
   const runningSpecs = new Map<string, T>();
   const lines = new Map<number, T[]>();
   const held = () => options.hold?.() ?? false;
+  const now = options.now ?? Date.now;
+  const ready = (job: T): boolean => {
+    const at = options.readyAt?.(job);
+    return at === undefined || at <= now();
+  };
   const minRunning = Math.min(options.minRunning ?? options.maxRunning, options.maxRunning);
   const total = () => {
     let n = 0;
@@ -100,7 +112,10 @@ export function createJobQueue<T extends QueuedJob>(options: JobQueueOptions<T>)
     for (const id of chatId === undefined ? [...lines.keys()] : [chatId]) {
       const line = lines.get(id);
       while (line?.length && room(id)) {
-        const job = line.shift()!;
+        // The first job in line that may start now; one backing off keeps its place.
+        const at = line.findIndex(ready);
+        if (at < 0) break;
+        const [job] = line.splice(at, 1);
         options.onStart?.(job);
         start(job);
       }
@@ -111,8 +126,9 @@ export function createJobQueue<T extends QueuedJob>(options: JobQueueOptions<T>)
   return {
     submit(job) {
       const line = lines.get(job.chatId) ?? [];
-      // Never jump the line: a job starts at once only when nobody is waiting.
-      if (!line.length && !held() && room(job.chatId)) {
+      // Never jump the line: a job starts at once only when nobody who may start is waiting
+      // (a job backing off does not count), and only when it may start itself.
+      if (!line.some(ready) && ready(job) && !held() && room(job.chatId)) {
         start(job);
         return { state: 'started', ahead: 0 };
       }

@@ -460,7 +460,8 @@ export function explainPick(
   const band = Number.isFinite(config.SECRETARY_ACCOUNT_WEEKLY_BAND) && config.SECRETARY_ACCOUNT_WEEKLY_BAND > 0 ? config.SECRETARY_ACCOUNT_WEEKLY_BAND : 0;
   const big = isBigRun(need);
   const all = claudeAccounts(env).filter((account) => !skip.has(account.index));
-  const usable = all.filter((account) => limitedUntil(account.index, now) === undefined);
+  // At a limit, or parked for this run's model (a model limit the readings do not show).
+  const usable = all.filter((account) => limitedUntil(account.index, now) === undefined && modelParkedUntil(account.index, need.model, now) === undefined);
   const fiveUsed = (a: ClaudeAccount) => openWindow(a.index, 'five_hour', now).used + heldShare(a.index);
   const weekFull = (a: ClaudeAccount) => openWindow(a.index, 'seven_day', now).used >= FILL_UP_TO;
   const roomyFor = (a: ClaudeAccount) => fiveUsed(a) + runShare(a.index, need, plans) <= FILL_UP_TO && !weekFull(a);
@@ -629,6 +630,10 @@ export class PlanLimitError extends Error {
     readonly account: number,
     /** The run had already used tools, so repeating it from the start could do things twice. */
     readonly didWork = false,
+    /** When the limit that was hit resets (ms), when Claude's limit event said so. */
+    readonly resetsAt?: number,
+    /** Which limit Claude said it was (five_hour, seven_day, seven_day_opus...), when it said. */
+    readonly limitType?: string,
   ) {
     super(message);
   }
@@ -638,6 +643,103 @@ export class PlanLimitError extends Error {
 export function noteLimitHit(account: number, now = Date.now()): void {
   // The event normally says when it resets; without it, try again in 15 minutes.
   recordLimitReached(account, now + 15 * 60_000);
+}
+
+// ── Accounts parked for one model ──────────────────────────────────
+
+/**
+ * An account can be out of one model while its 5-hour and weekly readings still show room: Claude
+ * also has per-model weekly limits (the SDK names seven_day_opus and seven_day_sonnet), which the
+ * readings do not keep. Seen 4 Dec 2026: a Fable job and its retries hit "usage limit" in their
+ * first seconds on accounts the readings showed at 0-3 %, so the picker kept offering them. Such
+ * an account is parked for that model family (opus, fable, sonnet, haiku) until the limit's reset
+ * when the event said it, else for MODEL_PARK_MS; other models still use it. Kept on disk so a
+ * restart does not forget it.
+ */
+export const MODEL_PARK_MS = 60 * 60_000;
+/** A reset further away than this is not believed; the default park is used instead. */
+const MODEL_PARK_MAX_MS = 8 * 24 * 3_600_000;
+
+/** The model family of a model id: claude-fable-5-2 → fable. Undefined for no model. */
+export function modelFamily(model?: string): string | undefined {
+  if (!model) return undefined;
+  const m = /^([a-z]+)/i.exec(model.replace(/^claude-/i, ''));
+  return m ? m[1].toLowerCase() : model.toLowerCase();
+}
+
+type ModelParks = Record<string, Record<string, number>>;
+let parksCache: ModelParks | null = null;
+
+function parksPath(): string {
+  return path.join(config.DATA_DIR, 'model-parks.json');
+}
+
+function readParks(): ModelParks {
+  if (parksCache) return parksCache;
+  try {
+    parksCache = JSON.parse(fs.readFileSync(parksPath(), 'utf8')) as ModelParks;
+  } catch {
+    parksCache = {};
+  }
+  return parksCache;
+}
+
+function writeParks(parks: ModelParks, now: number): void {
+  // Expired parks are dropped on each write.
+  const kept: ModelParks = {};
+  for (const [account, families] of Object.entries(parks)) {
+    for (const [family, until] of Object.entries(families)) {
+      if (until > now) (kept[account] ??= {})[family] = until;
+    }
+  }
+  parksCache = kept;
+  try {
+    fs.mkdirSync(config.DATA_DIR, { recursive: true });
+    atomicWriteFileSync(parksPath(), JSON.stringify(kept, null, 2));
+  } catch (error) {
+    console.warn('[Accounts] Could not save the model parks:', (error as Error).message);
+  }
+}
+
+/** How long to park for: until `resetsAt` (ms) when it is believable, else MODEL_PARK_MS. */
+export function modelParkUntil(resetsAt: number | undefined, now = Date.now()): number {
+  if (resetsAt !== undefined && resetsAt > now && resetsAt - now <= MODEL_PARK_MAX_MS) return resetsAt;
+  return now + MODEL_PARK_MS;
+}
+
+/** Parks `account` for `model`'s family until `untilMs`. */
+export function parkAccountForModel(account: number, model: string | undefined, untilMs: number, now = Date.now()): void {
+  const family = modelFamily(model);
+  if (!family || untilMs <= now) return;
+  const parks = readParks();
+  const here = { ...(parks[account] ?? {}) };
+  here[family] = Math.max(here[family] ?? 0, untilMs);
+  writeParks({ ...parks, [account]: here }, now);
+  console.log(`[Accounts] account ${account} parked for ${family} until ${localWhen(untilMs)}`);
+}
+
+/** Until when (ms) `account` is parked for `model`'s family, or undefined. */
+export function modelParkedUntil(account: number, model: string | undefined, now = Date.now()): number | undefined {
+  const family = modelFamily(model);
+  if (!family) return undefined;
+  const until = readParks()[account]?.[family];
+  return until !== undefined && until > now ? until : undefined;
+}
+
+/** Lines for /usage text: accounts parked for a model now. */
+export function describeModelParks(now = Date.now()): string {
+  const lines: string[] = [];
+  for (const [account, families] of Object.entries(readParks())) {
+    for (const [family, until] of Object.entries(families)) {
+      if (until > now) lines.push(`• account ${account}: no ${family} runs until ${localWhen(until)}`);
+    }
+  }
+  return lines.length ? ['Parked for one model (a model limit the readings do not show):', ...lines].join('\n') : '';
+}
+
+/** For tests: forget the parks kept in memory (the file is read again). */
+export function clearModelParks(): void {
+  parksCache = null;
 }
 
 /** What to tell people when no account has room. */

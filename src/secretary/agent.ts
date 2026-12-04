@@ -55,7 +55,7 @@ import {
 } from './sandbox.js';
 import { cancelSchedule, createSchedule, describeSchedule, listSchedules, repeatLimits } from './schedule.js';
 import { listSecrets } from './secrets.js';
-import { recordRateLimit } from './plan-limits.js';
+import { limitedUntil, recordRateLimit } from './plan-limits.js';
 import { detectImageType } from '../utils/file-type.js';
 import { loadGroupSkills, SKILLS_PLUGIN, type GroupSkills } from './skills.js';
 import { isErrorResponse, RunTrace } from './run-trace.js';
@@ -82,7 +82,7 @@ import {
   type PaymentSeries,
 } from './payments.js';
 import { appendSelfCheckCase, selfCheck, selfCheckCase, type CheckModel, type SelfCheckContext } from './self-check.js';
-import { accountEnv, accountHandoverNote, allLimitedMessage, isLimitText, MAX_ACCOUNT_SWITCHES, noteLimitHit, pickAccount, PlanLimitError, startOnAccount, type RunStep } from './accounts.js';
+import { accountEnv, accountHandoverNote, allLimitedMessage, isLimitText, MAX_ACCOUNT_SWITCHES, modelParkUntil, noteLimitHit, parkAccountForModel, pickAccount, PlanLimitError, startOnAccount, type RunStep } from './accounts.js';
 import {
   changingTools,
   defaultModel,
@@ -330,7 +330,7 @@ Most questions are answered faster straight from the record. Use the workspace w
 
 ## Reminders and recurring tasks
 
-schedule_create sets up something for later. Kind "message" posts the text exactly as written when the time comes. Kind "task" runs you again at that time with the text as your instruction and posts your answer, which suits things like "post a recap of the past week"; a task can carry its own effort level when someone asks for a lighter or deeper run than usual.${sandboxEnabled() ? ` Kind "script" runs a script from the workspace (give its path as the text) without involving you and posts whatever it prints, or nothing if it prints nothing. Instead of text it may print {"actions": [...]} in the hook format below, to delete or pin earlier messages by message_id, post photos or save notes (for example an hourly clean-up of messages a hook queued). It uses no Claude, so prefer it for routine checks,.` : ''} Use "at" for one local date and time, "cron" (five fields, timezone ${tz}) to repeat at set times, or "every_seconds" to repeat every N seconds (e.g. a ping every 30 seconds); "until" ends a repeating one at a local time. The shortest allowed gaps are in <settings> and the owner or a manager can change them; work the date out from the current time given with the question. Write the text so it makes sense on its own when it fires, since the conversation around it will be gone. The group's schedules are listed with each question, and schedule_cancel removes one by its id. After scheduling, confirm what will happen and when.`
+schedule_create sets up something for later. Kind "message" posts the text exactly as written when the time comes. Kind "task" runs you again at that time with the text as your instruction and posts your answer, which suits things like "post a recap of the past week"; a task can carry its own effort level when someone asks for a lighter or deeper run than usual.${sandboxEnabled() ? ` Kind "script" runs a script from the workspace (give its path as the text) without involving you and posts whatever it prints, or nothing if it prints nothing. Instead of text it may print {"actions": [...]} in the hook format below, to delete or pin earlier messages by message_id, post photos or save notes (for example an hourly clean-up of messages a hook queued), or {"do":"ask","prompt":"..."} to start one run of you with that instruction only when the check finds something that needs thought (a watchdog that restarts a stalled job). It uses no Claude unless it asks, so prefer it for routine checks.` : ''} Use "at" for one local date and time, "cron" (five fields, timezone ${tz}) to repeat at set times, or "every_seconds" to repeat every N seconds (e.g. a ping every 30 seconds); "until" ends a repeating one at a local time. The shortest allowed gaps are in <settings> and the owner or a manager can change them; work the date out from the current time given with the question. Write the text so it makes sense on its own when it fires, since the conversation around it will be gone. The group's schedules are listed with each question, and schedule_cancel removes one by its id. After scheduling, confirm what will happen and when.`
     : '';
 
   const house = config.SECRETARY_INSTRUCTIONS.trim()
@@ -1929,7 +1929,8 @@ async function runSecretary(
             break;
           } catch (error) {
             if (abortController.signal.aborted || handingOver || !(error instanceof PlanLimitError)) throw error;
-            console.warn(`[Secretary] Claude account ${account.index} is at its limit: ${error.message}`);
+            console.warn(`[Secretary] Claude account ${account.index} is at its limit${error.limitType ? ` (${error.limitType})` : ''}: ${error.message}`);
+            parkIfReadingsShowRoom(account.index, route.model, error);
             if (toolsUsed.length === usedBefore) continue;
             throw new PlanLimitError(error.message, account.index, true);
           } finally {
@@ -2072,6 +2073,18 @@ export interface CollectedRun {
 }
 
 /**
+ * A run on `account` was refused with a plan limit, yet the account's readings show no limit
+ * reached (5-hour and weekly have room): the limit is one the readings do not keep, most likely a
+ * per-model weekly limit. Park the account for this model so the picker skips it for this model
+ * (other models still use it). Exported for tests.
+ */
+export function parkIfReadingsShowRoom(account: number, model: string | undefined, error: PlanLimitError, now = Date.now()): boolean {
+  if (limitedUntil(account, now) !== undefined) return false;
+  parkAccountForModel(account, model, modelParkUntil(error.resetsAt, now), now);
+  return true;
+}
+
+/**
  * Reads a run to its end and hands on each answer as it comes. The input is closed at the first
  * result, so a message sent after that is refused and starts a new answer instead. One accepted
  * before it is still read (the inbox ends only once it is empty) and gets its own answer, from a
@@ -2097,16 +2110,24 @@ export async function collectAnswers(
   const earlierCostUsd = trace?.costUsd ?? 0;
   // The account said it is at a limit: an error from here on is that, whatever its wording.
   let limitSeen = false;
+  // What the rejecting event said: which limit, and when it resets (ms).
+  let limitType: string | undefined;
+  let limitResetsAt: number | undefined;
   const failure = (text: string): Error => {
     if (!limitSeen && !isLimitText(text)) return new Error(text);
     if (!limitSeen) noteLimitHit(account);
-    return new PlanLimitError(text, account);
+    return new PlanLimitError(text, account, false, limitResetsAt, limitType);
   };
   try {
     for await (const message of response) {
       if (message.type === 'rate_limit_event') {
         recordRateLimit(message.rate_limit_info, new Date(), account);
-        if (message.rate_limit_info?.status === 'rejected') limitSeen = true;
+        if (message.rate_limit_info?.status === 'rejected') {
+          limitSeen = true;
+          const info = message.rate_limit_info as { rateLimitType?: unknown; resetsAt?: unknown };
+          if (typeof info.rateLimitType === 'string') limitType = info.rateLimitType;
+          if (typeof info.resetsAt === 'number' && Number.isFinite(info.resetsAt)) limitResetsAt = info.resetsAt * 1000;
+        }
       } else if (message.type === 'system' && message.subtype === 'compact_boundary') {
         trace?.noteCompaction(message.compact_metadata?.pre_tokens);
       } else if (message.type === 'assistant') {
