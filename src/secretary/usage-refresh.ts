@@ -13,12 +13,20 @@
  *    exactly: OK"), whose rate_limit_event brings both windows back. That costs a sliver of the
  *    5-hour window, and on an idle account it starts a 5-hour window (a request starts one).
  * Never throws; percentages and reset times only.
+ *
+ * Warm-up (Parvez, manager, 4 Dec 2026, msg 36528): a Claude window only starts on a request, and
+ * an idle account saves nothing up, so leaving an account idle after a reset only loses time.
+ * Every WARMUP_CHECK_MIN minutes, each account whose weekly or 5-hour window is not running (it
+ * reset, or it was never used) and that is not at a limit gets the same tiny Haiku request, which
+ * starts both windows and brings their readings back. If a warm-up does not bring a running window
+ * back, that account is not tried again for WARMUP_RETRY_MIN. SECRETARY_ACCOUNT_WARMUP=false
+ * turns it off.
  */
 
 import { claudeAccounts, type ClaudeAccount } from './accounts.js';
 import { checkAccount } from './account-check.js';
 import { config } from '../config.js';
-import { lastReadingAt, openWindow, recordRateLimit } from './plan-limits.js';
+import { lastReadingAt, limitedUntil, openWindow, recordRateLimit } from './plan-limits.js';
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 /** A fallback probe spends a little usage, so it runs far less often than the free read. */
@@ -119,13 +127,76 @@ export async function refreshStaleReadings(everyMin: number, deps: RefreshDeps =
   return done;
 }
 
+/** How often the warm-up looks for accounts whose windows have reset. */
+export const WARMUP_CHECK_MIN = 5;
+/** After a warm-up that did not bring a running window back, wait this long before the next try. */
+export const WARMUP_RETRY_MIN = 180;
+
+const lastWarm = new Map<number, number>();
+
+/** Which of `account`'s windows are not running now. */
+function idleWindows(index: number, now: number): string[] {
+  return (['seven_day', 'five_hour'] as const).filter((w) => openWindow(index, w, now).resetsAt === undefined);
+}
+
+/**
+ * One warm-up pass: every account (not at a limit) with a window not running gets one tiny Haiku
+ * request, which starts it. Returns what it did per account it touched.
+ */
+export async function warmUpAccounts(deps: Omit<RefreshDeps, 'fetchImpl'> = {}): Promise<Record<number, string>> {
+  const now = deps.now ?? Date.now();
+  const done: Record<number, string> = {};
+  for (const account of deps.accounts ?? claudeAccounts()) {
+    const idle = idleWindows(account.index, now);
+    if (!idle.length) continue;
+    if (limitedUntil(account.index, now) !== undefined) continue;
+    const last = lastWarm.get(account.index);
+    if (last !== undefined && now - last < WARMUP_RETRY_MIN * 60_000) continue;
+    lastWarm.set(account.index, now);
+    try {
+      await (deps.probe ?? ((index: number) => checkAccount(index)))(account.index);
+      const still = idleWindows(account.index, Math.max(now, Date.now()));
+      // Both windows running again: the next reset may be warmed up as soon as it comes.
+      if (!still.length) lastWarm.delete(account.index);
+      done[account.index] = `warmed (${idle.join(' + ')})${still.length ? `; still no reading for ${still.join(' + ')}` : ''}`;
+    } catch (error) {
+      done[account.index] = 'warm-up failed';
+      console.warn(`[Usage] Warm-up of account ${account.index} failed: ${(error as Error).message}`);
+    }
+  }
+  return done;
+}
+
 /** For tests. */
 export function resetRefreshState(): void {
   refusedUntil.clear();
   lastProbe.clear();
+  lastWarm.clear();
 }
 
 let timer: ReturnType<typeof setInterval> | undefined;
+let warmTimer: ReturnType<typeof setInterval> | undefined;
+
+/** Starts the warm-up checks (first after two minutes). Does nothing when switched off. */
+export function startAccountWarmup(on = config.SECRETARY_ACCOUNT_WARMUP): void {
+  if (!on || warmTimer) return;
+  let busy = false;
+  const pass = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const done = Object.entries(await warmUpAccounts());
+      if (done.length) console.log(`[Usage] Warm-up: ${done.map(([i, how]) => `account ${i} ${how}`).join(', ')}`);
+    } catch (error) {
+      console.warn('[Usage] Warm-up failed:', (error as Error).message);
+    } finally {
+      busy = false;
+    }
+  };
+  setTimeout(() => void pass(), 120_000).unref?.();
+  warmTimer = setInterval(() => void pass(), WARMUP_CHECK_MIN * 60_000);
+  warmTimer.unref?.();
+}
 
 /** Starts the periodic refresh (first pass after a minute). Does nothing when switched off. */
 export function startUsageRefresh(everyMin = config.SECRETARY_ACCOUNT_USAGE_REFRESH_MIN): void {

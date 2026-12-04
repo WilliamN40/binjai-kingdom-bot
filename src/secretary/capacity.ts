@@ -169,7 +169,7 @@ export interface GateResult {
 /**
  * May one more background job start, with `running` jobs already running (in all groups)?
  * `claudeUsed` is the 5-hour use (0..1), with what running runs hold, of the account a new job
- * would start on now: the one with the most room across ALL accounts (accounts.ts jobAccountUse).
+ * would start on now: the emptiest awake account with room for one (accounts.ts jobAccountUse).
  * Undefined when no account has room.
  */
 export function jobGate(running: number, limits: JobLimits, load: ServerLoad, claudeUsed: number | undefined): GateResult {

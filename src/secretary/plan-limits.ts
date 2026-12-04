@@ -111,6 +111,8 @@ export function recordRateLimit(info: unknown, now = new Date(), account = 1): v
     if (!Object.keys(update).length) return;
     const all = load();
     save({ ...all, [account]: { ...all[account], ...update } });
+    const week = update.seven_day;
+    if (week?.utilization !== undefined && week.resetsAt !== undefined) addHistory(account, { t: now.getTime(), u: week.utilization, r: week.resetsAt });
   } catch (error) {
     console.warn('[PlanLimits] Could not record the rate limit reading:', (error as Error).message);
   }
@@ -218,7 +220,7 @@ export function describePlanLimits(now = new Date(), accounts = 1, plans: Record
   const asOf = seenTimes.length ? ` as of ${when(Math.floor(Math.max(...seenTimes) / 1000), now)}` : '';
   const unlabeled = Array.from({ length: accounts }, (_, i) => i + 1).filter((account) => !plans[account]);
   const hint = unlabeled.length ? [`(Plan not set for account ${unlabeled.join(', ')}: /secret CLAUDE_PLAN_<n> Pro or Max)`] : [];
-  return [`Claude plan limits (${accounts} accounts; each account's weekly use is kept near its projection, the share of its week gone by${asOf}):`, ...parts, ...hint].join('\n');
+  return [`Claude plan limits (${accounts} accounts; started weeks are used first, the one that would leave the most unused at its reset first${asOf}):`, ...parts, ...hint].join('\n');
 }
 
 /** "Account 3" or, with a plan label, "Account 3 (Pro)". */
@@ -237,6 +239,11 @@ export function lastReadingAt(account: number): number | undefined {
 /** Drops what is known about `account` (its token was replaced: it is a different account now). */
 export function forgetAccountReadings(account: number): void {
   try {
+    const past = loadHistory();
+    if (account in past) {
+      delete past[account];
+      atomicWriteFileSync(historyPath(), JSON.stringify(past));
+    }
     const all = { ...load() };
     if (!(account in all)) return;
     delete all[account];
@@ -249,4 +256,60 @@ export function forgetAccountReadings(account: number): void {
 /** For tests: forget the in-memory copy. */
 export function resetPlanLimitsCache(): void {
   cache = null;
+  history = null;
+}
+
+// ── Weekly reading history: how fast each account's week is being used ──────────
+
+/** One weekly reading: when (ms), how full (0..1), and the week it belongs to (its reset, Unix s). */
+export interface WeekSample {
+  t: number;
+  u: number;
+  r: number;
+}
+
+const HISTORY_KEEP_MS = 8 * 86_400_000;
+/** Readings closer together than this replace each other, so the file stays small. */
+const HISTORY_STEP_MS = 10 * 60_000;
+
+let history: Record<string, WeekSample[]> | null = null;
+
+function historyPath(): string {
+  return path.join(config.DATA_DIR, 'plan-limits-history.json');
+}
+
+function loadHistory(): Record<string, WeekSample[]> {
+  if (history) return history;
+  try {
+    history = JSON.parse(fs.readFileSync(historyPath(), 'utf8')) as Record<string, WeekSample[]>;
+  } catch {
+    history = {};
+  }
+  return history;
+}
+
+function addHistory(account: number, sample: WeekSample): void {
+  try {
+    const all = loadHistory();
+    const list = (all[account] ?? []).filter((s) => s.t > sample.t - HISTORY_KEEP_MS && s.t <= sample.t);
+    const last = list[list.length - 1];
+    // Two readings of the same week close together: keep the newer one, but never the very first
+    // reading of a week (it marks where the rate is measured from).
+    if (last && last.r === sample.r && sample.t - last.t < HISTORY_STEP_MS && list.length > 1 && list[list.length - 2].r === sample.r) list.pop();
+    list.push(sample);
+    all[account] = list;
+    fs.mkdirSync(config.DATA_DIR, { recursive: true });
+    atomicWriteFileSync(historyPath(), JSON.stringify(all));
+  } catch (error) {
+    console.warn('[PlanLimits] Could not keep the weekly reading history:', (error as Error).message);
+  }
+}
+
+/** The weekly readings of `account` (oldest first), or of every account when none is given. */
+export function weekHistory(account: number): WeekSample[];
+export function weekHistory(): Record<number, WeekSample[]>;
+export function weekHistory(account?: number): WeekSample[] | Record<number, WeekSample[]> {
+  const all = loadHistory();
+  if (account !== undefined) return [...(all[account] ?? [])];
+  return Object.fromEntries(Object.entries(all).map(([k, v]) => [Number(k), [...v]]));
 }

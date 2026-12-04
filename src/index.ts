@@ -15,7 +15,7 @@ import { startBackups, stopBackups } from './secretary/backup.js';
 import { startAirconTimers, stopAirconTimers } from './secretary/aircon-chat.js';
 import { markStarted } from './secretary/deploy.js';
 import { seedAccountPlans } from './secretary/accounts.js';
-import { startUsageRefresh } from './secretary/usage-refresh.js';
+import { startAccountWarmup, startUsageRefresh } from './secretary/usage-refresh.js';
 
 // Telegram remembers the update types of whoever configured the bot last, so
 // ask for ours explicitly. edited_message is needed to record edits, and
@@ -81,6 +81,7 @@ async function main() {
 
   // Fresh plan-limit readings for accounts no run has used lately (for the account picker).
   startUsageRefresh();
+  startAccountWarmup();
 
   // Long polling cannot run while a webhook is registered. A webhook means some
   // other service is currently driving this bot, so taking over is opt-in.

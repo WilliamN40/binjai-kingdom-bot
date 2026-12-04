@@ -4,21 +4,21 @@
  * "/secret CLAUDE_TOKEN_<n> <token>" (kept in DATA_DIR/claude-accounts.json, apart from the
  * group's own secrets, so it never reaches the workspace).
  *
- * Which one a run starts on, to get the most hours out of them all (see explainPick): weekly
- * allowance left over at an account's weekly reset is lost, so each account's weekly use is kept
- * near its projection (the share of its week that has passed), the one furthest behind first;
- * within that band short answers drain the account whose week resets soonest and big runs spread
- * over the accounts with the most 5-hour room. Running runs hold an estimated share of their
- * account so runs starting together do not pile onto one. One at a limit is skipped until it
- * resets. Readings come from the runs themselves and from Claude's usage endpoint (plan-limits.ts,
- * usage-refresh.ts).
+ * Which one a run starts on (see explainPick): a Claude week only starts on an account's first
+ * request, so allowance is lost only when a started week reaches its reset with usage left. Runs
+ * go to accounts whose week is running ("awake"), the one projected to leave the most unused at
+ * its reset first; an idle ("asleep") account is woken only when no awake one has room, and the
+ * warm-up in usage-refresh.ts restarts every account's windows right after they reset. Running
+ * runs hold an estimated share of their account so runs starting together spread over the awake
+ * accounts. One at a limit is skipped until it resets. Readings come from the runs themselves and
+ * from Claude's usage endpoint (plan-limits.ts, usage-refresh.ts).
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { accountLoad, forgetAccountReadings, limitedUntil, localWhen, openWindow, recordLimitReached } from './plan-limits.js';
+import { accountLoad, forgetAccountReadings, limitedUntil, localWhen, openWindow, recordLimitReached, weekHistory } from './plan-limits.js';
 
 /** How full an account may get before runs move on to the next one. */
 export const FILL_UP_TO = 0.9;
@@ -276,17 +276,117 @@ export function clearHolds(): void {
 }
 
 const WEEK_MS = 7 * 86_400_000;
+const HOUR_MS = 3_600_000;
 
 /**
  * How far `account`'s weekly use is from its projected use, in percentage points: projected =
- * the share of its week that has passed (day 3 of 7 = 43%). Negative = behind (allowance that
- * may be lost at the reset), positive = ahead. Undefined without a weekly reading.
+ * the share of its week that has passed (day 3 of 7 = 43%). Negative = behind, positive = ahead.
+ * Undefined without a weekly reading. Only used when SECRETARY_ACCOUNT_WEEKLY_BAND is switched on.
  */
 export function weeklyPace(account: number, now = Date.now()): number | undefined {
   const week = openWindow(account, 'seven_day', now);
   if (week.resetsAt === undefined) return undefined;
   const elapsed = Math.min(1, Math.max(0, 1 - (week.resetsAt - now) / WEEK_MS));
   return (week.used - elapsed) * 100;
+}
+
+/**
+ * Whether `account`'s week is running ("awake"): a weekly reading whose reset is still ahead.
+ * A Claude week only starts on an account's first request, so an account that is not awake
+ * (never used, or its week ended with no request since) loses nothing while it waits.
+ */
+export function isAwake(account: number, now = Date.now()): boolean {
+  return openWindow(account, 'seven_day', now).resetsAt !== undefined;
+}
+
+/**
+ * `account`'s own rate of weekly use (share per hour) over the last 24 hours of its current week,
+ * from the weekly readings kept in plan-limits.ts; undefined without enough of them (two readings
+ * an hour apart, or one reading of a week that began within the 24 hours: it began at 0%).
+ */
+export function ownWeeklyRate(account: number, now = Date.now()): number | undefined {
+  const week = openWindow(account, 'seven_day', now);
+  if (week.resetsAt === undefined) return undefined;
+  const since = now - 24 * HOUR_MS;
+  const samples = weekHistory(account).filter((s) => s.r * 1000 === week.resetsAt && s.t >= since && s.t <= now);
+  const weekStart = week.resetsAt - WEEK_MS;
+  if (weekStart >= since && weekStart < now) samples.unshift({ t: weekStart, u: 0, r: week.resetsAt / 1000 });
+  if (samples.length < 2) return undefined;
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+  const hours = (now - first.t) / HOUR_MS;
+  if (hours < 1) return undefined;
+  return Math.max(0, last.u - first.u) / hours;
+}
+
+/**
+ * The whole bot's rate of weekly use over the last 7 days, in Pro accounts' worth of weekly
+ * allowance per hour (a Max account's share counts 5 times), from every account's readings kept
+ * since. While those cover less than 6 hours (just after a deploy), from the readings now: each
+ * awake account's use so far divided by the hours its week has run.
+ */
+export function groupWeeklyRate(now = Date.now(), plans: Record<number, string> = accountPlans(), env: NodeJS.ProcessEnv = process.env): number {
+  const since = now - WEEK_MS;
+  let used = 0;
+  let earliest = now;
+  for (const [account, list] of Object.entries(weekHistory())) {
+    const samples = list.filter((s) => s.t >= since && s.t <= now);
+    if (!samples.length) continue;
+    earliest = Math.min(earliest, samples[0].t);
+    for (let i = 1; i < samples.length; i++) {
+      // Within one week: how much it rose. A new week started at 0%.
+      const rise = samples[i].r === samples[i - 1].r ? samples[i].u - samples[i - 1].u : samples[i].u;
+      used += Math.max(0, rise) * planWeight(Number(account), plans);
+    }
+  }
+  const hours = (now - earliest) / HOUR_MS;
+  if (hours >= 6) return used / hours;
+  let rate = 0;
+  for (const account of claudeAccounts(env)) {
+    const week = openWindow(account.index, 'seven_day', now);
+    if (week.resetsAt === undefined) continue;
+    const ran = Math.max(1, (now - (week.resetsAt - WEEK_MS)) / HOUR_MS);
+    rate += (week.used * planWeight(account.index, plans)) / ran;
+  }
+  return rate;
+}
+
+export interface Leftover {
+  /** Weekly allowance projected to be unused at the reset, 0..1 of the account's own week. */
+  share: number;
+  /** The same in Pro accounts' worth (a Max account counts 5 times): what is ranked. */
+  units: number;
+  /** Where the rate came from. */
+  rate: 'own 24 h' | 'bot 7 d' | 'none';
+  resetsAt: number;
+}
+
+/**
+ * What an awake account is projected to have left of its week at the reset, at the rate it is
+ * being used: (1 − used) − rate × hours to the reset, floored at 0. The rate is the account's own
+ * over the last 24 h, else the bot's overall rate of the last 7 days split over the awake accounts
+ * (by plan size). Undefined for an account that is not awake.
+ */
+export function projectedLeftover(
+  account: number,
+  now = Date.now(),
+  awake: readonly number[] = [],
+  plans: Record<number, string> = accountPlans(),
+  env: NodeJS.ProcessEnv = process.env,
+): Leftover | undefined {
+  const week = openWindow(account, 'seven_day', now);
+  if (week.resetsAt === undefined) return undefined;
+  const hours = Math.max(0, (week.resetsAt - now) / HOUR_MS);
+  let rate = ownWeeklyRate(account, now);
+  let source: Leftover['rate'] = 'own 24 h';
+  if (rate === undefined) {
+    const weights = (awake.length ? awake : [account]).reduce((sum, a) => sum + planWeight(a, plans), 0);
+    const bot = groupWeeklyRate(now, plans, env);
+    rate = bot > 0 && weights > 0 ? bot / weights : 0;
+    source = bot > 0 ? 'bot 7 d' : 'none';
+  }
+  const share = Math.max(0, 1 - week.used - rate * hours);
+  return { share, units: share * planWeight(account, plans), rate: source, resetsAt: week.resetsAt };
 }
 
 export interface AccountPick {
@@ -301,21 +401,23 @@ const pp = (v: number) => `${v >= 0 ? '+' : ''}${Math.round(v)} pp`;
 /**
  * The account to start a run on (not at a limit, not in `skip`), and why.
  *
- * Room: an account is roomy while its 5-hour use, plus what running runs hold of it, plus this
- * run's own share, and its weekly use are under FILL_UP_TO.
- *
- * Weekly balance (owner/manager rule, 4 Dec 2026): each account's weekly use should stay within
- * SECRETARY_ACCOUNT_WEEKLY_BAND (default 20) percentage points of its projected use, the share of
- * its week that has passed. So an account that just reset is expected near 0%, and one about to
- * reset is expected near 100%: what is left there is lost at the reset, so it is used first.
- * - Any roomy account more than the band BEHIND its projection: the one furthest behind (for a
- *   big run, the one with the fewest big runs on it first, so parallel agents still spread).
- * - Otherwise accounts more than the band AHEAD are avoided, and of the rest:
- *   - a short answer (small model) takes the one whose week resets soonest (an unknown week goes
- *     last, the lower number wins a tie, so a fresh token waits as the reserve);
- *   - a big run (job, scheduled task, Opus/Fable) takes the account with the fewest big runs on it
- *     now (parallel agents spread over the accounts), then a Max plan, then the most 5-hour room.
- * When no account is roomy: the emptiest. Undefined when every account is at a limit.
+ * Owner's rule (William, 4 Dec 2026, msgs 36520/36522): a Claude week only starts on an account's
+ * first request, so allowance is only lost when a STARTED week reaches its reset with usage left.
+ * The picker keeps the sum of that loss as small as it can:
+ * 1. Awake accounts (week running) first, and of those the one projected to leave the most unused
+ *    at its reset (projectedLeftover, counted in Pro accounts' worth so a Max weighs 5×); a tie
+ *    goes to the week that resets sooner, then the lower number.
+ * 2. Room: an account is roomy while its 5-hour use, plus what running runs hold of it, plus this
+ *    run's own share, and its weekly use are under FILL_UP_TO.
+ * 3. Big runs (jobs, scheduled tasks, Opus/Fable): of the roomy awake accounts, the one with the
+ *    fewest big runs on it now (parallel agents spread), then the most leftover, then a Max plan.
+ * 4. An asleep account is woken only when no awake account has room: a Pro when the awake ones
+ *    only lack 5-hour room for now, a Max when they are out of weekly room (or none is awake).
+ *    (With the warm-up in usage-refresh.ts every account is normally awake; this is the fallback.)
+ * 5. When nothing is roomy: the emptiest. Undefined when every account is at a limit.
+ * SECRETARY_ACCOUNT_WEEKLY_BAND (default 0 = off) switches Parvez's band back on, among awake
+ * accounts only: one more than the band behind its projected use goes first, one more than the
+ * band ahead waits while another awake account has room.
  */
 export function explainPick(
   skip: ReadonlySet<number> = new Set(),
@@ -324,61 +426,72 @@ export function explainPick(
   need: RunNeed = {},
 ): AccountPick | undefined {
   const plans = accountPlans();
-  const band = Number.isFinite(config.SECRETARY_ACCOUNT_WEEKLY_BAND) ? config.SECRETARY_ACCOUNT_WEEKLY_BAND : 20;
+  const band = Number.isFinite(config.SECRETARY_ACCOUNT_WEEKLY_BAND) && config.SECRETARY_ACCOUNT_WEEKLY_BAND > 0 ? config.SECRETARY_ACCOUNT_WEEKLY_BAND : 0;
   const big = isBigRun(need);
-  const usable = claudeAccounts(env).filter((account) => !skip.has(account.index) && limitedUntil(account.index, now) === undefined);
+  const all = claudeAccounts(env).filter((account) => !skip.has(account.index));
+  const usable = all.filter((account) => limitedUntil(account.index, now) === undefined);
   const fiveUsed = (a: ClaudeAccount) => openWindow(a.index, 'five_hour', now).used + heldShare(a.index);
-  const roomy = usable.filter(
-    (a) => fiveUsed(a) + runShare(a.index, need, plans) <= FILL_UP_TO && openWindow(a.index, 'seven_day', now).used < FILL_UP_TO,
-  );
-  if (!roomy.length) {
-    const load = (a: ClaudeAccount) => Math.max(accountLoad(a.index, now), fiveUsed(a));
-    const account = usable.sort((a, b) => load(a) - load(b) || a.index - b.index)[0];
-    return account && { account, why: `every account is past ${pct(FILL_UP_TO)}: the emptiest (${pct(load(account))})` };
-  }
-  const pace = new Map(roomy.map((a) => [a.index, weeklyPace(a.index, now)]));
-  const paceOf = (a: ClaudeAccount) => pace.get(a.index);
-  const describe = (a: ClaudeAccount) => {
-    const p = paceOf(a);
-    return `week ${pct(openWindow(a.index, 'seven_day', now).used)}${p === undefined ? ', no weekly reading' : ` (${pp(p)} vs projected)`}, 5h ${pct(fiveUsed(a))}`;
-  };
+  const weekFull = (a: ClaudeAccount) => openWindow(a.index, 'seven_day', now).used >= FILL_UP_TO;
+  const roomyFor = (a: ClaudeAccount) => fiveUsed(a) + runShare(a.index, need, plans) <= FILL_UP_TO && !weekFull(a);
+  const awakeAll = all.filter((a) => isAwake(a.index, now));
+  const awakeIds = awakeAll.map((a) => a.index);
+  const roomy = usable.filter((a) => isAwake(a.index, now) && roomyFor(a));
 
-  const behind = roomy.filter((a) => (paceOf(a) ?? 0) < -band);
-  if (behind.length) {
-    // Big runs still spread: of the accounts behind, the one with the fewest big runs on it now.
-    const account = behind.sort((a, b) => (big ? runsOn(a.index, true) - runsOn(b.index, true) : 0) || paceOf(a)! - paceOf(b)! || a.index - b.index)[0];
-    const others = big ? runsOn(account.index, true) : 0;
-    return {
-      account,
-      why: `${big && others ? `${others} big run(s) here already, fewest of the accounts behind; ` : ''}furthest behind its projected weekly use, by more than ${band} pp: ${describe(account)}`,
+  if (roomy.length) {
+    const left = new Map(roomy.map((a) => [a.index, projectedLeftover(a.index, now, awakeIds, plans, env)!]));
+    const units = (a: ClaudeAccount) => left.get(a.index)!.units;
+    const resets = (a: ClaudeAccount) => left.get(a.index)!.resetsAt;
+    const describe = (a: ClaudeAccount) => {
+      const l = left.get(a.index)!;
+      return `awake, leftover ~${pct(l.share)} at reset (${localWhen(l.resetsAt)}; rate: ${l.rate}), week ${pct(openWindow(a.index, 'seven_day', now).used)}, 5h ${pct(fiveUsed(a))}${plans[a.index] ? `, ${plans[a.index]}` : ''}`;
     };
+    let pool = roomy;
+    let note = '';
+    if (band) {
+      const pace = (a: ClaudeAccount) => weeklyPace(a.index, now) ?? 0;
+      const behind = roomy.filter((a) => pace(a) < -band);
+      const inBand = roomy.filter((a) => pace(a) <= band);
+      if (behind.length) {
+        pool = behind;
+        note = `; band ${band} pp on: ${pp(pace(behind.sort((a, b) => pace(a) - pace(b))[0]))} vs projected, behind`;
+      } else if (inBand.length && inBand.length < roomy.length) {
+        pool = inBand;
+        note = `; band ${band} pp on: skipped ${roomy.length - inBand.length} awake account(s) ahead`;
+      }
+    }
+    if (big) {
+      const account = [...pool].sort(
+        (a, b) =>
+          runsOn(a.index, true) - runsOn(b.index, true) ||
+          units(b) - units(a) ||
+          planWeight(b.index, plans) - planWeight(a.index, plans) ||
+          resets(a) - resets(b) ||
+          a.index - b.index,
+      )[0];
+      const others = runsOn(account.index, true);
+      return { account, why: `big run${others ? ` (${others} other big run(s) here, fewest of the awake)` : ''}: ${describe(account)}${note}` };
+    }
+    const account = [...pool].sort((a, b) => units(b) - units(a) || resets(a) - resets(b) || a.index - b.index)[0];
+    return { account, why: `${describe(account)}${note}` };
   }
-  const inBand = roomy.filter((a) => (paceOf(a) ?? 0) <= band);
-  const pool = inBand.length ? inBand : roomy;
-  const note = inBand.length < roomy.length ? `; skipped ${roomy.length - inBand.length} account(s) more than ${band} pp ahead` : '';
 
-  if (big) {
-    const room = (a: ClaudeAccount) => (1 - fiveUsed(a)) * planWeight(a.index, plans);
-    const account = pool.sort(
-      (a, b) =>
-        runsOn(a.index, true) - runsOn(b.index, true) ||
-        planWeight(b.index, plans) - planWeight(a.index, plans) ||
-        room(b) - room(a) ||
-        a.index - b.index,
-    )[0];
-    const others = runsOn(account.index, true);
-    return {
-      account,
-      why: `big run: ${others ? `${others} other big run(s) here, fewest of all` : 'no other big run here'}, ${plans[account.index] ?? 'plan not set'}, most 5-hour room (${describe(account)})${note}`,
-    };
+  // No awake account has room: wake one, if any is asleep.
+  const asleep = usable.filter((a) => !isAwake(a.index, now) && roomyFor(a));
+  if (asleep.length) {
+    // Out of weekly room = an awake account at its weekly fill line (or its weekly limit).
+    const weeklyShort = !awakeAll.length || awakeAll.some(weekFull);
+    const wantMax = weeklyShort;
+    const isMax = (a: ClaudeAccount) => planWeight(a.index, plans) > 1;
+    const account = [...asleep].sort((a, b) => Number(isMax(b) === wantMax) - Number(isMax(a) === wantMax) || a.index - b.index)[0];
+    const kind = isMax(account) ? 'Max' : plans[account.index] ? plans[account.index] : 'plan not set';
+    const reason = !awakeAll.length ? 'no account awake' : weeklyShort ? 'awake ones out of weekly room' : 'no 5h room on awake';
+    return { account, why: `woke ${kind} (account ${account.index}): ${reason}` };
   }
-  const weekEnds = (a: ClaudeAccount) => openWindow(a.index, 'seven_day', now).resetsAt ?? Number.POSITIVE_INFINITY;
-  const account = pool.sort((a, b) => weekEnds(a) - weekEnds(b) || a.index - b.index)[0];
-  const ends = weekEnds(account);
-  return {
-    account,
-    why: `${Number.isFinite(ends) ? `week resets soonest (${localWhen(ends)})` : 'no weekly reading yet, lowest number'}, within ${band} pp of projected: ${describe(account)}${note}`,
-  };
+
+  if (!usable.length) return undefined;
+  const load = (a: ClaudeAccount) => Math.max(accountLoad(a.index, now), fiveUsed(a));
+  const account = [...usable].sort((a, b) => load(a) - load(b) || a.index - b.index)[0];
+  return { account, why: `every account is past ${pct(FILL_UP_TO)}: the emptiest (${pct(load(account))})` };
 }
 
 /** The account to start a run on; see explainPick. */
@@ -425,13 +538,23 @@ export function describeRecentPicks(now = new Date()): string {
 }
 
 /**
- * The 5-hour use (0..1, with what running runs hold) of the account a new background job would
- * start on now, which is the account with the most room for one across all accounts; undefined
- * when none has room. For the job gate (capacity.ts).
+ * For the job gate (capacity.ts): the 5-hour use (0..1, with what running runs hold) of the
+ * emptiest awake account that has room for a background job; when no awake account has room,
+ * of the account a job would wake (see explainPick). Undefined when no account can take one.
  */
 export function jobAccountUse(now = Date.now(), env: NodeJS.ProcessEnv = process.env): number | undefined {
-  const account = pickAccount(new Set(), now, env, { kind: 'job' });
-  return account ? openWindow(account.index, 'five_hour', now).used + heldShare(account.index) : undefined;
+  const need: RunNeed = { kind: 'job' };
+  const use = (index: number) => openWindow(index, 'five_hour', now).used + heldShare(index);
+  const awake = claudeAccounts(env).filter(
+    (a) =>
+      limitedUntil(a.index, now) === undefined &&
+      isAwake(a.index, now) &&
+      openWindow(a.index, 'seven_day', now).used < FILL_UP_TO &&
+      use(a.index) + runShare(a.index, need) <= FILL_UP_TO,
+  );
+  if (awake.length) return Math.min(...awake.map((a) => use(a.index)));
+  const account = pickAccount(new Set(), now, env, need);
+  return account ? use(account.index) : undefined;
 }
 
 export function anyAccountAvailable(now = Date.now()): boolean {

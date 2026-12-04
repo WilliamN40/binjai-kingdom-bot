@@ -24,16 +24,23 @@ const { RunTrace } = await import('../src/secretary/run-trace.js');
 
 after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
+const DEFAULT_BAND = config.SECRETARY_ACCOUNT_WEEKLY_BAND;
+
 const NOW = Date.parse('2026-12-04T01:30:00Z'); // Fri 09:30 in Singapore
 const DAY = 86_400;
 const at = (hoursFromNow: number) => Math.floor(NOW / 1000) + hoursFromNow * 3600;
 const ENV3 = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b', CLAUDE_CODE_OAUTH_TOKEN_3: 'c' };
 const ENV4 = { ...ENV3, CLAUDE_CODE_OAUTH_TOKEN_4: 'd' };
 
-/** Sets account `n`'s readings: weekly use and how many days into its week, 5-hour use. */
-function reading(n: number, week: { used: number; day: number } | undefined, five = 0.1) {
+/**
+ * Sets account `n`'s readings: weekly use and how many days into its week, 5-hour use. By default
+ * the same weekly reading also came 7 hours ago (steady: no use since, so the projected leftover
+ * is simply what is unused); `steady: false` records only the reading now.
+ */
+function reading(n: number, week: { used: number; day: number } | undefined, five = 0.1, steady = true) {
   const windows: Record<string, unknown> = { five_hour: { utilization: five, resetsAt: at(3), status: 'allowed' } };
   if (week) windows.seven_day = { utilization: week.used, resetsAt: Math.floor(NOW / 1000) + Math.round((7 - week.day) * DAY), status: 'allowed' };
+  if (week && steady && week.day * 24 > 7) limits.recordRateLimit({ unifiedWindows: { seven_day: windows.seven_day } }, new Date(NOW - 7 * 3600_000), n);
   limits.recordRateLimit({ unifiedWindows: windows }, new Date(NOW), n);
 }
 
@@ -43,11 +50,12 @@ function plans(p: Record<number, string>) {
 
 beforeEach(() => {
   fs.rmSync(path.join(dataDir, 'plan-limits.json'), { force: true });
+  fs.rmSync(path.join(dataDir, 'plan-limits-history.json'), { force: true });
   limits.resetPlanLimitsCache();
   accounts.clearHolds();
   refresh.resetRefreshState();
   plans({});
-  (config as { SECRETARY_ACCOUNT_WEEKLY_BAND: number }).SECRETARY_ACCOUNT_WEEKLY_BAND = 20;
+  (config as { SECRETARY_ACCOUNT_WEEKLY_BAND: number }).SECRETARY_ACCOUNT_WEEKLY_BAND = 0;
 });
 
 const pick = (env: NodeJS.ProcessEnv, need: Parameters<typeof accounts.pickAccount>[3] = {}) => accounts.pickAccount(new Set(), NOW, env, need)?.index;
@@ -61,34 +69,141 @@ test('weekly pace: use minus the share of the week gone by, in percentage points
   assert.equal(accounts.weeklyPace(3, NOW), undefined, 'no weekly reading');
 });
 
-test('weekly band: an account more than 20 pp behind its projection goes first, the furthest behind', () => {
-  reading(1, { used: 0.5, day: 3 }); // +7 pp, resets soonest of the in-band ones
-  reading(2, { used: 0.3, day: 5.5 }); // -49 pp
-  reading(3, { used: 0.1, day: 4 }); // -47 pp
-  assert.equal(pick(ENV3), 2, 'furthest behind first, even though it is not the soonest reset');
-  const why = accounts.explainPick(new Set(), NOW, ENV3)!.why;
-  assert.match(why, /behind its projected weekly use/);
-  reading(2, { used: 0.7, day: 5.5 }); // -9 pp
-  assert.equal(pick(ENV3), 3, 'the next one behind');
-  reading(3, { used: 0.5, day: 4 }); // -7 pp: everyone within 20 pp now
-  assert.equal(pick(ENV3), 2, 'within the band: the week that resets soonest (owner: use the one about to reset first)');
-  (config as { SECRETARY_ACCOUNT_WEEKLY_BAND: number }).SECRETARY_ACCOUNT_WEEKLY_BAND = 5;
-  assert.equal(pick(ENV3), 2, 'band is configurable: at 5 pp, 2 (-9) is the furthest behind');
+test('awake accounts first, the one projected to leave the most unused at its reset first', () => {
+  reading(1, { used: 0.5, day: 3 });
+  reading(2, { used: 0.2, day: 5 });
+  reading(3, { used: 0.3, day: 4 });
+  assert.equal(pick(ENV3), 2, 'no rate known yet: leftover = what is unused, 80% beats 70% and 50%');
+  assert.match(accounts.explainPick(new Set(), NOW, ENV3)!.why, /^awake, leftover ~80% at reset/);
+  // Account 2 rose 20 pp in the last 12 h: at that pace it uses its last 80% in the 48 h left.
+  limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization: 0, resetsAt: Math.floor(NOW / 1000) + 2 * DAY } } }, new Date(NOW - 12 * 3600_000), 2);
+  reading(2, { used: 0.2, day: 5 });
+  const left2 = accounts.projectedLeftover(2, NOW, [1, 2, 3])!;
+  assert.equal(left2.rate, 'own 24 h');
+  assert.ok(left2.share < 0.01, `on pace to use it all (${left2.share})`);
+  assert.equal(pick(ENV3), 3, 'now account 3 (70% left, no rate of its own) is most at risk');
+  // A Max account's leftover weighs 5×: half a Max week left beats 70% of a Pro week.
+  plans({ 1: 'Max' });
+  assert.equal(pick(ENV3), 1);
 });
 
-test('weekly band: an account more than 20 pp ahead is avoided while others are in the band', () => {
-  reading(1, { used: 0.89, day: 4 }); // +32 pp, and its week resets soonest
-  reading(2, { used: 0.5, day: 3 }); // +7 pp
-  assert.equal(pick(ENV3), 2, 'ahead by 32 pp: skipped though its week resets soonest');
-  assert.match(accounts.explainPick(new Set(), NOW, ENV3)!.why, /more than 20 pp ahead/);
+test('the bot-wide rate is used when an account has no history of its own', () => {
+  // Account 1 rose 0.3 of a week in the last 30 h; account 2 has only one reading.
+  limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization: 0.1, resetsAt: Math.floor(NOW / 1000) + 3 * DAY } } }, new Date(NOW - 30 * 3600_000), 1);
+  reading(1, { used: 0.4, day: 4 });
+  reading(2, { used: 0.5, day: 5 }, 0.1, false);
+  assert.ok(Math.abs(accounts.groupWeeklyRate(NOW) - 0.01) < 1e-9, '0.3 in 30 h = 1% of a Pro week per hour');
+  const left = accounts.projectedLeftover(2, NOW, [1, 2])!;
+  assert.equal(left.rate, 'bot 7 d');
+  assert.ok(Math.abs(left.share - (0.5 - 0.005 * 48)) < 1e-9, 'the bot rate split over the two awake accounts, for the 48 h left');
+  // A week that began within the last 24 h began at 0%: that is its own rate.
+  reading(3, { used: 0.12, day: 0.5 });
+  const fresh = accounts.projectedLeftover(3, NOW, [1, 2, 3])!;
+  assert.equal(fresh.rate, 'own 24 h');
+  assert.ok(Math.abs(fresh.share - Math.max(0, 0.88 - 0.01 * 156)) < 1e-9);
 });
 
-test('an account whose week just reset is expected near 0%: not an outlier, not drained first', () => {
-  reading(1, { used: 0.03, day: 0.1 }); // reset 2.4 h ago: +2 pp
-  reading(2, { used: 0.62, day: 5 }); // -9 pp, resets in 2 days
-  reading(3, { used: 0.45, day: 3 }); // +2 pp, resets in 4 days
-  assert.equal(pick(ENV3), 2, 'nobody is out of the band; the soonest reset is used, not the fresh 3%');
-  assert.equal(pick(ENV3, { kind: 'job' }) !== undefined, true);
+test('just after a deploy (under 6 h of readings kept) the bot rate comes from the readings now', () => {
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b' };
+  plans({ 1: 'Max' });
+  reading(1, { used: 0.5, day: 5 }, 0.1, false); // a Max week half used in 120 h
+  reading(2, { used: 0.12, day: 2 }, 0.1, false); // a Pro week 12% used in 48 h
+  const rate = accounts.groupWeeklyRate(NOW, undefined, env);
+  assert.ok(Math.abs(rate - (2.5 / 120 + 0.12 / 48)) < 1e-9, `${rate}`);
+  // Account 1 (resets in 2 days) is projected to use more of its rest than account 2 (5 days) can.
+  const one = accounts.projectedLeftover(1, NOW, [1, 2], undefined, env)!;
+  assert.equal(one.rate, 'bot 7 d');
+  assert.ok(Math.abs(one.share - (0.5 - (rate / 6) * 48)) < 1e-9);
+});
+
+test('an asleep account is only woken when no awake account has room', () => {
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b' };
+  reading(1, { used: 0.3, day: 3 }, 0.5);
+  // Account 2 never ran: no reading, its week has not started. It must not count as "on pace".
+  assert.equal(pick(env), 1, 'short answer stays on the awake account');
+  assert.equal(pick(env, { kind: 'job' }), 1, 'a job too: an untouched account is not picked for its "room"');
+  reading(1, { used: 0.3, day: 3 }, 0.89);
+  const woke = accounts.explainPick(new Set(), NOW, env)!;
+  assert.equal(woke.account.index, 2, 'account 1 is out of 5-hour room: wake 2');
+  assert.match(woke.why, /^woke .*no 5h room on awake/);
+  // A week that ended with no request since counts as asleep too.
+  limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization: 0.6, resetsAt: Math.floor(NOW / 1000) - 3600 } } }, new Date(NOW - 2 * 3600_000), 2);
+  assert.equal(accounts.isAwake(2, NOW), false);
+  reading(1, { used: 0.3, day: 3 }, 0.5);
+  assert.equal(pick(env), 1);
+});
+
+test('which account to wake: a Pro when the awake ones only lack 5-hour room, a Max when weekly room runs out', () => {
+  plans({ 1: 'Pro', 2: 'Max', 3: 'Pro', 4: 'Max' });
+  reading(1, { used: 0.3, day: 3 }, 0.95);
+  assert.equal(pick(ENV4), 3, '5-hour room only: the asleep Pro');
+  reading(1, { used: 0.93, day: 3 }, 0.2);
+  const pickMax = accounts.explainPick(new Set(), NOW, ENV4)!;
+  assert.equal(pickMax.account.index, 2, 'weekly room gone: the asleep Max');
+  assert.match(pickMax.why, /^woke Max \(account 2\): awake ones out of weekly room/);
+  fs.rmSync(path.join(dataDir, 'plan-limits.json'), { force: true });
+  limits.resetPlanLimitsCache();
+  assert.equal(pick(ENV4), 2, 'nothing awake at all: a Max');
+  assert.match(accounts.explainPick(new Set(), NOW, ENV4)!.why, /no account awake/);
+});
+
+test('big runs never wake an account while an awake one has room; parallel ones spread over the awake', () => {
+  plans({ 1: 'Pro', 2: 'Max', 3: 'Pro' });
+  reading(1, { used: 0.4, day: 3 }, 0.2);
+  reading(3, { used: 0.5, day: 3 }, 0.2);
+  // Account 2 (Max, untouched) has the most 5-hour room, which used to win big runs.
+  const a = accounts.startOnAccount(new Set(), { kind: 'job', model: 'claude-opus-5-5' }, 'test', NOW, ENV3)!;
+  const b = accounts.startOnAccount(new Set(), { kind: 'job' }, 'test', NOW, ENV3)!;
+  const c = accounts.startOnAccount(new Set(), { kind: 'task' }, 'test', NOW, ENV3)!;
+  assert.deepEqual([a, b, c].map((s) => s.account.index), [1, 3, 1], 'most leftover first, then the other awake one, then back');
+  assert.match(a.why, /^big run: awake, leftover ~60%/);
+  assert.match(b.why, /^big run: awake/);
+  assert.match(c.why, /1 other big run\(s\) here/);
+  assert.equal(accounts.runsOn(2), 0, 'the asleep Max stays asleep');
+  for (const s of [a, b, c]) s.release();
+  // Same leftover: Max first.
+  reading(2, { used: 0.88, day: 3 }, 0.2); // Max, 12% left = 0.6 Pro weeks
+  reading(1, { used: 0.4, day: 3 }, 0.2); // Pro, 60% left = 0.6
+  reading(3, { used: 0.95, day: 3 }, 0.2);
+  assert.equal(pick(ENV3, { kind: 'job' }), 2);
+});
+
+test('no "ahead" skip: an awake account ahead of its projection is still used; the band is off by default', () => {
+  assert.equal(DEFAULT_BAND, 0, 'SECRETARY_ACCOUNT_WEEKLY_BAND defaults to 0 (off)');
+  plans({ 1: 'Max', 2: 'Pro' });
+  reading(1, { used: 0.8, day: 1.5 }); // +59 pp ahead, 20% of a Max week left = 1 Pro week
+  reading(2, { used: 0.5, day: 3 }); // 50% of a Pro week left
+  const p = accounts.explainPick(new Set(), NOW, { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b' })!;
+  assert.equal(p.account.index, 1, 'ahead, but it would leave the most unused');
+  assert.doesNotMatch(p.why, /ahead|band/);
+  // Switched back on, the band works among awake accounts only.
+  (config as { SECRETARY_ACCOUNT_WEEKLY_BAND: number }).SECRETARY_ACCOUNT_WEEKLY_BAND = 20;
+  const banded = accounts.explainPick(new Set(), NOW, { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b' })!;
+  assert.equal(banded.account.index, 2, 'band on: the account 59 pp ahead waits');
+  assert.match(banded.why, /band 20 pp on: skipped 1 awake account/);
+  reading(2, { used: 0.1, day: 5 }); // -61 pp
+  assert.match(accounts.explainPick(new Set(), NOW, { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b' })!.why, /behind/);
+});
+
+test('warm-up: one tiny request to each account whose weekly or 5-hour window has reset', async () => {
+  const list = [1, 2, 3, 4].map((index) => ({ index, token: `t${index}` }));
+  reading(1, { used: 0.4, day: 3 }); // both windows running
+  limits.recordRateLimit({ unifiedWindows: { seven_day: { utilization: 0.4, resetsAt: Math.floor(NOW / 1000) + DAY }, five_hour: { utilization: 0.5, resetsAt: Math.floor(NOW / 1000) - 60 } } }, new Date(NOW - 5 * 3600_000), 3);
+  limits.recordRateLimit({ unifiedWindows: { five_hour: { utilization: 1, status: 'rejected', resetsAt: Math.floor(NOW / 1000) + 3600 } } }, new Date(NOW), 4);
+  const probed: number[] = [];
+  const probe = async (i: number) => {
+    probed.push(i);
+    if (i !== 2) reading(i, { used: 0.01, day: 0 }); // the request starts both windows
+  };
+  const done = await refresh.warmUpAccounts({ accounts: list, probe, now: NOW });
+  assert.deepEqual(probed, [2, 3], '1 is running, 4 is at its limit');
+  assert.match(done[3], /warmed \(five_hour\)$/);
+  assert.match(done[2], /still no reading/);
+  probed.length = 0;
+  await refresh.warmUpAccounts({ accounts: list, probe, now: NOW + 5 * 60_000 });
+  assert.deepEqual(probed, [], 'a warm-up that brought no reading back is not repeated within 3 h');
+  await refresh.warmUpAccounts({ accounts: list, probe, now: NOW + 181 * 60_000 });
+  assert.ok(probed.includes(2), 'tried again after 3 h');
 });
 
 test('concurrent runs spread: each running big run holds its share, so parallel agents land on different accounts', () => {
@@ -105,13 +220,14 @@ test('concurrent runs spread: each running big run holds its share, so parallel 
   assert.equal(pick(ENV4, { kind: 'job' }), 3, 'the freed account takes the next job');
   for (const s of started) s.release();
 
-  // Several accounts behind their projection: parallel jobs still go to different ones.
-  reading(3, { used: 0.1, day: 5 }, 0.2); // -61 pp
-  reading(4, { used: 0.15, day: 5 }, 0.2); // -56 pp
+  // Two accounts with most left over: parallel jobs still go to different ones.
+  plans({ 1: 'Pro', 2: 'Pro', 3: 'Pro', 4: 'Pro' });
+  reading(3, { used: 0.1, day: 5 }, 0.2); // 90% left
+  reading(4, { used: 0.15, day: 5 }, 0.2); // 85% left
   const a = accounts.startOnAccount(new Set(), { kind: 'job' }, 'test', NOW, ENV4)!;
   const b = accounts.startOnAccount(new Set(), { kind: 'job' }, 'test', NOW, ENV4)!;
-  assert.deepEqual([a.account.index, b.account.index], [3, 4], 'furthest behind first, then the other one behind');
-  assert.equal(pick(ENV4), 3, 'a short answer still takes the furthest behind');
+  assert.deepEqual([a.account.index, b.account.index], [3, 4], 'most left over first, then the next');
+  assert.equal(pick(ENV4), 3, 'a short answer takes the most left over');
   a.release();
   b.release();
 });
@@ -126,22 +242,7 @@ test('a held share counts against the 90% fill line, so a near-full account is s
   assert.equal(pick({ CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b' }), 1);
 });
 
-test('job → account: big runs prefer Max and the most 5-hour room; short answers keep the soonest-reset rule', () => {
-  const env = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b' };
-  plans({ 1: 'Pro', 2: 'Max 20x' });
-  reading(1, { used: 0.5, day: 3.5 }, 0.3); // resets sooner
-  reading(2, { used: 0.45, day: 3 }, 0.6);
-  assert.equal(pick(env, { kind: 'answer', model: 'claude-haiku-5-5' }), 1, 'short Haiku answer: soonest reset');
-  assert.equal(pick(env, { kind: 'job' }), 2, 'job: Max first');
-  assert.equal(pick(env, { kind: 'answer', model: 'claude-opus-5-5' }), 2, 'an Opus answer counts as big');
-  assert.equal(pick(env, { kind: 'task' }), 2, 'a scheduled task counts as big');
-  assert.equal(accounts.planWeight(2), 20);
-  assert.equal(accounts.planWeight(1), 1);
-  plans({ 1: 'Pro', 2: 'Pro' });
-  assert.equal(pick(env, { kind: 'job' }), 1, 'same plan: the most 5-hour room (70% free beats 40%)');
-});
-
-test('the job gate looks at the account with the most room across all accounts', () => {
+test('the job gate looks at the emptiest awake account with room for a job', () => {
   const env = { CLAUDE_CODE_OAUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN_2: 'b' };
   reading(1, { used: 0.4, day: 3 }, 0.8);
   reading(2, { used: 0.4, day: 3 }, 0.2);
