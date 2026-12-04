@@ -62,7 +62,7 @@ function save(all: AllLimits): void {
  * $RECORD) can chart the plan windows without Claude, e.g. the /usage PNG. Percentages and reset
  * times only: nothing secret. Never throws.
  */
-function mirrorToGroups(all: AllLimits): void {
+function mirrorToGroups(all: unknown, file = 'plan-limits.json'): void {
   try {
     const root = path.join(config.DATA_DIR, 'groups');
     if (!fs.existsSync(root)) return;
@@ -70,7 +70,7 @@ function mirrorToGroups(all: AllLimits): void {
     for (const name of fs.readdirSync(root)) {
       if (!name.startsWith('group_')) continue;
       try {
-        atomicWriteFileSync(path.join(root, name, 'plan-limits.json'), body);
+        atomicWriteFileSync(path.join(root, name, file), body);
       } catch {
         // One group's folder failing must not stop the others.
       }
@@ -108,6 +108,7 @@ export function recordRateLimit(info: unknown, now = new Date(), account = 1): v
       const w = readWindow(i, seenAt);
       if (w) update[type as WindowName] = w;
     }
+    recordModelWeeksFromInfo(i, seenAt, account);
     if (!Object.keys(update).length) return;
     const all = load();
     save({ ...all, [account]: { ...all[account], ...update } });
@@ -207,14 +208,14 @@ export function describePlanLimits(now = new Date(), accounts = 1, plans: Record
   const all = load();
   const seenTimes = Object.values(all).flatMap((limits) => Object.values(limits ?? {}).map((w) => Date.parse(w!.seenAt)));
   if (accounts <= 1) {
-    const lines = windowLines(all[1] ?? {}, now);
+    const lines = [...windowLines(all[1] ?? {}, now), ...modelWeekLines(1, now)];
     if (!lines.length) return 'Claude plan limits: no reading yet (one arrives with the next answer).';
     const seen = Math.max(...Object.values(all[1] ?? {}).map((w) => Date.parse(w!.seenAt)));
     return [`Claude plan limits (whole bot account, as of ${when(Math.floor(seen / 1000), now)}):`, ...lines].join('\n');
   }
   const parts: string[] = [];
   for (let account = 1; account <= accounts; account++) {
-    const lines = windowLines(all[account] ?? {}, now);
+    const lines = [...windowLines(all[account] ?? {}, now), ...modelWeekLines(account, now)];
     parts.push(`${accountHeading(account, plans)}:`, ...(lines.length ? lines : ['• no reading yet (one arrives with its next answer)']));
   }
   const asOf = seenTimes.length ? ` as of ${when(Math.floor(Math.max(...seenTimes) / 1000), now)}` : '';
@@ -244,6 +245,11 @@ export function forgetAccountReadings(account: number): void {
       delete past[account];
       atomicWriteFileSync(historyPath(), JSON.stringify(past));
     }
+    const weeks = { ...loadModelWeeks() };
+    if (account in weeks) {
+      delete weeks[account];
+      saveModelWeeks(weeks);
+    }
     const all = { ...load() };
     if (!(account in all)) return;
     delete all[account];
@@ -257,6 +263,7 @@ export function forgetAccountReadings(account: number): void {
 export function resetPlanLimitsCache(): void {
   cache = null;
   history = null;
+  modelCache = null;
 }
 
 // ── Weekly reading history: how fast each account's week is being used ──────────
@@ -312,4 +319,191 @@ export function weekHistory(account?: number): WeekSample[] | Record<number, Wee
   const all = loadHistory();
   if (account !== undefined) return [...(all[account] ?? [])];
   return Object.fromEntries(Object.entries(all).map(([k, v]) => [Number(k), [...v]]));
+}
+
+// ── Per-model weekly limits ("Current week (Fable)") ─────────────────────────────
+
+/**
+ * Besides the 5-hour and the all-models weekly window, Claude has weekly windows of their own for
+ * some models (William, 4 Dec 2026, msgs 36908-36914: the Fable week ran out while the readings
+ * above showed room). Two sources report them, both checked against the CLI shipped in
+ * node_modules (Claude Code's own /usage titles them "Current week (<display_name>)"):
+ * - the usage endpoint (usage-refresh.ts): `limits[]` rows of kind 'weekly_scoped' with
+ *   scope.model.display_name, percent (0..100) and resets_at (ISO); older bodies also carry
+ *   top-level seven_day_opus / seven_day_sonnet ({utilization 0..100, resets_at});
+ * - the rate_limit_event of a run: unifiedWindows.seven_day_overage_included (the per-model
+ *   bucket, 0..1, the CLI calls it the "Fable limit"), and a one-window event whose rateLimitType
+ *   is seven_day_overage_included / seven_day_opus / seven_day_sonnet.
+ * Kept per account and model family (fable, opus, sonnet: the first word of the name, lower case)
+ * in DATA_DIR/model-limits.json, mirrored to the group folders like plan-limits.json. A model week
+ * never makes the whole account "limited" (other models still run there); the account picker
+ * (accounts.ts) skips an account for that model only.
+ */
+export interface ModelWeek extends PlanWindow {
+  /** The server's label, e.g. "Fable". */
+  name: string;
+  source: 'endpoint' | 'event';
+}
+
+type ModelWeeks = Record<string, Record<string, ModelWeek>>;
+
+/** The CLI's own labels for the per-model limit types of a rate_limit_event. */
+export const MODEL_LIMIT_TYPES: Record<string, string> = {
+  seven_day_overage_included: 'Fable',
+  seven_day_opus: 'Opus',
+  seven_day_sonnet: 'Sonnet',
+};
+
+/**
+ * ESTIMATE ONLY, used when an account has no reading of a model's own week yet: that week's size
+ * as a share of the all-models weekly allowance. Owner's rule of thumb (William, 4 Dec 2026,
+ * msg 36909): "fable limit weekly is half of weekly usage". So with no reading, Fable's week is
+ * taken as used ≈ min(100%, 2 × the weekly %) (as if all weekly use had been Fable: an upper
+ * bound) and its size as ½ of the week. Every place that shows or uses it says "est.".
+ */
+export const MODEL_WEEK_SHARE_ESTIMATE: Record<string, number> = { fable: 0.5 };
+
+let modelCache: ModelWeeks | null = null;
+
+function modelPath(): string {
+  return path.join(config.DATA_DIR, 'model-limits.json');
+}
+
+function loadModelWeeks(): ModelWeeks {
+  if (modelCache) return modelCache;
+  try {
+    modelCache = JSON.parse(fs.readFileSync(modelPath(), 'utf8')) as ModelWeeks;
+  } catch {
+    modelCache = {};
+  }
+  return modelCache;
+}
+
+function saveModelWeeks(all: ModelWeeks): void {
+  modelCache = all;
+  fs.mkdirSync(config.DATA_DIR, { recursive: true });
+  atomicWriteFileSync(modelPath(), JSON.stringify(all, null, 2));
+  mirrorToGroups(all, 'model-limits.json');
+}
+
+/** The model family of a model id or label: "claude-fable-5-5" / "Fable" / "Opus 5" → fable / fable / opus. */
+export function familyOf(name: string | undefined): string | undefined {
+  if (!name) return undefined;
+  const m = /^([a-z]+)/i.exec(name.trim().replace(/^claude-/i, ''));
+  return m ? m[1].toLowerCase() : undefined;
+}
+
+/** One model week as recordRateLimit takes it (the usage endpoint's rows are turned into this). */
+export interface ModelWeekInfo {
+  name: string;
+  /** 0..1. */
+  utilization?: number;
+  /** Unix seconds. */
+  resetsAt?: number;
+  status?: string;
+}
+
+function recordModelWeeksFromInfo(i: Record<string, unknown>, seenAt: string, account: number): void {
+  const found = new Map<string, ModelWeek>();
+  const put = (name: string, w: PlanWindow | undefined, source: ModelWeek['source']) => {
+    const family = familyOf(name);
+    if (!family || !w) return;
+    const before = found.get(family);
+    // A rejecting one-window event beats the unified reading of the same event.
+    found.set(family, { ...before, ...w, ...(before?.status === 'rejected' && w.status !== 'rejected' ? { status: 'rejected' } : {}), name, source });
+  };
+  // From the usage endpoint (usage-refresh.ts usageBodyToInfo).
+  const listed = Array.isArray(i.modelWeeks) ? (i.modelWeeks as unknown[]) : [];
+  for (const row of listed) {
+    if (!row || typeof row !== 'object') continue;
+    const r = row as Record<string, unknown>;
+    if (typeof r.name === 'string') put(r.name, readWindow(r, seenAt), 'endpoint');
+  }
+  // From a run's rate_limit_event: the unified per-model bucket.
+  const unified = i.unifiedWindows as Record<string, unknown> | undefined;
+  put(MODEL_LIMIT_TYPES.seven_day_overage_included, readWindow(unified?.seven_day_overage_included, seenAt), 'event');
+  // The documented one-window form, when it is about a model's own week.
+  const type = str(i.rateLimitType);
+  if (type && type in MODEL_LIMIT_TYPES) put(MODEL_LIMIT_TYPES[type], readWindow(i, seenAt), 'event');
+  if (!found.size) return;
+  const all = loadModelWeeks();
+  const here = { ...(all[account] ?? {}) };
+  for (const [family, w] of found) here[family] = { ...here[family], ...w };
+  saveModelWeeks({ ...all, [account]: here });
+}
+
+/** The stored model weeks of `account` (also past ones), by family. */
+export function modelWeeks(account: number): Record<string, ModelWeek> {
+  return { ...(loadModelWeeks()[account] ?? {}) };
+}
+
+/** Families that have a week of their own: any seen in a reading, plus those with an estimate rule. */
+export function scopedFamilies(): string[] {
+  const seen = new Set(Object.keys(MODEL_WEEK_SHARE_ESTIMATE));
+  for (const weeks of Object.values(loadModelWeeks())) for (const family of Object.keys(weeks ?? {})) seen.add(family);
+  return [...seen].sort();
+}
+
+/** What is known of `account`'s week for `family` now. */
+export interface ModelWeekView {
+  family: string;
+  name: string;
+  /** 0..1. */
+  used: number;
+  /** ms. */
+  resetsAt?: number;
+  /** Claude said this week is at its limit. */
+  rejected: boolean;
+  /** No reading: from MODEL_WEEK_SHARE_ESTIMATE and the all-models week (see there). */
+  estimated: boolean;
+}
+
+/**
+ * `account`'s week for a model (id or family) while it is open: the reading when there is one,
+ * else the estimate (only for a family in MODEL_WEEK_SHARE_ESTIMATE, and only while the account's
+ * all-models week is running). Undefined for a model without a week of its own.
+ */
+export function modelWeekView(account: number, model: string | undefined, now = Date.now()): ModelWeekView | undefined {
+  const family = familyOf(model);
+  if (!family) return undefined;
+  const w = loadModelWeeks()[account]?.[family];
+  // A reading without a reset time is only believed for a day (nothing else would ever end it).
+  const open = w && (w.resetsAt !== undefined ? w.resetsAt * 1000 > now : now - Date.parse(w.seenAt) < 86_400_000);
+  if (w && open) {
+    return {
+      family,
+      name: w.name,
+      used: w.utilization ?? 0,
+      resetsAt: w.resetsAt !== undefined ? w.resetsAt * 1000 : undefined,
+      rejected: w.status === 'rejected' || (w.utilization ?? 0) >= 1,
+      estimated: false,
+    };
+  }
+  const share = MODEL_WEEK_SHARE_ESTIMATE[family];
+  if (!share) return undefined;
+  const week = openWindow(account, 'seven_day', now);
+  if (week.resetsAt === undefined) return undefined;
+  return { family, name: w?.name ?? family[0].toUpperCase() + family.slice(1), used: Math.min(1, week.used / share), resetsAt: week.resetsAt, rejected: false, estimated: true };
+}
+
+/** /usage lines for `account`'s model weeks ("• Fable week: 62% used, resets Tue 8 Dec 14:00"). */
+export function modelWeekLines(account: number, now = new Date()): string[] {
+  const lines: string[] = [];
+  const hasWeek = openWindow(account, 'seven_day', now.getTime()).resetsAt !== undefined;
+  for (const family of scopedFamilies()) {
+    const stored = loadModelWeeks()[account]?.[family];
+    const view = modelWeekView(account, family, now.getTime());
+    if (!view) {
+      if (stored?.resetsAt !== undefined) lines.push(`• ${stored.name} week: reset ${when(stored.resetsAt, now)}; no newer reading yet`);
+      continue;
+    }
+    if (view.estimated) {
+      if (hasWeek) lines.push(`• ${view.name} week: ~${Math.round(view.used * 100)}% est. (no ${view.name} reading yet; taken as ${Math.round((MODEL_WEEK_SHARE_ESTIMATE[family] ?? 1) * 100)}% of the weekly allowance)`);
+      continue;
+    }
+    const state = view.rejected ? ' (limit reached)' : stored?.status === 'allowed_warning' ? ' (close to the limit)' : '';
+    const resets = view.resetsAt !== undefined ? `, resets ${when(Math.floor(view.resetsAt / 1000), now)}` : '';
+    lines.push(`• ${view.name} week: ${Math.round(view.used * 100)}% used${state}${resets}`);
+  }
+  return lines;
 }
