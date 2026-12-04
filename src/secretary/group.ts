@@ -1638,7 +1638,7 @@ let lastJobGateWhy: string | undefined;
  * (from a few jobs on) how full the Claude account a run would start on is. See capacity.ts.
  */
 function jobRoom(total: number): boolean {
-  // The account a new job would start on: the one with the most room across all accounts.
+  // The emptiest awake account with room for a job (accounts.ts jobAccountUse).
   const claudeUsed = jobAccountUse();
   const gate = jobGate(total, JOB_LIMITS, serverLoad(), claudeUsed);
   if (!gate.ok && gate.why !== lastJobGateWhy) console.log(`[Jobs] Holding further jobs: ${gate.why}`);

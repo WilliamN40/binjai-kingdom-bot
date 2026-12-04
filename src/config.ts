@@ -95,13 +95,17 @@ const envSchema = z.object({
   SECRETARY_JOBS_MAX_CPU: z.string().default('70').transform(toInt),
   SECRETARY_JOBS_CLAUDE_GATE_FROM: z.string().default('3').transform(toInt),
   SECRETARY_JOBS_CLAUDE_MAX_USED: z.string().default('0.5').transform((v) => parseFloat(v)),
-  // Which Claude account a run starts on (accounts.ts pickAccount). WEEKLY_BAND: how far, in
-  // percentage points, an account's weekly use may drift from its projected use (the share of its
-  // week that has passed: day 3 of 7 = 43%) before the balancer steps in. USAGE_REFRESH_MIN: how
-  // often each account's usage is read from Claude's usage endpoint when no run has reported it
-  // lately (0 = never).
-  SECRETARY_ACCOUNT_WEEKLY_BAND: z.string().default('20').transform((v) => parseFloat(v)),
+  // Which Claude account a run starts on (accounts.ts pickAccount): started weeks first, the one
+  // projected to leave the most unused at its reset first. WEEKLY_BAND: 0 = off (default); above 0
+  // switches the old balance band back on among started weeks (an account more than that many
+  // percentage points behind its projected use goes first, one that far ahead waits).
+  // USAGE_REFRESH_MIN: how often each account's usage is read from Claude's usage endpoint when no
+  // run has reported it lately (0 = never). WARMUP: send one tiny Haiku request to every account
+  // whose weekly or 5-hour window has reset, so every account is always in a window (Parvez, 4 Dec
+  // 2026, msg 36528: an idle account saves nothing up).
+  SECRETARY_ACCOUNT_WEEKLY_BAND: z.string().default('0').transform((v) => parseFloat(v)),
   SECRETARY_ACCOUNT_USAGE_REFRESH_MIN: z.string().default('30').transform(toInt),
+  SECRETARY_ACCOUNT_WARMUP: z.string().default('true').transform(toBool),
   // Attach the photo when someone asks about an image (caption mention or reply to a photo)
   SECRETARY_VISION: z.string().default('true').transform(toBool),
   // Unix socket of the sandbox runner. When set, the secretary can run commands and
