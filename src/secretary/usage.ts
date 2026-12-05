@@ -21,6 +21,8 @@ export interface UsageEntry extends RunTraceFields {
   kind: 'ask' | 'task' | 'hook' | 'digest' | 'job';
   userId?: number;
   name: string;
+  /** For a failed run: the first 200 characters of its error, so a failure can be traced later. */
+  error?: string;
   costUsd: number;
   seconds: number;
   turns: number;
@@ -65,6 +67,7 @@ export function usageOfFailure(base: UsageBase, trace: RunTrace, error: unknown,
     seconds: Math.round((now.getTime() - startedMs) / 1000),
     turns: trace.turns ?? 0,
     ...trace.fields(failureOutcome(error, aborted)),
+    error: (error instanceof Error ? error.message : String(error ?? '')).replace(/\s+/g, ' ').trim().slice(0, 200) || undefined,
   });
 }
 

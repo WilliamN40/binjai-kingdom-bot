@@ -1782,6 +1782,20 @@ export function workspaceImage(data: Buffer, file: string): ImageAttachment {
   return { data: data.toString('base64'), mediaType: type.mimeType };
 }
 
+/**
+ * What of a final answer would actually be posted. Blank or invisible-only text (a zero-width
+ * space, a word joiner, Braille/Hangul fillers) counts as empty: Telegram refuses it as "message
+ * text is empty", and a scheduled task then reported itself failed although its work was done.
+ * "NO_REPLY" and a bracketed stand-in such as "[Empty final answer: ...]" or "(Nothing posted: ...)"
+ * are how a run with nothing to post says so: they post nothing either.
+ */
+export function postableText(text: string): string {
+  const final = text.replace(/^[\s\p{Cf}\u2800\u3164\uFFA0]+|[\s\p{Cf}\u2800\u3164\uFFA0]+$/gu, '');
+  if (/^NO_REPLY\W*$/i.test(final)) return '';
+  if (/^[[(]\s*(?:empty final answer|nothing (?:was )?posted|no reply (?:was )?posted|no visible (?:answer|output))\b[^\])]*[\])]\.?$/i.test(final)) return '';
+  return final;
+}
+
 /** The kind of run, for picking its Claude account (accounts.ts). */
 export function runKind(params: Pick<AskParams, 'background' | 'scheduled'>): 'answer' | 'task' | 'job' {
   return params.background ? 'job' : params.scheduled ? 'task' : 'answer';
@@ -1841,9 +1855,7 @@ async function runSecretary(
     // An empty answer is never posted: the prompt tells the model an empty final answer posts
     // nothing (after a poll, a reaction, or an answer sent to another topic), so a stand-in text
     // like "I have nothing to say to that." would land exactly where it was meant to stay quiet.
-    let final = text.trim();
-    // "NO_REPLY" is how a run with nothing to post says so (e.g. a call follow-up): it posts nothing.
-    if (/^NO_REPLY\W*$/i.test(final)) final = '';
+    let final = postableText(text);
     const mode = config.SECRETARY_SELF_CHECK;
     if (final && mode !== 'off') {
       const check = selfCheck(final, selfCheckContext(params, toolsUsed), { mode, timeoutMs: config.SECRETARY_SELF_CHECK_TIMEOUT_MS, model: selfCheckRuntime.model });
