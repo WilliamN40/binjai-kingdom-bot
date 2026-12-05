@@ -1513,7 +1513,8 @@ function clearMarks(api: Api, chatId: number, messageIds: number[]): void {
 // ── Background jobs ──────────────────────────────────────────────────
 
 const JOB_TIMEOUT_MS = config.SECRETARY_JOB_TIMEOUT_MS;
-const JOB_MAX_TURNS = 400;
+// Scales with the 4-hour job limit (was 400 turns for 2 hours).
+const JOB_MAX_TURNS = 800;
 const MAX_JOBS_WAITING = 10;
 const JOB_LIMITS: JobLimits = {
   min: Math.max(1, config.SECRETARY_JOBS_MIN),
