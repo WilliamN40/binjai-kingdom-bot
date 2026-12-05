@@ -65,9 +65,10 @@ const envSchema = z.object({
   SECRETARY_WEB_SEARCH: z.string().default('true').transform(toBool),
   SECRETARY_MAX_TURNS: z.string().default('150').transform(toInt),
   SECRETARY_TIMEOUT_MS: z.string().default('1800000').transform(toInt),
-  // How long a background job may run (answers hand long work to these). The deploy script waits
+  // How long a background job may run (answers hand long work to these): 4 hours (owner's OK,
+  // 5 Dec 2026). The deploy script waits
   // for running jobs, so its own patience (DEPLOY_MAX_WAIT_SECONDS) should be longer than this.
-  SECRETARY_JOB_TIMEOUT_MS: z.string().default('7200000').transform(toInt),
+  SECRETARY_JOB_TIMEOUT_MS: z.string().default('14400000').transform(toInt),
   // Context window (tokens) background jobs compact at. Claude Code gives Opus/Haiku a 1M window and
   // only auto-compacts near 967k tokens, so a 2-hour build re-sends an ever larger context every turn.
   // 320000 compacts at about 290-300k (the CLI keeps an ~18-33k reserve; a mock test fired at 182k for 200000).
